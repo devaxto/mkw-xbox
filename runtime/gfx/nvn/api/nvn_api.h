@@ -98,6 +98,7 @@ void nvn_event_cpu_signal(volatile uint32_t *val);   // nvnEventSignal: nvn_qord
 // held) before it, 0 none; *pre_waits: the event waits among them (NvnEarlyDst.waits up to it: written by them).
 int nvn_qorder_submit(const void *queue, const uint64_t *handles, int n, void **fe, uint64_t *pre, int *pre_waits);
 void nvn_qorder_attach(void *fe, void *slot);
+void nvn_qorder_views(int views);   // replay: shadow-map runs, MKW_QUEUE_WAITS=auto
 uint64_t nvn_stream_handle(const uint8_t *ops, size_t n);   // nvn_api_cmd.c: a replay-only recording of these ops
 // The submit number whose replay frees a stream handle: past every submission made so far (nvn_api_cmd.c).
 uint64_t nvn_stream_kept_until(uint64_t handle);
