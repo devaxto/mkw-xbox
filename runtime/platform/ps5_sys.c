@@ -625,7 +625,7 @@ long plat_ipc_recv(PlatIpc *c, void *buf, size_t cap) { (void)c, (void)buf, (voi
 void plat_ipc_close(PlatIpc *c) { (void)c; }
 
 // Windows' lazy commit (core/memory/memory.c): the PS5 backs guest memory its own way (ps5_guest_memory.c).
-void plat_mem_lazy_hook(int (*fn)(uint64_t addr)) { (void)fn; }
+void plat_mem_lazy_hook(int (*fn)(uint64_t addr, int write)) { (void)fn; }
 
 int plat_fs_os_error(void) { return errno; }   // the PS5's plat_fs_* calls set errno as Linux's do
 
