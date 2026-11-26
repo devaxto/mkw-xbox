@@ -480,7 +480,8 @@ static void ov_recvfrom(Cpu *c) {
     }
     struct sockaddr_in a;
     socklen_t alen = sizeof a;
-    mem_commit_range(arg_x(c, 1), arg_x(c, 2));
+    // the kernel writes the datagram: on a frozen page it fails (EFAULT, WSAEFAULT) instead of faulting into the thaw
+    mem_thaw(arg_x(c, 1), arg_x(c, 2));
 #ifdef _WIN32
     int n = recvfrom(sl.s, arg_p(c, 1), (int)arg_x(c, 2), hf, (struct sockaddr *)&a, &alen);
 #else
@@ -610,6 +611,7 @@ static void ov_eventfd_read(Cpu *c) {
     int ok = !slot_get((int)arg_x(c, 0), &sl), r = -1;
 #if !defined(_WIN32) && !defined(MKW_PS5_NATIVE)
     if (ok && (sl.nonblock || wait_readable(sl.s, -1))) {
+        mem_thaw(arg_x(c, 1), 8);   // the kernel writes the counter: a frozen page would fail it (EFAULT)
         r = read(sl.s, arg_p(c, 1), 8) == 8 ? 0 : -1;
         if (r < 0) fail(errno);
     }
