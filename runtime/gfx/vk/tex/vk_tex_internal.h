@@ -157,6 +157,7 @@ extern const char *volatile tl_hname;
 // -0.05 to -0.41 ms (medians -0.07 to -0.15); the frames over 20 ms no fewer.
 #define TEX_SPIN_NS 30000
 extern volatile int tex_spin_on;
+extern volatile int tex_waiters;
 static inline int tex_spin(void) {
     if (!__atomic_load_n(&tex_spin_on, __ATOMIC_RELAXED)) return 0;
     uint64_t t0 = plat_now_ns();
@@ -169,7 +170,10 @@ static inline int tex_spin(void) {
 static inline void lock(void) {
     if (!__atomic_load_n(&tex_ready, __ATOMIC_ACQUIRE)) plat_once(&tex_once, tex_init, NULL);
     if (!(rt_trace & RT_TRACE_PERF)) {
-        if (!plat_rmutex_trylock(&tex_lock) && !tex_spin()) plat_rmutex_lock(&tex_lock);
+        if (plat_rmutex_trylock(&tex_lock)) return;
+        __atomic_add_fetch(&tex_waiters, 1, __ATOMIC_RELAXED);
+        if (!tex_spin()) plat_rmutex_lock(&tex_lock);
+        __atomic_sub_fetch(&tex_waiters, 1, __ATOMIC_RELEASE);
         return;
     }
     if (plat_rmutex_trylock(&tex_lock)) {
@@ -180,7 +184,9 @@ static inline void lock(void) {
     uint64_t hra = tl_hra, ht0 = tl_ht0;
     const char *hname = tl_hname;
     uint64_t t0 = plat_now_ns();
+    __atomic_add_fetch(&tex_waiters, 1, __ATOMIC_RELAXED);
     if (!tex_spin()) plat_rmutex_lock(&tex_lock);
+    __atomic_sub_fetch(&tex_waiters, 1, __ATOMIC_RELEASE);
     uint64_t dt = plat_now_ns() - t0;
     tl_n++, tl_ns += dt;
     perf_ledger(PERF_LG_TEXLOCK, dt);
