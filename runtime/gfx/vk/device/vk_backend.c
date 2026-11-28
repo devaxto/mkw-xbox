@@ -742,12 +742,15 @@ static uint64_t submit_sync(const uint64_t *handles, int n) {
 }
 
 // The replay reached a held submission: its handles come when the other queue's submit that its waits need does
-// (nvn_qorder.c). After MKW_QUEUE_HOLD_MS (3: Hookshot's first) without them the front end lets it go as it stands.
-// Replay thread, rl not held.
+// (nvn_qorder.c). After MKW_QUEUE_HOLD_MS (50) without them the front end lets it go as it stands, its waits broken.
+// 3 (Hookshot's first) was too short once the replay got faster: on a 6-core Zen 4 (12 threads, RX 7600) in a 3-player
+// race it let go 760-1760 waits per 1,500 submits (none on v0.1.18), and the views drew with each other's distance fog,
+// the sky and the far scenery flickering; at 30 and 100 none were let go, the longest wait was 32 ms and the speed the
+// same. Replay thread, rl not held.
 static uint64_t hd_items, hd_waited, hd_forced, hd_ns, hd_max_ns, hd_presents, hd_drains;
 static void held_wait(Held *h) {
     static int hold_ms = -1;
-    if (hold_ms < 0) hold_ms = cfg_get("MKW_QUEUE_HOLD_MS") ? atoi(cfg_get("MKW_QUEUE_HOLD_MS")) : 3;
+    if (hold_ms < 0) hold_ms = cfg_get("MKW_QUEUE_HOLD_MS") ? atoi(cfg_get("MKW_QUEUE_HOLD_MS")) : 50;
     plat_mutex_lock(&rl);
     uint64_t t0 = kern_now_ns(), d = 0;
     hd_items++;
