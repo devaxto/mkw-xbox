@@ -104,6 +104,16 @@ def sm86_spec(game: Path, work: Path, cc: list[str]) -> Path:
     return game / "sm86/instructions.json"
 
 
+def fetch_spec_tools(game: Path, work: Path) -> None:
+    """NVIDIA's nvdisasm and ptxas downloaded now, when the spec must be built and they are not yet in work/nvidia: the
+    check step runs this, so a PC without internet stops in seconds, before the RomFS copy and the build (issue #47:
+    a PS5 build failed on it after ~24 h). Downloaded once; spec.py finds them there later."""
+    if any(spec.is_file() and spec_loads(spec) for spec in (ROOT / "build/sm86/instructions.json",
+                                                            game / "sm86/instructions.json")):
+        return
+    run([sys.executable, str(ROOT / "sm86/spec/spec.py"), "--fetch-only", "--cache", str(work / "nvidia")])
+
+
 def spec_command(game: Path, work: Path, cc: list[str], crt: Path | None) -> list[str]:
     """spec.py's command line; the compiler goes as JSON, whose paths may have spaces (issue #29)."""
     return [sys.executable, str(ROOT / "sm86/spec/spec.py"), "--out", str(game / "sm86"), "--cache",

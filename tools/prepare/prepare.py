@@ -107,6 +107,7 @@ from shaderstep import (  # noqa: F401  (spec_command: tests/launcher/test_setup
     PAIRS_VERSION,
     ensure_pack,
     ensure_pairs,
+    fetch_spec_tools,
     shaders,
     shipped,
     spec_command,
@@ -423,6 +424,8 @@ def main() -> None:
         if "compile" in STEPS and "compile" not in state["done"]:
             need += BUILD_BYTES
         check_space(game, need)
+        if "shaders" in STEPS and state["done"].get("shaders") != keys["shaders"]:
+            fetch_spec_tools(game, work)  # offline: stop here, not hours later (issue #47)
         # setup-next/'s cache copies and the shaders step go beside generate and compile
         # (beside.py): the shaders start with generate, translate.py waits for its end
         seeding = Beside("seed", lambda _: nextsetup.seed(game)) if args.next else None
