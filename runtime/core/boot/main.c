@@ -116,6 +116,7 @@ static char g_kring[KLOG_RING];
 static uint64_t g_kring_head, g_kring_tail;   // head: rt_log_raw (g_ring_lock held); tail: the kernel log thread
 static uint64_t g_kring_dropped;
 static uint64_t g_file_busy_since;            // atomic: plat_now_ns when the log thread began its current write, 0 idle
+static uint64_t g_klog_busy_since;            // atomic: the same for the kernel log thread
 
 static void klog_queue(const char *p, size_t n) {   // g_ring_lock held
     uint64_t head = __atomic_load_n(&g_kring_head, __ATOMIC_RELAXED);
@@ -151,8 +152,10 @@ static void klog_thread(void *arg) {
         uint64_t off = tail % KLOG_RING, n = head - tail;
         if (off + n > KLOG_RING) n = KLOG_RING - off;
         uint64_t t0 = plat_now_ns();
+        __atomic_store_n(&g_klog_busy_since, t0, __ATOMIC_RELEASE);
         fwrite(g_kring + off, 1, (size_t)n, out);
         fflush(out);
+        __atomic_store_n(&g_klog_busy_since, 0, __ATOMIC_RELEASE);
         uint64_t dt = plat_now_ns() - t0;
         __atomic_store_n(&g_kring_tail, tail + n, __ATOMIC_RELEASE);
         uint64_t dropped = __atomic_exchange_n(&g_kring_dropped, 0, __ATOMIC_RELAXED);
@@ -162,6 +165,16 @@ static void klog_thread(void *arg) {
     }
 }
 #endif
+
+void rt_log_writes(double *file_s, double *klog_s) {   // for the hang watch's heartbeat (MKW_HANG_TCP)
+    *file_s = *klog_s = 0;
+#ifdef MKW_PS5_NATIVE
+    uint64_t now = plat_now_ns(), f = __atomic_load_n(&g_file_busy_since, __ATOMIC_ACQUIRE),
+             k = __atomic_load_n(&g_klog_busy_since, __ATOMIC_ACQUIRE);
+    if (f && now > f) *file_s = (now - f) / 1e9;
+    if (k && now > k) *klog_s = (now - k) / 1e9;
+#endif
+}
 
 // The slow part: stderr and the log file. One writer at a time (the log thread, or rt_log_flush).
 static void log_sink(const char *p, size_t n) {
