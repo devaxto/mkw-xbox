@@ -839,7 +839,8 @@ static void replay_core(void) {
 #ifdef __PROSPERO__
         // MKW_PS5_CCX (default 0; 1 on; "ab" in the B blocks): partition the PS5's two Zen 2 CCXs so the game's
         // 6 virtual cores stay on CCX-0 (CPUs 0-7, shared L3) and the Vulkan replay, parallel chunk workers, submit
-        // and present threads run on CCX-1 (CPUs 8-12, shared L3) instead of bouncing cache lines across CCXs.
+        // and present threads run on CCX-1 (CPUs 8-12, shared L3) instead of bouncing cache lines across CCXs. The
+        // other runtime threads (logs, audio, the hang watch...) keep every processor.
         ccx_mode = rt_knob("PS5_CCX", "0");
         ccx0 = all & 0x00ffull;
         ccx1 = all & 0x1f00ull;
@@ -908,7 +909,10 @@ static void replay_core(void) {
         int helpers = !!vk_sync_submit_thread() + !!present_thread + (vk_exec_par_thread_count() << 2);
         if (on == applied && helpers == placed) return;
         if (on != applied) {
-            plat_process_affinity(on ? ccx0 : all);
+            // The game's threads on CCX-0, every other one where it likes (not the whole process on CCX-0: that froze
+            // the game, ps5_threads.c plat_guest_affinity), the replay on CCX-1.
+            plat_process_affinity(all);
+            plat_guest_affinity(on ? ccx0 : 0);
             plat_thread_affinity(NULL, on ? ccx1 : all);
         }
         helpers_place(on ? ccx1 : all);

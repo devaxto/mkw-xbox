@@ -44,6 +44,7 @@ uint64_t plat_cpu_core_of(int cpu);
 // efficiency class on Windows. Every processor when they are all alike or it cannot tell; 0 when unknown.
 uint64_t plat_cpu_fast(void);
 int plat_process_affinity(uint64_t mask);   // every thread of the process to the processors in mask; 1 on success
+int plat_guest_affinity(uint64_t mask);     // PS5: the game's threads only (0: back to the process's mask); 0 elsewhere
 // Runtime thread priorities on (1) or every runtime thread at the process's own priority (0); returns -1 where the
 // priorities always apply (Linux, Windows). PS5 (ps5_threads.c): MKW_THREAD_PRIO, off by default (perf.c).
 int plat_thread_priority_mode(int on);
