@@ -940,6 +940,12 @@ msgstr ""
 "อัตโนมัติจะใช้มิกซ์เซอร์ราวด์ 5.1 ของเกมเมื่อเอาต์พุตเสียงของระบบมี 6 ช่องขึ้นไป "
 "นอกนั้นใช้สเตอริโอ มีผลเมื่อเริ่มครั้งหน้า"
 
+msgctxt "UI_MENU_SPEAKERS_DESC_PS5"
+msgid ""
+"5.1 surround plays the game's surround mix through the console, which sends it to the TV or "
+"receiver in the format set in the PS5's Audio Output settings. Applies at the next start."
+msgstr ""
+
 msgctxt "UI_MENU_MOTION"
 msgid "Motion controls"
 msgstr "ควบคุมด้วยการเคลื่อนไหว"

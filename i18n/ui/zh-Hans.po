@@ -872,6 +872,12 @@ msgid ""
 "more, and stereo otherwise. Applies at the next start."
 msgstr "系统音频输出为 6 声道或以上时，「自动」会使用游戏的 5.1 环绕声混音，否则使用立体声。下次启动时生效。"
 
+msgctxt "UI_MENU_SPEAKERS_DESC_PS5"
+msgid ""
+"5.1 surround plays the game's surround mix through the console, which sends it to the TV or "
+"receiver in the format set in the PS5's Audio Output settings. Applies at the next start."
+msgstr ""
+
 msgctxt "UI_MENU_MOTION"
 msgid "Motion controls"
 msgstr "陀螺仪操作"

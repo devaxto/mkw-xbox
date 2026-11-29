@@ -958,6 +958,12 @@ msgstr ""
 "Otomatik, sistemin ses çıkışı 6 veya daha fazla kanallıysa oyunun 5.1 surround karışımını, "
 "değilse stereoyu verir. Bir sonraki başlatmada uygulanır."
 
+msgctxt "UI_MENU_SPEAKERS_DESC_PS5"
+msgid ""
+"5.1 surround plays the game's surround mix through the console, which sends it to the TV or "
+"receiver in the format set in the PS5's Audio Output settings. Applies at the next start."
+msgstr ""
+
 msgctxt "UI_MENU_MOTION"
 msgid "Motion controls"
 msgstr "Hareket kontrolleri"

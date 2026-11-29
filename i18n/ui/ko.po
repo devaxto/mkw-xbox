@@ -910,6 +910,12 @@ msgid ""
 "more, and stereo otherwise. Applies at the next start."
 msgstr "「자동」은 시스템의 사운드 출력이 6채널 이상이면 게임의 5.1 서라운드 믹스를, 그렇지 않으면 스테레오를 사용합니다. 다음 실행부터 적용됩니다."
 
+msgctxt "UI_MENU_SPEAKERS_DESC_PS5"
+msgid ""
+"5.1 surround plays the game's surround mix through the console, which sends it to the TV or "
+"receiver in the format set in the PS5's Audio Output settings. Applies at the next start."
+msgstr ""
+
 msgctxt "UI_MENU_MOTION"
 msgid "Motion controls"
 msgstr "자이로 조작"
