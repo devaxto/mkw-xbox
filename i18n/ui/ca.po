@@ -962,6 +962,12 @@ msgstr ""
 "«Automàtic» dóna la mescla envoltant 5.1 del joc quan la sortida de so del sistema té 6 canals o "
 "més, i estèreo si no. S'aplica en tornar a arrencar."
 
+msgctxt "UI_MENU_SPEAKERS_DESC_PS5"
+msgid ""
+"5.1 surround plays the game's surround mix through the console, which sends it to the TV or "
+"receiver in the format set in the PS5's Audio Output settings. Applies at the next start."
+msgstr ""
+
 msgctxt "UI_MENU_MOTION"
 msgid "Motion controls"
 msgstr "Control per moviment"

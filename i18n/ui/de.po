@@ -971,6 +971,12 @@ msgstr ""
 "Automatisch liefert den 5.1-Surround-Mix des Spiels, wenn der Klangausgang des Systems 6 oder "
 "mehr Kanäle hat, sonst Stereo. Wirkt ab dem nächsten Start."
 
+msgctxt "UI_MENU_SPEAKERS_DESC_PS5"
+msgid ""
+"5.1 surround plays the game's surround mix through the console, which sends it to the TV or "
+"receiver in the format set in the PS5's Audio Output settings. Applies at the next start."
+msgstr ""
+
 msgctxt "UI_MENU_MOTION"
 msgid "Motion controls"
 msgstr "Bewegungssteuerung"

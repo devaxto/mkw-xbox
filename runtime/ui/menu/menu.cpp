@@ -20,6 +20,7 @@
 #include "ui/menu/menu_notice.h"
 #include "ui/menu/settings_tabs.h"
 #include "ui/menu/option_rows.h"
+#include "ui/menu/perf_lows.h"
 #include "ui/menu/text_entry.h"
 
 extern "C" {
@@ -316,6 +317,7 @@ static int g_perf_mode;                  // 0 off, 1 fps, 2 full
 static uint64_t g_perf_last_ns, g_perf_win_ns, g_perf_max_ns;
 static int g_perf_frames, g_perf_game;   // presents and game frames in the window
 static uint64_t g_perf_last_frame;
+static uint64_t g_perf_game_ns;          // when the last game frame was presented: the lows count game frames
 static char g_perf_text[96];
 static float g_perf_game_fps, g_perf_shown_fps;   // the last window's rates, for the full panel too
 
@@ -360,6 +362,7 @@ static void perf_tick(uint64_t now, uint64_t frame, const MenuTarget *t) {
         int m = perf_mode_of(cfg_value("MKW_PERF_OVERLAY"));
         if (m != g_perf_mode) {
             g_perf_last_ns = 0, g_perf_text[0] = 0;
+            g_perf_game_ns = 0, perf_lows_reset();
             if (m == 2) perf_gpu_once(t);
             perfmon_mode(m);
         }
@@ -373,7 +376,12 @@ static void perf_tick(uint64_t now, uint64_t frame, const MenuTarget *t) {
     if (!g_perf_last_ns || d > 2000000000ull) {   // first frame, or a stall the window should not average in
         g_perf_win_ns = g_perf_max_ns = 0;
         g_perf_frames = g_perf_game = 0;
+        g_perf_game_ns = 0;
     } else {
+        if (game) {
+            if (g_perf_game_ns) perf_lows_add(now - g_perf_game_ns);
+            g_perf_game_ns = now;
+        }
         g_perf_win_ns += d;
         g_perf_frames++;
         g_perf_game += game;
@@ -385,6 +393,10 @@ static void perf_tick(uint64_t now, uint64_t frame, const MenuTarget *t) {
                 snprintf(g_perf_text, sizeof g_perf_text, menu_text(UI_PERF_LINE_FPS_FG), g_perf_game * s, g_perf_frames * s);
             else
                 snprintf(g_perf_text, sizeof g_perf_text, menu_text(UI_PERF_LINE_FPS), g_perf_frames * s);
+            float l1, l01;   // the game frames' lows, with frame generation too ("1% 41  0.1% 28")
+            size_t len = strlen(g_perf_text);
+            if (perf_lows_fps(&l1, &l01))
+                snprintf(g_perf_text + len, sizeof g_perf_text - len, "  1%% %.0f  0.1%% %.0f", l1, l01);
             g_perf_win_ns = g_perf_max_ns = 0;
             g_perf_frames = g_perf_game = 0;
         }

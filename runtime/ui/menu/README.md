@@ -13,6 +13,7 @@ Pit Stop is the in-game menu (F1 or Start+Back). It shares setting definitions, 
 | `option_rows.cpp`, `option_rows.h` | Two-pane settings pages: rows of the `cfg.h` table on the left, description on the right (from SavageWindRecomp, MIT); their colours are the menu's unless a caller passes its own (`opt_look`); Pit Stop's focus and scrolling rows |
 | `net_page.cpp`, `net_page.h` | The Multiplayer tab: local wireless settings, status, invite code (copy, paste on desktop), players (ping, kick), close the room, the lobby's public rooms (`runtime/net/net_ui.h`) |
 | `binds_page.cpp`, `binds_page.h` | Remapping rows of the controls tab (`input_map.h`, `MKW_BIND_*` lines) |
+| `perf_lows.c`, `perf_lows.h` | The 1 % and 0.1 % lows of the last 1000 game frames on the performance overlay's FPS line (idea from MKW-THWOMP, MIT) |
 | `id_check.cpp`, `id_check.h` | ImGui ID conflicts written to `mkw.log` (window and page) instead of ImGui's red popup, for the menu and the start screen |
 | `pit_stop.cpp`, `pit_stop.h` | Pit Stop layout, physical-button navigation, settings categories and modal screens |
 | `boot_screen.cpp`, `boot_screen.h` | Boot screen: a Pit Stop styled loading page (game code, shaders, RomFS index count, starting the game) from `rt_boot` until the game's first present; on by default on PS5 (`MKW_BOOT_SCREEN`) |

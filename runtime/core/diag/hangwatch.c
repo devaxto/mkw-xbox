@@ -197,7 +197,8 @@ static void hb_send(const char *line) {
 #endif
     if (k < 0 && errno != EAGAIN && errno != EWOULDBLOCK) close(hb_conn), hb_conn = -1;
 }
-#else
+#else   // no TCP heartbeat on Windows: the watch loop never builds its heartbeat line
+static const int hb_listen = -1;
 static void hb_init(void) {}
 static void hb_send(const char *line) { (void)line; }
 #endif
