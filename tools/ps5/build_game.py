@@ -49,7 +49,8 @@ FLEXIBLE_MIB = 640
 RUNTIME = ROOT / "runtime"
 PLATFORM_SOURCES = {
     "common", "prot_watch", "ps5_guest_memory", "ps5_memory", "ps5_mixed", "ps5_loader_io",
-    "ps5_mutex", "ps5_threads", "ps5_fiber", "ps5_recv", "ps5_sys", "sigsample", "fault_guard",
+    "ps5_mutex", "ps5_threads", "ps5_fiber", "ps5_recv", "ps5_sys", "ps5_audio", "ps5_haptics", "sigsample",
+    "fault_guard",
 }
 SDL_EXCLUDES = {
     "gfx_window_sdl.c", "input_sdl.c", "menu_sdl.cpp",

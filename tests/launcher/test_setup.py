@@ -512,6 +512,39 @@ def test_fetch_retries_damaged_downloads(tmp_path: Path, monkeypatch: pytest.Mon
         spec.fetch("x/pkg.zip", want, tmp_path)
 
 
+def test_fetch_offline_is_not_damaged(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # issue #47: a PC without internet ("getaddrinfo failed") was told the download arrived damaged; a server never
+    # reached says so, and an HTTP error (the server answered) stays a failed download
+    import socket
+    import urllib.error
+
+    def offline(url: str, **kwargs: object) -> None:
+        raise urllib.error.URLError(socket.gaierror(11001, "getaddrinfo failed"))
+
+    monkeypatch.setattr(spec.urllib.request, "urlopen", offline)
+    why = spec.download(f"{spec.REDIST}/x/pkg.zip", tmp_path / "pkg.zip.part")
+    assert why.startswith(f"{spec.NO_CONNECTION} to developer.download.nvidia.com")
+    with pytest.raises(SystemExit, match="could not reach NVIDIA's download server") as e:
+        spec.fetch("x/pkg.zip", "0" * 64, tmp_path)
+    assert "damaged" not in str(e.value)
+
+    def refused(url: str, **kwargs: object) -> None:
+        raise urllib.error.HTTPError(url, 503, "Service Unavailable", {}, None)
+
+    monkeypatch.setattr(spec.urllib.request, "urlopen", refused)
+    assert spec.download(f"{spec.REDIST}/x/pkg.zip", tmp_path / "pkg.zip.part").startswith("download stopped")
+
+
+def test_fetch_only_downloads_without_building(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # issue #47: the setups fetch nvdisasm and ptxas at their check step; --fetch-only must not build the spec
+    got = []
+    monkeypatch.setattr(spec, "tool", lambda name, cache: got.append((name, cache)) or cache / name)
+    monkeypatch.setattr(spec, "build", lambda *a: pytest.fail("--fetch-only built the spec"))
+    monkeypatch.setattr(sys, "argv", ["spec.py", "--fetch-only", "--cache", str(tmp_path / "nvidia")])
+    spec.main()
+    assert got == [("nvdisasm", tmp_path / "nvidia"), ("ptxas", tmp_path / "nvidia")]
+
+
 @pytest.mark.parametrize("cut", [8, 0x80 + 8, 0x80 + 0x30 + 0x40 + 3 * 24 + 16])
 def test_nup_cut_table_is_reported(tmp_path: Path, cut: int) -> None:
     import nup

@@ -15,6 +15,9 @@ Usage: python sm86/spec/spec.py [--out build/sm86] [--cache scratchpad/nvidia] [
        --crt (Windows, from the setup): the package's prebuilt C runtime, linked with zig lld-link, so zig does not
        build its libc on the player's PC (tools/prepare/machine.py lld_link; issue #2)
        (~1 min; downloads 84 MB on Linux, 126 MB on Windows, the first time)
+       python sm86/spec/spec.py --fetch-only --cache DIR: only the downloads, into DIR. The setups run it at their
+       first step, so a PC without internet stops there and not after hours of building (issue #47: ~24 h on Windows,
+       then the shaders step found no connection)
 """
 
 import argparse
@@ -29,6 +32,8 @@ import sys
 import platform
 import tarfile
 import tempfile
+import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -88,13 +93,22 @@ def https_context() -> ssl.SSLContext:
     return ssl.create_default_context(cafile=ca) if ca else ssl.create_default_context()
 
 
+NO_CONNECTION = "no connection"
+
+
 def download(url: str, part: Path) -> str:
-    """The file at url into part; a short read or a broken connection is the reason, else ""."""
+    """The file at url into part; a short read or a broken connection is the reason, else "". A server never reached
+    (no name lookup, no connection: urllib's URLError before any response) starts with NO_CONNECTION: a PC offline is
+    not a download that arrived damaged (issue #47, "getaddrinfo failed" reported as damaged three times)."""
+    reached = False
     try:
         with urllib.request.urlopen(url, timeout=60, context=https_context()) as r, open(part, "wb") as f:
+            reached = True
             size = int(r.headers.get("Content-Length") or 0)
             shutil.copyfileobj(r, f)
     except OSError as e:
+        if not reached and isinstance(e, urllib.error.URLError) and not isinstance(e, urllib.error.HTTPError):
+            return f"{NO_CONNECTION} to {urllib.parse.urlsplit(url).hostname} ({e})"
         return f"download stopped ({e})"
     got = part.stat().st_size
     return f"{got} of {size} bytes arrived" if size and got != size else ""
@@ -119,6 +133,11 @@ def fetch(rel: str, want: str, cache: Path) -> Path:
             why = f"{part.stat().st_size} bytes with sha256 {got}, expected {want}"
         print(f"{dst.name}: try {n} of {FETCH_TRIES}: {why}", file=sys.stderr)
     part.unlink(missing_ok=True)
+    if why.startswith(NO_CONNECTION):
+        sys.exit(
+            f"{dst.name}: this PC could not reach NVIDIA's download server ({why}); the setup downloads NVIDIA's "
+            f"shader tools once and needs an internet connection for it: connect and run the setup again"
+        )
     sys.exit(
         f"{dst.name}: the download from NVIDIA arrived damaged {FETCH_TRIES} times ({why}); an antivirus, proxy, "
         f"VPN or unstable connection on this PC changes or cuts it: pause them and run the setup again"
@@ -394,7 +413,12 @@ def main() -> None:
     ap.add_argument("--cache", type=Path, default=ROOT / "scratchpad/nvidia", help="downloads and unpacked tools")
     ap.add_argument("--cc", default=default_cc(), help='C compiler command, or a JSON list (["C:/a b/zig.exe", "cc"])')
     ap.add_argument("--crt", type=Path, help="Windows: the package's prebuilt C runtime (setup/lib/crt/link.json)")
+    ap.add_argument("--fetch-only", action="store_true", help="only download and unpack nvdisasm and ptxas into --cache")
     args = ap.parse_args()
+    if args.fetch_only:
+        args.cache.mkdir(parents=True, exist_ok=True)
+        print(f"fetched {tool('nvdisasm', args.cache)} and {tool('ptxas', args.cache)}")
+        return
     build(args.out, args.cache, cc_command(args.cc), args.crt)
 
 

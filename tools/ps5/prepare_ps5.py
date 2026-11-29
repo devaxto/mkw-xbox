@@ -53,7 +53,7 @@ from machine import Failed, default_cc, default_glslc, mem_gb, own_children, sha
 from nup_reader import NupError, NupReader, is_nup  # noqa: E402
 from nup_writer import write_nup  # noqa: E402
 from ps5_prepare_common import (  # noqa: E402
-    EMIT_HOOKS, check, copy_tree, emit, find_games, remove_stale, run, sm86_spec, version_of,
+    EMIT_HOOKS, check, copy_tree, emit, fetch_spec_tools, find_games, remove_stale, run, sm86_spec, version_of,
 )
 from send_ps5 import (  # noqa: E402
     FTP_RECORD_NAME, StatusNotifier, TransferError, _ftp_listing, default_ftp_ports, ftp_server, ftp_title_folder,
@@ -1018,6 +1018,10 @@ def main() -> int:
         if args.check_only:
             emit("done")
             return 0
+        # the shaders step's NVIDIA tools now, while nothing is built: offline, the build stops here and not after the
+        # hours the unpack, generate and compile take (issue #47: ~24 h, then "getaddrinfo failed")
+        if find_existing_spec(args.shader_cache, bundle, work) is None:
+            fetch_spec_tools(work)
 
         jobs = args.jobs or max(1, min(os.cpu_count() or 1, int(mem_gb() * 0.6)))
         tools_root = PKG_DIR if (PKG_DIR / "setup").is_dir() else ROOT
@@ -1132,7 +1136,10 @@ def main() -> int:
             save_state(work, state)
 
         rt_hash = hashlib.sha256(layout["rt_obj"].read_bytes()).hexdigest()[:16]
-        link_key = f"{comp_key}:{rt_hash}"
+        # The dependency archives too: a rebuilt libvpx.a (build_libvpx.py) left the previous link in place.
+        dep_hash = hashlib.sha256(b"".join(hashlib.sha256(p.read_bytes()).digest()
+                                           for p in layout["dep_libs"])).hexdigest()[:16]
+        link_key = f"{comp_key}:{rt_hash}:{dep_hash}"
         if done_map.get("link") == link_key and (out_dir / "eboot.bin").is_file() and (out_dir / "pitstop-game.id").is_file():
             emit("skip", "link")
         else:

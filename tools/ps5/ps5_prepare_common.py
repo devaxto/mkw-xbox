@@ -200,6 +200,12 @@ def sm86_spec(game: Path, work: Path, cc: list[str]) -> Path:
     return game / "sm86/instructions.json"
 
 
+def fetch_spec_tools(work: Path) -> None:
+    """NVIDIA's nvdisasm and ptxas downloaded into work/nvidia (where spec_command's spec.py looks) before the long
+    steps: a PS5 build on a PC without internet failed at the shaders step after ~24 h of building (issue #47)."""
+    run([sys.executable, str(ROOT / "sm86/spec/spec.py"), "--fetch-only", "--cache", str(work / "nvidia")])
+
+
 def spec_command(game: Path, work: Path, cc: list[str], crt: Path | None) -> list[str]:
     """spec.py's command line; the compiler goes as JSON, whose paths may have spaces (issue #29)."""
     return [sys.executable, str(ROOT / "sm86/spec/spec.py"), "--out", str(game / "sm86"), "--cache",
