@@ -892,7 +892,12 @@ void kern_fn_profile_report(uint64_t frame, uint64_t frames) {
 // allowed): each guest thread's wait (kind, address or key, object) and its guest return addresses from lr and the
 // frame-pointer chain, main+off for main. lhz120tt2 (19/11/2026): the race stopped at frame 1097 with every thread in
 // a futex and nothing said where.
-void kern_dump_threads(void) {
+// kern_dump_threads_out: the same lines to out (the hang watch's lock-free raw output, as rt_log may block when the
+// threads that drain the log get no CPU: huntn_21, 30/11/2026).
+static void dump_rt_log(const char *line) { rt_log("%s", line); }
+void kern_dump_threads_out(void (*out)(const char *line));
+void kern_dump_threads(void) { kern_dump_threads_out(dump_rt_log); }
+void kern_dump_threads_out(void (*out)(const char *line)) {
     static const char *const wk[] = {"run", "lock", "condvar", "address", "sync"};
     const uint64_t main_base = 0x7000000000ull, main_end = main_base + 0x10000000ull;
     for (RtThread *t = __atomic_load_n(&g_all, __ATOMIC_ACQUIRE); t; t = t->all) {
@@ -914,9 +919,12 @@ void kern_dump_threads(void) {
                      ? snprintf(bt + n, sizeof bt - n, " main+%#llx", (unsigned long long)(ra[i] - main_base))
                      : snprintf(bt + n, sizeof bt - n, " %#llx", (unsigned long long)ra[i]);
         int w = t->wkind;
-        rt_log("threads: h %#x prio %d core %d %s host %d addr %#llx key %#llx obj %#llx svc %#x exited %d; lr/fp:%s",
-               t->handle, t->prio, t->cur_core, w >= 0 && w < 5 ? wk[w] : "?",
-               __atomic_load_n(&t->host_depth, __ATOMIC_RELAXED), (unsigned long long)t->waddr,
-               (unsigned long long)t->wkey, (unsigned long long)t->wobj, t->dg_svc, t->exited, n ? bt : "");
+        char line[512];
+        snprintf(line, sizeof line,
+                 "threads: h %#x prio %d core %d %s host %d addr %#llx key %#llx obj %#llx svc %#x exited %d; lr/fp:%s",
+                 t->handle, t->prio, t->cur_core, w >= 0 && w < 5 ? wk[w] : "?",
+                 __atomic_load_n(&t->host_depth, __ATOMIC_RELAXED), (unsigned long long)t->waddr,
+                 (unsigned long long)t->wkey, (unsigned long long)t->wobj, t->dg_svc, t->exited, n ? bt : "");
+        out(line);
     }
 }

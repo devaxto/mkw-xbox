@@ -245,6 +245,11 @@ __attribute__((weak)) uint64_t plat_cpu_fast(void) { return ~0ull; }
 __attribute__((weak)) void plat_heap_trim(void) {}
 __attribute__((weak)) int plat_heap_trim_available(void) { return 1; }
 __attribute__((weak)) int plat_guest_affinity(uint64_t mask) { (void)mask; return 0; }
+// For plat_sample_stacks' emit callback (sigsample.c sets them before each call): the thread's CPU time in ns at its
+// answer (-1: it did not answer, so it got no CPU) and the CPU it answered on (-1 unknown). Here, so every platform has
+// them.
+int64_t plat_sample_emit_cpu_ns = -1;
+int plat_sample_emit_core = -1;
 __attribute__((weak)) int plat_sample_stacks(void (*emit)(const char *, uint32_t, void *const *, int, void *), void *ctx) {
     (void)emit, (void)ctx;
     return 0;
