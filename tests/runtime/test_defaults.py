@@ -105,7 +105,8 @@ def rt_reserve(exe: Path, heap: int) -> int:
 def test_the_render_target_reserve_holds_the_660m_s_targets(defaults: Path) -> None:
     # mem7 / replay at 2048: 166-168 MiB of GPU-pool targets in own memory; the 660M's heap is 2 730 MiB at 4096
     assert rt_reserve(defaults, 2730) == 192
-    assert rt_reserve(defaults, 1000) == 128  # small heaps keep the floor
+    assert rt_reserve(defaults, 2048) == 128 and rt_reserve(defaults, 1000) == 64  # a sixteenth, no floor
+    assert rt_reserve(defaults, 145) == 0 and rt_reserve(defaults, 209) == 0  # AMD APUs on Windows (#201, #786)
     assert rt_reserve(defaults, 7700) == 512 and rt_reserve(defaults, 22000) == 512  # 8 GB and up: the cap
 
 
