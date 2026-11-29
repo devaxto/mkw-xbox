@@ -81,6 +81,7 @@ static uint64_t g_log_bytes;
 
 // Log writes that took 20 ms or more (read and reset by rt_log_slow_stats): on the PS5 a write to the log file or to
 // stderr (the kernel log) blocks up to ~2.9 s at times (run bench-timing, 16/11/2026: 33.6 s of a 60-frame window).
+// On the PS5 these are the file's writes only: the kernel log thread logs its own writes of 1 s or more.
 static uint64_t g_slow_n, g_slow_ns, g_slow_max;
 void rt_log_slow_stats(uint64_t *n, uint64_t *ns, uint64_t *max) {
     *n = __atomic_exchange_n(&g_slow_n, 0, __ATOMIC_RELAXED);
@@ -88,20 +89,102 @@ void rt_log_slow_stats(uint64_t *n, uint64_t *ns, uint64_t *max) {
     *max = __atomic_exchange_n(&g_slow_max, 0, __ATOMIC_RELAXED);
 }
 
+static int g_log_async;   // atomic: lines go through the log thread (rt_log_raw)
+
+static void slow_add(uint64_t dt) {
+    if (dt < 20000000ull) return;
+    __atomic_add_fetch(&g_slow_n, 1, __ATOMIC_RELAXED), __atomic_add_fetch(&g_slow_ns, dt, __ATOMIC_RELAXED);
+    uint64_t m = __atomic_load_n(&g_slow_max, __ATOMIC_RELAXED);
+    while (dt > m && !__atomic_compare_exchange_n(&g_slow_max, &m, dt, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+}
+
 #ifdef MKW_PS5_NATIVE
-// The platform's stderr, the stream into the kernel log, once stderr_capture has replaced it: only the log thread (or
-// a flush) writes to it, after the file and through its descriptor made non-blocking. A kernel-log write can block for
-// seconds (g_slow_*), and while it did every line after it waited, the file's too. A full kernel-log pipe now loses
-// its lines there, never in the file.
-static int g_klog_fd = -1;
+// The platform's stderr, the stream into the kernel log (set before the log thread starts, kept when stderr_capture
+// replaces stderr): only the kernel log thread writes it.
+static FILE *g_klog;
+static int g_klog_on;   // atomic: the kernel log thread runs, and rt_log_raw queues every line for it
+
+// The kernel log and the log file each have a ring and a writer thread of their own: rt_log_raw copies a line into
+// both, and neither writer waits for the other. One log thread wrote both, the kernel log first: in each GP bench a
+// write blocked for 3 s near frame 120 and for 9-15 s three times in the race ("slow log writes 1, 2981 ms", nosock_1-3,
+// prof_1, picks_2, 28/11/2026), and twice (picks_1, pcyield-ab1) the file stopped for good at frame 94-99 of the title
+// load while the kernel log went on (picks_1: frame 151); the hang watch's report could not reach the file either, and
+// the bench, which follows the file, took the run for frozen and killed it. A line a ring has no room for is dropped
+// from that one only, and counted. The kernel log thread also says there when the file's writer has not moved for 5 s.
+#define KLOG_RING (1u << 20)
+static char g_kring[KLOG_RING];
+static uint64_t g_kring_head, g_kring_tail;   // head: rt_log_raw (g_ring_lock held); tail: the kernel log thread
+static uint64_t g_kring_dropped;
+static uint64_t g_file_busy_since;            // atomic: plat_now_ns when the log thread began its current write, 0 idle
+static uint64_t g_klog_busy_since;            // atomic: the same for the kernel log thread
+
+static void klog_queue(const char *p, size_t n) {   // g_ring_lock held
+    uint64_t head = __atomic_load_n(&g_kring_head, __ATOMIC_RELAXED);
+    if (head + n - __atomic_load_n(&g_kring_tail, __ATOMIC_ACQUIRE) > KLOG_RING) {
+        __atomic_add_fetch(&g_kring_dropped, n, __ATOMIC_RELAXED);
+        return;
+    }
+    uint64_t off = head % KLOG_RING, first = n < KLOG_RING - off ? n : KLOG_RING - off;
+    memcpy(g_kring + off, p, (size_t)first);
+    if (first < n) memcpy(g_kring, p + first, (size_t)(n - first));
+    __atomic_store_n(&g_kring_head, head + n, __ATOMIC_RELEASE);
+}
+
+static void klog_thread(void *arg) {
+    (void)arg;
+    FILE *out = __atomic_load_n(&g_klog, __ATOMIC_ACQUIRE);
+    uint64_t told = 0;   // the file write already reported as stuck (its start time)
+    for (;;) {
+        uint64_t busy = __atomic_load_n(&g_file_busy_since, __ATOMIC_ACQUIRE), now = plat_now_ns();
+        if (busy && busy != told && now - busy >= 5000000000ull) {
+            char line[160];
+            int k = snprintf(line, sizeof line, "[host] log: a write to the log file has been blocked for %.1f s; the kernel "
+                             "log goes on without it\n", (now - busy) / 1e9);
+            fwrite(line, 1, (size_t)k, out);
+            fflush(out);
+            told = busy;
+        }
+        uint64_t tail = __atomic_load_n(&g_kring_tail, __ATOMIC_RELAXED), head = __atomic_load_n(&g_kring_head, __ATOMIC_ACQUIRE);
+        if (tail == head) {
+            plat_sleep_ms(2);
+            continue;
+        }
+        uint64_t off = tail % KLOG_RING, n = head - tail;
+        if (off + n > KLOG_RING) n = KLOG_RING - off;
+        uint64_t t0 = plat_now_ns();
+        __atomic_store_n(&g_klog_busy_since, t0, __ATOMIC_RELEASE);
+        fwrite(g_kring + off, 1, (size_t)n, out);
+        fflush(out);
+        __atomic_store_n(&g_klog_busy_since, 0, __ATOMIC_RELEASE);
+        uint64_t dt = plat_now_ns() - t0;
+        __atomic_store_n(&g_kring_tail, tail + n, __ATOMIC_RELEASE);
+        uint64_t dropped = __atomic_exchange_n(&g_kring_dropped, 0, __ATOMIC_RELAXED);
+        if (dt >= 1000000000ull || dropped)   // into both rings; this thread waits for neither writer
+            rt_log("log: a kernel log write took %.2f s (%llu bytes); %llu bytes left out of the kernel log",
+                   dt / 1e9, (unsigned long long)n, (unsigned long long)dropped);
+    }
+}
 #endif
+
+void rt_log_writes(double *file_s, double *klog_s) {   // for the hang watch's heartbeat (MKW_HANG_TCP)
+    *file_s = *klog_s = 0;
+#ifdef MKW_PS5_NATIVE
+    uint64_t now = plat_now_ns(), f = __atomic_load_n(&g_file_busy_since, __ATOMIC_ACQUIRE),
+             k = __atomic_load_n(&g_klog_busy_since, __ATOMIC_ACQUIRE);
+    if (f && now > f) *file_s = (now - f) / 1e9;
+    if (k && now > k) *klog_s = (now - k) / 1e9;
+#endif
+}
 
 // The slow part: stderr and the log file. One writer at a time (the log thread, or rt_log_flush).
 static void log_sink(const char *p, size_t n) {
     uint64_t t0 = plat_now_ns();
 #ifdef MKW_PS5_NATIVE
-    int klog = __atomic_load_n(&g_klog_fd, __ATOMIC_ACQUIRE);
-    if (klog < 0) fwrite(p, 1, n, stderr);
+    // once the log is asynchronous, rt_log_raw queued the line for the kernel log thread already
+    if (!__atomic_load_n(&g_klog_on, __ATOMIC_ACQUIRE) || !__atomic_load_n(&g_log_async, __ATOMIC_ACQUIRE)) {
+        FILE *out = __atomic_load_n(&g_klog, __ATOMIC_ACQUIRE);
+        fwrite(p, 1, n, out ? out : stderr);
+    }
 #else
     fwrite(p, 1, n, stderr);
 #endif
@@ -114,20 +197,7 @@ static void log_sink(const char *p, size_t n) {
             plat_append_write(g_log_file, cut, sizeof cut - 1);
         }
     }
-#ifdef MKW_PS5_NATIVE
-    if (klog >= 0) {
-        // -1 with EAGAIN when the kernel log's pipe is full, or a short count when it is nearly full (the kernel log gets
-        // part of the line): the whole line is in the file either way
-        ssize_t w = write(klog, p, n);
-        (void)w;
-    }
-#endif
-    uint64_t dt = plat_now_ns() - t0;
-    if (dt >= 20000000ull) {
-        __atomic_add_fetch(&g_slow_n, 1, __ATOMIC_RELAXED), __atomic_add_fetch(&g_slow_ns, dt, __ATOMIC_RELAXED);
-        uint64_t m = __atomic_load_n(&g_slow_max, __ATOMIC_RELAXED);
-        while (dt > m && !__atomic_compare_exchange_n(&g_slow_max, &m, dt, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
-    }
+    slow_add(plat_now_ns() - t0);
 }
 
 // Asynchronous log: once the log file is open, rt_log_raw copies the line into a ring and returns; the log thread does
@@ -140,7 +210,6 @@ static char g_ring[LOG_RING];
 static uint64_t g_ring_head, g_ring_tail;           // bytes queued, bytes written (head under g_ring_lock)
 static PlatMutex g_ring_lock = PLAT_MUTEX_INIT;     // producers: the reservation and the copy only
 static PlatRMutex g_drain_lock = PLAT_RMUTEX_INIT;  // the writer: the log thread or a flush
-static int g_log_async;
 static uint64_t g_ring_dropped;
 
 static void log_drain_locked(void) {   // g_drain_lock held
@@ -148,7 +217,13 @@ static void log_drain_locked(void) {   // g_drain_lock held
     while (tail < head) {
         uint64_t off = tail % LOG_RING, n = head - tail;
         if (off + n > LOG_RING) n = LOG_RING - off;
+#ifdef MKW_PS5_NATIVE
+        __atomic_store_n(&g_file_busy_since, plat_now_ns() | 1, __ATOMIC_RELEASE);
+#endif
         log_sink(g_ring + off, (size_t)n);
+#ifdef MKW_PS5_NATIVE
+        __atomic_store_n(&g_file_busy_since, 0, __ATOMIC_RELEASE);
+#endif
         tail += n;
         __atomic_store_n(&g_ring_tail, tail, __ATOMIC_RELEASE);
     }
@@ -215,16 +290,28 @@ void rt_log_flush(void) {
         if (plat_rmutex_trylock(&g_drain_lock)) {
             log_drain_locked();
             plat_rmutex_unlock(&g_drain_lock);
-            return;
+            goto klog;
         }
         plat_sleep_ms(2);
     }
     log_drain_locked();
+klog:
+#ifdef MKW_PS5_NATIVE
+    // the file has every line; the kernel log gets up to 0.5 s more to take what is queued for it
+    for (int i = 0; i < 250 && __atomic_load_n(&g_klog_on, __ATOMIC_ACQUIRE) &&
+                    __atomic_load_n(&g_kring_tail, __ATOMIC_ACQUIRE) != __atomic_load_n(&g_kring_head, __ATOMIC_ACQUIRE);
+         i++)
+        plat_sleep_ms(2);
+#endif
+    return;
 }
 
 void rt_log_raw(const char *p, size_t n) {
     if (__atomic_load_n(&g_log_async, __ATOMIC_ACQUIRE)) {
         plat_mutex_lock(&g_ring_lock);
+#ifdef MKW_PS5_NATIVE
+        if (__atomic_load_n(&g_klog_on, __ATOMIC_ACQUIRE)) klog_queue(p, n);
+#endif
         uint64_t head = g_ring_head;
         if (head + n - __atomic_load_n(&g_ring_tail, __ATOMIC_ACQUIRE) > LOG_RING) {
             plat_mutex_unlock(&g_ring_lock);
@@ -270,13 +357,15 @@ static void stderr_capture(void) {
     if (!w) goto failed_pipe;
     setvbuf(w, NULL, _IOLBF, 0);
     fflush(stderr);
-    int klog = fileno(stderr);
-    int klog_nb = klog >= 0 && fcntl(klog, F_SETFL, fcntl(klog, F_GETFL) | O_NONBLOCK) == 0;
-    __atomic_store_n(&g_klog_fd, klog, __ATOMIC_RELEASE);
+    if (!__atomic_load_n(&g_klog_on, __ATOMIC_ACQUIRE)) goto failed_stream;   // no kernel log thread: stderr stays
     __atomic_store_n(&g_err_read, fds[0], __ATOMIC_RELEASE);
     stderr = w;
-    fprintf(stderr, "[host] log: stderr goes through the log thread; the kernel log %s\n",
-            klog_nb ? "never blocks it (a full pipe loses lines there)" : "can still block it (not made non-blocking)");
+    fprintf(stderr, "[host] log: stderr goes through the log thread\n");
+    return;
+failed_stream:
+    fclose(w);
+    close(fds[0]);
+    rt_log("log: stderr left as it was (no kernel log thread): prints there can still block their thread");
     return;
 failed_pipe:
     close(fds[0]), close(fds[1]);
@@ -362,6 +451,10 @@ static void log_open(int game, const char *own) {
     plat_append_write(g_log_file, g_log_early, n);
     g_log_bytes = n;
     __atomic_store_n(&g_log_state, LOG_FILE, __ATOMIC_RELEASE);
+#ifdef MKW_PS5_NATIVE
+    __atomic_store_n(&g_klog, stderr, __ATOMIC_RELEASE);
+    if (plat_thread_spawn(klog_thread, NULL, "kernel log", 0)) __atomic_store_n(&g_klog_on, 1, __ATOMIC_RELEASE);
+#endif
     if (plat_thread_spawn(log_thread, NULL, "log", 0)) {
         __atomic_store_n(&g_log_async, 1, __ATOMIC_RELEASE);
 #ifdef MKW_PS5_NATIVE
@@ -743,6 +836,52 @@ static void check_memory(void) {
     printf("memory: heap, physical memory, stack move, QueryMemory, GetInfo: %s\n", failures > before ? "FAIL" : "ok");
 }
 
+#ifdef _WIN32
+// Windows' lazy commit (memory.c lazy_fault): threads that read the same reserved 2 MiB of the heap fault together and
+// the first one commits it. A read whose hook looked only after that commit went to the crash handler, since no hook
+// follows lazy_fault for reads: the first chunk crashed in each of 5 runs (8 threads). Each reader reads its own page a
+// few µs after the round starts (0-19 µs, another stagger each round), so that some faults land while the first one's
+// commit runs. One page of each chunk per reader is touched: 512 MiB of commit, a few MiB of RAM, given back after.
+enum { RACE_CHUNKS = 256, RACE_MAX = 8 };
+static uint64_t race_heap;
+static int64_t race_round, race_done;
+
+static void race_reader(void *arg) {
+    int id = (int)(intptr_t)arg;
+    for (int64_t r = 1; r <= RACE_CHUNKS; r++) {
+        while (__atomic_load_n(&race_round, __ATOMIC_ACQUIRE) < r) plat_yield();
+        uint64_t t0 = plat_now_ns(), d = (uint64_t)((id * 7 + r * 3) % 16) * 1250;
+        while (plat_now_ns() - t0 < d) {}
+        (void)*(volatile uint8_t *)(uintptr_t)(race_heap + ((uint64_t)(r - 1) << 21) + (uint64_t)id * 0x1000 + 0x40);
+        __atomic_add_fetch(&race_done, 1, __ATOMIC_ACQ_REL);
+    }
+}
+
+static void check_lazy_race(void) {
+    int before = failures, fresh = 0, n = 0;
+    uint32_t cpus = plat_cpu_count();
+    int want = cpus > RACE_MAX ? RACE_MAX : cpus > 3 ? (int)cpus - 1 : 2;
+    if (mem_set_heap_size((uint64_t)RACE_CHUNKS << 21, &race_heap) != 0) {
+        CHECK(0, "SetHeapSize %d MiB for the lazy commit race", RACE_CHUNKS * 2);
+        return;
+    }
+    PlatThread *t[RACE_MAX];
+    while (n < want && (t[n] = plat_thread_new(race_reader, (void *)(intptr_t)n, "lazy race"))) n++;
+    CHECK(n == want, "lazy commit race: %d of %d reader threads started", n, want);
+    double t0 = now_s();
+    for (int64_t r = 1; n && r <= RACE_CHUNKS; r++) {
+        uint64_t end, c = race_heap + ((uint64_t)(r - 1) << 21);
+        fresh += plat_mem_state(c, c + 0x1000, &end) == PLAT_MEM_RESERVED;   // 0 with MKW_LAZY_COMMIT=0
+        __atomic_store_n(&race_round, r, __ATOMIC_RELEASE);
+        while (__atomic_load_n(&race_done, __ATOMIC_ACQUIRE) < r * n) plat_yield();
+    }
+    for (int i = 0; i < n; i++) plat_thread_join(t[i]);
+    CHECK(mem_set_heap_size(0, &race_heap) == 0, "SetHeapSize 0 after the lazy commit race");
+    printf("lazy commit: %d threads read %d fresh 2 MiB chunks together (%d still reserved) in %.0f ms: %s\n", n,
+           RACE_CHUNKS, fresh, (now_s() - t0) * 1e3, failures > before ? "FAIL" : "ok");
+}
+#endif
+
 static int selftest(void) {
     static RtModule mods[MAX_MODULES];
     int n = rt_linked_modules(mods, MAX_MODULES);
@@ -779,6 +918,9 @@ static int selftest(void) {
     mem_kernel_free(k1, 0x200);
     CHECK(mem_kernel_alloc(0x200, 16) == k1, "a freed kernel-region block is not reused");
     check_memory();
+#ifdef _WIN32
+    check_lazy_race();
+#endif
 
     float used, total, proc;
     plat_mem_info(&used, &total, &proc);

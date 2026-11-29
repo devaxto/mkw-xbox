@@ -108,6 +108,25 @@ void vk_texture_lock(void) {
     if (rt_trace & RT_TRACE_PERF) tl_site((uint64_t)(uintptr_t)__builtin_return_address(0));
 }
 void vk_texture_unlock(void) { unlock(); }
+// A long holder's pause (vk_exec_par.c precheck, MKW_PRECHECK_YIELD_TIME): the lock goes to a waiter, if there is one,
+// before this thread takes it again. A plain unlock and lock keeps it: a sleeping waiter wakes in ~15-20 us (PS5,
+// 20/11/2026) and the lock is not fair, so the holder takes it back first. Here the holder waits up to 200 us for the
+// count of waiters to drop (a waiter leaves the count once it holds the lock), then queues for it like any thread.
+// Returns 1 when a waiter took it meanwhile. The caller holds the lock once (it is recursive).
+int vk_texture_yield(void) {
+    int w = __atomic_load_n(&tex_waiters, __ATOMIC_ACQUIRE);
+    unlock();
+    int handed = 0;
+    if (w > 0) {
+        uint64_t t0 = plat_now_ns();
+        do {
+            for (int i = 0; i < 16; i++) plat_pause();
+            if (__atomic_load_n(&tex_waiters, __ATOMIC_ACQUIRE) < w) { handed = 1; break; }
+        } while (plat_now_ns() - t0 < 200000ull);
+    }
+    vk_texture_lock();
+    return handed;
+}
 uint32_t vk_texture_slots_gen(void) { return slots_gen; }
 
 uint64_t vk_texture_slot_token(int id) {

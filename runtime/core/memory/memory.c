@@ -65,9 +65,10 @@ static int reserve_at(uint64_t at, uint64_t size, int watch) { return plat_mem_r
 // A 2 MiB region of the watched reservations that nothing wrote for a while can be made read-only (mem_freeze), so the
 // back end's write-watch queries skip it: no page of a frozen region changes before a thaw. The first write faults and
 // thaw_handler makes the region writable again before the write retries. A kernel write into guest memory (a file
-// read) fails on a read-only page instead of faulting, so file reads thaw their buffer first (mem_thaw), and so does
-// every commit, decommit and protection change here. A region stays thawed for FRZ_HOLD_MS after a mem_thaw: a file
-// read still in flight writes its buffer later. frz_lock is a leaf lock: nothing writes guest memory under it.
+// read, a socket receive, an eventfd read, Linux's random bytes) fails on a read-only page instead of faulting, so
+// those thaw their buffer first (mem_io_begin), and so does every commit, decommit and protection change here. A
+// region stays thawed for FRZ_HOLD_MS after a mem_thaw: a file read still in flight writes its buffer later. frz_lock
+// is a leaf lock: nothing writes guest memory under it.
 #define FRZ_SHIFT 21
 #define FRZ_SIZE (1ull << FRZ_SHIFT)
 #define FRZ_HOLD_MS 5000u
@@ -520,16 +521,20 @@ static void owned_commit_locked(uint64_t a, uint64_t n) {
     }
 }
 
-// The platform's lazy hook (plat_mem_lazy_hook), for reads and writes: 1 when the page at a was owned and is now
-// committed, so the access is retried.
-static int lazy_fault(uint64_t a) {
+// The platform's lazy hook (plat_mem_lazy_hook), for reads and writes (write: 1 for a write): 1 when the page at a was
+// owned and is now committed, so the access is retried.
+static int lazy_fault(uint64_t a, int write) {
     if (!lazy || !watched(a, 1)) return 0;
     uint64_t end, p = a & ~(PAGE - 1);
-    // only a page still reserved: a committed one faulted for another reason (a frozen region's write, a guard)
-    if (plat_mem_state(p, p + PAGE, &end) != PLAT_MEM_RESERVED) return 0;
+    // A committed page: another thread that touched the same 2 MiB may have committed it after this access faulted,
+    // and the back end may have frozen it again since (a commit's thaw holds nothing). A read retries on a readable
+    // page, since no hook follows this one for reads (win32_mem.c fault_veh): it went to the crash handler. A write
+    // goes on to thaw_fault, which retries a read-write page and thaws a frozen one; any other fault (a guard) goes on.
+    int st = plat_mem_state(p, p + PAGE, &end);
+    if (st != PLAT_MEM_RESERVED) return !write && st >= PLAT_PROT_READ;
     plat_mutex_lock(&lock);
     owned_commit_locked(a & ~(LAZY_CHUNK - 1), LAZY_CHUNK);
-    int st = plat_mem_state(p, p + PAGE, &end);
+    st = plat_mem_state(p, p + PAGE, &end);
     plat_mutex_unlock(&lock);
     return st >= PLAT_PROT_NONE;   // not the game's page: still reserved, the fault goes on to the crash handler
 }

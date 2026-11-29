@@ -665,6 +665,7 @@ uint32_t vk_texture_slot_format(int id, uint64_t *addr);   // NVN format the gam
 void vk_texture_lock(void);
 void vk_texture_spin_update(void);   // MKW_TEX_LOCK_SPIN, per present (vk_texture.c)
 void vk_texture_unlock(void);
+int vk_texture_yield(void);   // a long holder's pause: the lock to a waiter first (vk_tex_slots.c)
 const VkTexImage *vk_texture_by_id_locked(int id, view_t *view, int *has_view);
 // The same for a storage-image binding: an image whose first upload is deferred is returned, not NULL (the zero
 // stand-in a sampled binding gets, tex_unready), since the shader writes it.

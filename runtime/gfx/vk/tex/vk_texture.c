@@ -80,6 +80,7 @@ void tl_long_wait(uint64_t dt, uint32_t htid, uint64_t hra, uint64_t ht0, const 
            htid ? (hname ? hname : "?") : "(none noted)", htid, htid && ht0 && now > ht0 ? (now - ht0) / 1e6 : 0.0,
            htid ? at : "-");
 }
+volatile int tex_waiters;            // threads in lock()'s slow path (vk_texture_yield hands over to one)
 volatile int tex_spin_on = 1;        // MKW_TEX_LOCK_SPIN (vk_tex_internal.h)
 void vk_texture_spin_update(void) {   // per present (vk_backend.c), so "ab" follows the blocks
     static int mode = -1;

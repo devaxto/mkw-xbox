@@ -236,6 +236,17 @@ static void precheck(void) {
     static int yield_k = -1;   // MKW_PRECHECK_YIELD (default 1; "ab"): release tex_lock periodically during upload bursts
     if (yield_k < 0) yield_k = rt_knob("PRECHECK_YIELD", "1");
     int do_yield = RT_KNOB_ON(yield_k);
+    // MKW_PRECHECK_YIELD_TIME (default 0; "ab"): also let the lock go whenever this pass has held it 1 ms, looked at
+    // before every slot check and after the parallel clean checks. The yield above needs 16 uploads, or 64 checks and
+    // 1 ms: slots that need a write-watch answer but no upload reach neither, and the parallel checks run before it.
+    // nosock_1-3 (28/11/2026, 1.8.0 GP): ~130 tex_lock waits of 2 ms or more a race behind this pass, holds up to 39 ms,
+    // every one in the first hold (precheck+0xb9); precheck and texlock were ~46 % of the 1 % low set's time over
+    // 16.7 ms and ~69 % of the 0.1 % set's (slowframes.py). The waiters are the game's threads, which the frame waits on.
+    static int ytime_k = -1;
+    if (ytime_k < 0) ytime_k = rt_knob("PRECHECK_YIELD_TIME", "0");
+    int ytime = do_yield && RT_KNOB_ON(ytime_k);
+    int perf = (rt_trace & RT_TRACE_PERF) != 0, n_yield = 0, slow_id = -1;
+    uint64_t par_ns = 0, slow_ns = 0;
     uint64_t t0 = kern_now_ns();
     uint64_t s0 = vk_pc_snap_ns, u0 = vk_pc_up_n, un0 = vk_pc_up_ns, q0 = vk_snap_q_ns, l0 = vk_snap_lock_ns;
     int pre_from0 = P.pre_from;
@@ -249,26 +260,54 @@ static void precheck(void) {
     // parallel (vk_tex_slots.c)
     static int par_k = -1;
     if (par_k < 0) par_k = rt_knob("PRECHECK_PAR", "0");
-    if (RT_KNOB_ON(par_k)) P.n_pre_par += (uint64_t)vk_texture_precheck_par(P.tids + P.pre_from, P.ntid - P.pre_from, ep);
+    if (RT_KNOB_ON(par_k)) {
+        uint64_t p0 = kern_now_ns();
+        P.n_pre_par += (uint64_t)vk_texture_precheck_par(P.tids + P.pre_from, P.ntid - P.pre_from, ep);
+        par_ns = kern_now_ns() - p0;
+    }
+    int n_handed = 0;
+    if (ytime && kern_now_ns() - hold_t0 > 1000000ull) {   // (no ASTC batch open yet: nothing to flush)
+        uint64_t rt0 = kern_now_ns();
+        n_handed += vk_texture_yield();
+        hold_t0 = kern_now_ns();
+        P.pre_texlock_ns += hold_t0 - rt0;
+        tl_wait_ns += hold_t0 - rt0;
+        n_yield++;
+    }
     vk_astc_batch_begin();
     uint64_t last_up = vk_pc_up_n;
     int checked_since = 0;
     for (int i = P.pre_from; i < P.ntid; i++) {
         if (!vk_texture_checked((int)P.tids[i], ep)) {
-            vk_texture_by_id_locked((int)P.tids[i], NULL, NULL);
-            P.n_pre++;
-            checked_since++;
-            if (do_yield && (vk_pc_up_n - last_up >= 16 || (checked_since >= 64 && kern_now_ns() - hold_t0 > 1000000ull))) {
+            uint64_t c0 = perf || ytime ? kern_now_ns() : 0;
+            int over = ytime && c0 - hold_t0 > 1000000ull;   // held 1 ms already: let go before this check
+            if (!over) {
+                vk_texture_by_id_locked((int)P.tids[i], NULL, NULL);
+                P.n_pre++;
+                checked_since++;
+                if (perf) {
+                    uint64_t d = kern_now_ns() - c0;
+                    if (d > slow_ns) slow_ns = d, slow_id = (int)P.tids[i];
+                }
+            }
+            if (over || (do_yield && (vk_pc_up_n - last_up >= 16 || (checked_since >= 64 && kern_now_ns() - hold_t0 > 1000000ull)))) {
                 vk_astc_batch_flush();
-                vk_texture_unlock();
                 uint64_t rt0 = kern_now_ns();
-                vk_texture_lock();
+                if (ytime) {
+                    n_handed += vk_texture_yield();   // the lock to a waiter first (it measures its own pause)
+                } else {
+                    vk_texture_unlock();
+                    rt0 = kern_now_ns();
+                    vk_texture_lock();
+                }
                 hold_t0 = kern_now_ns();
                 P.pre_texlock_ns += hold_t0 - rt0;
                 tl_wait_ns += hold_t0 - rt0;
                 last_up = vk_pc_up_n;
                 checked_since = 0;
+                n_yield++;
             }
+            if (over) i--;   // the slot is checked after the yield
         }
     }
     vk_astc_batch_end();
@@ -284,10 +323,12 @@ static void precheck(void) {
         vk_texture_resolve_stats(&rn, &rns, &cn, &cns);
         if (__atomic_add_fetch(&logged, 1, __ATOMIC_RELAXED) <= 200)
             rt_log("perf: slow precheck %.1f ms: %d slots, uploads %llu in %.1f ms, snapshot answers %.1f ms, texture lock "
-                   "%.1f ms; slots resolved again %llu in %.1f ms (new entries %llu in %.1f ms)", pre_dt / 1e6,
+                   "%.1f ms; slots resolved again %llu in %.1f ms (new entries %llu in %.1f ms); parallel clean checks "
+                   "%.1f ms; slowest slot check %d %.1f ms; yields %d (handed over %d)%s", pre_dt / 1e6,
                    P.ntid - pre_from0, (unsigned long long)(vk_pc_up_n - u0), (vk_pc_up_ns - un0) / 1e6,
                    (vk_pc_snap_ns - s0) / 1e6, (double)tl_wait_ns / 1e6, (unsigned long long)rn, rns / 1e6,
-                   (unsigned long long)cn, cns / 1e6);
+                   (unsigned long long)cn, cns / 1e6, par_ns / 1e6, slow_id, slow_ns / 1e6, n_yield, n_handed,
+                   ytime ? " (MKW_PRECHECK_YIELD_TIME)" : "");
     } else if (rt_trace & RT_TRACE_PERF) {
         uint64_t a_, b_, c_, d_;
         vk_texture_resolve_stats(&a_, &b_, &c_, &d_);   // (a pass's own: reset at each)

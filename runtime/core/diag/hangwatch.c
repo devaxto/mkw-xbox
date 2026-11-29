@@ -8,6 +8,9 @@
 //
 //   MKW_HANG_WATCH=<s>   seconds (fractions allowed) without a present before the report; 0 turns it off. Default 10 on the PS5 (no
 //                        debugger attaches to a title there), 0 elsewhere (gdb, and llvmpipe runs present every 25 s).
+//   MKW_HANG_TCP=<port>  (diagnosis, off by default) the watch also listens on that TCP port and sends whoever connects a
+//                        heartbeat line every wake and the report's lines, never waiting (a full socket loses the line).
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,6 +19,13 @@
 #endif
 #ifdef __PROSPERO__
 #include <pthread_np.h>
+#endif
+#if !defined(_WIN32)
+#include <errno.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #endif
 
 #include "cfg.h"
@@ -96,25 +106,134 @@ void hang_reporter(void (*fn)(char *buf, int n)) {
 
 // Each runtime thread's stack at the report (MKW_HANG_STACKS, default 1): the interrupted rip, then the frames below
 // the signal frame, named (prof_pc_describe). Threads idle on a condition variable are left out.
+static void raw_out(const char *line);   // below: one line straight to the kernel log (PS5)
+static char stk_line[SLOTS][1600];       // the report's stacks, logged through rt_log after the sampling
+static int nstk;
+
 static void stack_line(const char *name, uint32_t tid, void *const *f, int n, void *ctx) {
     (void)ctx;
-    char line[1600], d[200];
-    int o = snprintf(line, sizeof line, "hang watch: stack %-16s tid %u:", name, tid);
+    char d[200];
+    if (nstk >= SLOTS) return;
+    char *line = stk_line[nstk++];
+    int o = snprintf(line, sizeof stk_line[0], "hang watch: stack %-16s tid %u:", name, tid);
     // f[0] the interrupted rip; f[1] the handler, f[2] the signal trampoline, f[3] the interrupted function again (glibc's
     // backtrace from a handler): its callers follow from f[4]
-    for (int i = 0; i < n && o < (int)sizeof line - 220; i = i ? i + 1 : 4) {
+    for (int i = 0; i < n && o < (int)sizeof stk_line[0] - 220; i = i ? i + 1 : 4) {
         prof_pc_describe((uint64_t)(uintptr_t)f[i], d, sizeof d);
-        o += snprintf(line + o, sizeof line - (size_t)o, "%s %s", i ? " <" : "", d);
+        o += snprintf(line + o, sizeof stk_line[0] - (size_t)o, "%s %s", i ? " <" : "", d);
     }
-    rt_log("%s", line);
+    raw_out(line);
+}
+
+#ifdef __PROSPERO__
+int sceKernelDebugOutText(int channel, const char *text);   // libkernel (ps5platform/klog.h): straight to the kernel log
+#endif
+
+// The report's lines go out twice: first each one straight to the kernel log (PS5), with no lock of this process and
+// nothing queued, then through rt_log. On the PS5 the whole game went silent three times (hunt_6, huntd_3, huntg_1,
+// 29/11/2026), FTP hung on /data until the kill, and this watch, started long before, logged nothing: its rt_log waits
+// for the log's ring lock like everyone else, so a hang that holds the writers holds the report too.
+#define REPORT_LINES (SLOTS + REPORTERS + 1)
+static char rep_line[REPORT_LINES][600];
+
+// MKW_HANG_TCP: a third way out, through neither the kernel log nor a file. In huntj_10 and huntd_3 (29/11/2026) the
+// game's kernel log output stopped for good near frame 60 (a write of the kernel log thread that never returned) and
+// the log file ~25 s later: the report had no way left, and nothing told a frozen game from one still running with
+// both logs stuck. Only the watch thread touches these (stack_line runs in it too).
+void rt_log_writes(double *file_s, double *klog_s);   // main.c: seconds each log writer is in its current write
+#if !defined(_WIN32)
+static int hb_listen = -1, hb_conn = -1;
+
+static void hb_init(void) {
+    const char *e = cfg_get("MKW_HANG_TCP");
+    int port = e && *e ? atoi(e) : 0;
+    if (port <= 0 || port > 65535) return;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return;
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+#ifdef SO_NOSIGPIPE
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+#endif
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_port = htons((uint16_t)port);
+    a.sin_addr.s_addr = htonl(INADDR_ANY);
+    // no fcntl: the listening socket stays blocking and poll says when a connection waits (a PS5 title got EACCES,
+    // errno 13, from bind/listen/F_SETFL here: huntk_1, 29/11/2026)
+    const char *step = "bind";
+    if (bind(fd, (struct sockaddr *)&a, sizeof a) || (step = "listen", listen(fd, 1))) {
+        rt_log("hang watch: no TCP port %d (%s: errno %d)", port, step, errno);
+        close(fd);
+        return;
+    }
+    hb_listen = fd;
+    rt_log("hang watch: heartbeat and reports also on TCP port %d (MKW_HANG_TCP)", port);
+}
+
+static void hb_send(const char *line) {
+    if (hb_listen < 0) return;
+    if (hb_conn < 0) {
+        struct pollfd pf = {.fd = hb_listen, .events = POLLIN};
+        if (poll(&pf, 1, 0) != 1) return;
+        int c = accept(hb_listen, NULL, NULL);
+        if (c < 0) return;
+        int one = 1;
+#ifdef SO_NOSIGPIPE
+        setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+#endif
+        (void)one;
+        hb_conn = c;
+    }
+    char buf[1800];
+    int n = snprintf(buf, sizeof buf, "%s\n", line);
+    if (n <= 0) return;
+    if (n >= (int)sizeof buf) n = (int)sizeof buf - 1;
+#ifdef MSG_NOSIGNAL
+    ssize_t k = send(hb_conn, buf, (size_t)n, MSG_DONTWAIT | MSG_NOSIGNAL);
+#else
+    ssize_t k = send(hb_conn, buf, (size_t)n, MSG_DONTWAIT);
+#endif
+    if (k < 0 && errno != EAGAIN && errno != EWOULDBLOCK) close(hb_conn), hb_conn = -1;
+}
+#else
+static void hb_init(void) {}
+static void hb_send(const char *line) { (void)line; }
+#endif
+
+static void raw_out(const char *line) {
+    hb_send(line);   // first: the kernel log call below can block (huntj_10)
+#ifdef __PROSPERO__
+    char raw[700];
+    size_t len = strlen(line);
+    for (size_t at = 0; at < len || !at; at += 600) {   // pieces of 600: the platform's own lines stay under 900
+        snprintf(raw, sizeof raw, "[MKW hang] %.600s\n", line + at);
+        sceKernelDebugOutText(0, raw);
+        if (!len) break;
+    }
+#else
+    (void)line;
+#endif
+}
+
+static int report_line(int k, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static int report_line(int k, const char *fmt, ...) {
+    if (k >= REPORT_LINES) return k;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(rep_line[k], sizeof rep_line[k], fmt, ap);
+    va_end(ap);
+    raw_out(rep_line[k]);
+    return k + 1;
 }
 
 static void report(uint64_t frame, uint64_t stalled_ns) {
     uint64_t now = plat_now_ns();
     int n = __atomic_load_n(&nslots, __ATOMIC_ACQUIRE);
     if (n > SLOTS) n = SLOTS;
-    rt_log("hang watch: no present for %.1f s (frame %llu); %d threads have checkpoints:", stalled_ns / 1e9,
-           (unsigned long long)frame, n);
+    int k = report_line(0, "hang watch: no present for %.1f s (frame %llu); %d threads have checkpoints:",
+                        stalled_ns / 1e9, (unsigned long long)frame, n);
     for (int i = 0; i < n; i++) {
         const char *w = __atomic_load_n(&slots[i].where, __ATOMIC_ACQUIRE);
         uint64_t since = __atomic_load_n(&slots[i].since, __ATOMIC_RELAXED);
@@ -122,11 +241,11 @@ static void report(uint64_t frame, uint64_t stalled_ns) {
         uint64_t v = hv ? __atomic_load_n(&slots[i].val, __ATOMIC_RELAXED) : 0;
         if (!w) continue;   // registered, then set back to nothing: idle
         if (hv)
-            rt_log("hang watch:   %-16s tid %u: %s (%llu) for %.1f s", slots[i].name, slots[i].tid, w,
-                   (unsigned long long)v, since && now > since ? (now - since) / 1e9 : 0.0);
+            k = report_line(k, "hang watch:   %-16s tid %u: %s (%llu) for %.1f s", slots[i].name, slots[i].tid, w,
+                            (unsigned long long)v, since && now > since ? (now - since) / 1e9 : 0.0);
         else
-            rt_log("hang watch:   %-16s tid %u: %s for %.1f s", slots[i].name, slots[i].tid, w,
-                   since && now > since ? (now - since) / 1e9 : 0.0);
+            k = report_line(k, "hang watch:   %-16s tid %u: %s for %.1f s", slots[i].name, slots[i].tid, w,
+                            since && now > since ? (now - since) / 1e9 : 0.0);
     }
     int nr = __atomic_load_n(&nreporters, __ATOMIC_ACQUIRE);
     for (int i = 0; i < nr && i < REPORTERS; i++) {
@@ -135,14 +254,17 @@ static void report(uint64_t frame, uint64_t stalled_ns) {
         if (!fn) continue;
         buf[0] = 0;
         fn(buf, (int)sizeof buf);
-        if (buf[0]) rt_log("hang watch:   %s", buf);
+        if (buf[0]) k = report_line(k, "hang watch:   %s", buf);
     }
     static int stacks = -1;
     if (stacks < 0) stacks = cfg_get("MKW_HANG_STACKS") ? atoi(cfg_get("MKW_HANG_STACKS")) : 1;
-    if (stacks) {
+    nstk = 0;
+    if (stacks) {   // sampled before any rt_log of the report, which may wait as the hung threads do
         prof_names_init();
         plat_sample_stacks(stack_line, NULL);
     }
+    for (int i = 0; i < k && i < REPORT_LINES; i++) rt_log("%s", rep_line[i]);
+    for (int i = 0; i < nstk; i++) rt_log("%s", stk_line[i]);
 }
 
 static void watch_main(void *arg) {
@@ -156,10 +278,19 @@ static void watch_main(void *arg) {
     // reported once 10 s into a slow load, and the real hang that followed (after "sparse bind 2") went unreported.
     enum { REPEAT_S = 30, MAX_REPORTS = 8 };
     int reported = 0;
-    uint64_t next = limit;
+    uint64_t next = limit, t0 = moved;
+    hb_init();
     for (;;) {
         plat_sleep_ms(wake);
         uint64_t f = __atomic_load_n(&frame_seen, __ATOMIC_ACQUIRE), now = plat_now_ns();
+        if (hb_listen >= 0) {   // the game's frame, and how long each log writer has been in its current write
+            char hb[200];
+            double fw = 0, kw = 0;
+            rt_log_writes(&fw, &kw);
+            snprintf(hb, sizeof hb, "hb %.1f s frame %llu; log file write %.1f s, kernel log write %.1f s", (now - t0) / 1e9,
+                     (unsigned long long)f, fw, kw);
+            hb_send(hb);
+        }
         if (f != last) {
             if (reported) rt_log("hang watch: presents resumed at frame %llu after %.1f s", (unsigned long long)f,
                                  (now - moved) / 1e9);
