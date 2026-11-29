@@ -330,6 +330,7 @@ static const CfgRow rows[] = {
     K("GPU_MEM_LIMIT"),
     K("GPU_NAME"),
     K("GPU_ONLY_RELEASE"),
+    K("HANG_TCP"),
     K("HDR_FAKE"),
     K("HEADLESS"),
     K("HEAP_CENSUS"),

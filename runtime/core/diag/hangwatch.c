@@ -22,8 +22,8 @@
 #endif
 #if !defined(_WIN32)
 #include <errno.h>
-#include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -160,8 +160,11 @@ static void hb_init(void) {
     a.sin_family = AF_INET;
     a.sin_port = htons((uint16_t)port);
     a.sin_addr.s_addr = htonl(INADDR_ANY);
-    if (bind(fd, (struct sockaddr *)&a, sizeof a) || listen(fd, 1) || fcntl(fd, F_SETFL, O_NONBLOCK)) {
-        rt_log("hang watch: no TCP port %d (errno %d)", port, errno);
+    // no fcntl: the listening socket stays blocking and poll says when a connection waits (a PS5 title got EACCES,
+    // errno 13, from bind/listen/F_SETFL here: huntk_1, 29/11/2026)
+    const char *step = "bind";
+    if (bind(fd, (struct sockaddr *)&a, sizeof a) || (step = "listen", listen(fd, 1))) {
+        rt_log("hang watch: no TCP port %d (%s: errno %d)", port, step, errno);
         close(fd);
         return;
     }
@@ -172,6 +175,8 @@ static void hb_init(void) {
 static void hb_send(const char *line) {
     if (hb_listen < 0) return;
     if (hb_conn < 0) {
+        struct pollfd pf = {.fd = hb_listen, .events = POLLIN};
+        if (poll(&pf, 1, 0) != 1) return;
         int c = accept(hb_listen, NULL, NULL);
         if (c < 0) return;
         int one = 1;
@@ -179,7 +184,6 @@ static void hb_send(const char *line) {
         setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
 #endif
         (void)one;
-        fcntl(c, F_SETFL, O_NONBLOCK);
         hb_conn = c;
     }
     char buf[1800];
