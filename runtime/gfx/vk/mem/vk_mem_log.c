@@ -443,19 +443,23 @@ void vram_log(uint64_t frame) {
     // VMA by memory type (only those holding blocks), and the textures outside device-local memory: what the host heap's
     // blocks are, against the driver's heap usage above (a 4 GB card: VMA's host heap at 2.3 GB while the driver counted
     // 2.2 GB more in heap 0 than VMA's blocks there, prsA 23/11/2026).
+    // Each type's free space inside its blocks as its largest free range and how many there are: with the heap at its
+    // cap, a request larger than that range fails although the blocks hold free bytes (mem6d, 24/11/2026: 364 MiB free in
+    // heap0's blocks at its cap; a PS5 port of this code, discussion #944, saw its free memory split into 905 pieces).
     VmaTotalStatistics ts;
     vmaCalculateStatistics(c->vma, &ts);
-    char types[400] = "";
-    for (uint32_t i = 0, o = 0; i < c->mem_props.memoryTypeCount && i < VK_MAX_MEMORY_TYPES && o < sizeof types - 60; i++) {
+    char types[640] = "";
+    for (uint32_t i = 0, o = 0; i < c->mem_props.memoryTypeCount && i < VK_MAX_MEMORY_TYPES && o < sizeof types - 90; i++) {
         const VmaDetailedStatistics *d = &ts.memoryType[i];
         if (!d->statistics.blockCount) continue;
         VkMemoryPropertyFlags f = c->mem_props.memoryTypes[i].propertyFlags;
-        o += (uint32_t)snprintf(types + o, sizeof types - o, " type%u heap%u %s%s%s %.0f/%.0f MiB", i,
-                                c->mem_props.memoryTypes[i].heapIndex, f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT ? "D" : "-",
+        o += (uint32_t)snprintf(types + o, sizeof types - o, " type%u heap%u %s%s%s %.0f/%.0f MiB (free largest %.1f MiB of %u)",
+                                i, c->mem_props.memoryTypes[i].heapIndex, f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT ? "D" : "-",
                                 f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT ? "V" : "-", f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT ? "C" : "-",
-                                d->statistics.blockBytes / M, d->statistics.allocationBytes / M);
+                                d->statistics.blockBytes / M, d->statistics.allocationBytes / M,
+                                d->unusedRangeCount ? d->unusedRangeSizeMax / M : 0.0, d->unusedRangeCount);
     }
-    rt_log("mem: vram by type (blocks/allocated):%s; textures outside device-local memory %llu %.0f MiB", types,
+    rt_log("mem: vram by type (blocks/allocated, free ranges):%s; textures outside device-local memory %llu %.0f MiB", types,
            (unsigned long long)t.host_n, t.host_bytes / M);
     rt_log("mem: vram textures frame %llu epoch %u: BC1 %llu %.0f MiB, BC7 %llu %.0f MiB, other block %llu %.0f MiB, "
            "uncompressed %llu %.0f MiB; not looked up for >64 submits %llu %.0f MiB, >512 %llu %.0f MiB, >4096 %llu %.0f MiB",
