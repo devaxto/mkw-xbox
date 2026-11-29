@@ -460,7 +460,15 @@ static void tab_graphics(float scale) {
 
 static void rows_sound(void) {
     opt_slider("MKW_VOLUME", UI_MENU_VOLUME, 0, 100, UI_MENU_VOLUME_DESC, 5, "%.0f %%");
-#ifndef MKW_PS5_NATIVE   // the PS5's AudioOut is opened stereo (audio_mixer.c) and the title has no window to leave
+#ifdef MKW_PS5_NATIVE
+    {   // stereo or 5.1 on the 8-channel AudioOut port (audio_mixer.c, platform/ps5_audio.c), at the next start. The
+        // console cannot say what its output carries, so automatic is stereo there and the row shows it as Stereo.
+        static const char *const vals[] = {"2", "6"};
+        const char *names[2] = {menu_text(UI_MENU_SPEAKERS_STEREO), menu_text(UI_MENU_SPEAKERS_51)};
+        opt_choice_list("MKW_AUDIO_CHANNELS", UI_MENU_SPEAKERS, vals, names, 2, UI_MENU_SPEAKERS_DESC_PS5,
+                        strcmp(cfg_value("MKW_AUDIO_CHANNELS"), "6") ? 0 : 1);
+    }
+#else   // the title has no window to leave, so no background mute on the PS5
     {   // the game's 5.1 mix on a 6-channel output (audio/audio_mixer.c audio_output_channels), at the next start
         static const char *const vals[] = {"auto", "2", "6"};
         const char *names[3] = {menu_text(UI_MENU_FPS_AUTO), menu_text(UI_MENU_SPEAKERS_STEREO),

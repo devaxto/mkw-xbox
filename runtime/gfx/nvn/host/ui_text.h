@@ -88,6 +88,7 @@ typedef enum {
     // Sound
     UI_MENU_VOLUME, UI_MENU_VOLUME_DESC,
     UI_MENU_SPEAKERS, UI_MENU_SPEAKERS_DESC, UI_MENU_SPEAKERS_STEREO, UI_MENU_SPEAKERS_51,   // and UI_MENU_FPS_AUTO
+    UI_MENU_SPEAKERS_DESC_PS5,   // the PS5's row: stereo or 5.1, no automatic choice (audio_mixer.c)
     UI_MENU_BACKGROUND_MUTE, UI_MENU_BACKGROUND_MUTE_DESC,
 
     // Controls
