@@ -461,12 +461,16 @@ void vram_log(uint64_t frame) {
     }
     rt_log("mem: vram by type (blocks/allocated, free ranges):%s; textures outside device-local memory %llu %.0f MiB", types,
            (unsigned long long)t.host_n, t.host_bytes / M);
+    int64_t failed, failed_rt;
+    vk_tex_failed_counts(&failed, &failed_rt);
     rt_log("mem: vram textures frame %llu epoch %u: BC1 %llu %.0f MiB, BC7 %llu %.0f MiB, other block %llu %.0f MiB, "
-           "uncompressed %llu %.0f MiB; not looked up for >64 submits %llu %.0f MiB, >512 %llu %.0f MiB, >4096 %llu %.0f MiB",
+           "uncompressed %llu %.0f MiB; not looked up for >64 submits %llu %.0f MiB, >512 %llu %.0f MiB, >4096 %llu %.0f MiB; "
+           "GPU-pool targets in own memory %llu %.0f MiB; images not made %lld (GPU-pool targets %lld)",
            (unsigned long long)frame, t.epoch, (unsigned long long)t.cls_n[0], t.cls_bytes[0] / M,
            (unsigned long long)t.cls_n[1], t.cls_bytes[1] / M, (unsigned long long)t.cls_n[2], t.cls_bytes[2] / M,
            (unsigned long long)t.cls_n[3], t.cls_bytes[3] / M, (unsigned long long)t.idle_n[0], t.idle_bytes[0] / M,
-           (unsigned long long)t.idle_n[1], t.idle_bytes[1] / M, (unsigned long long)t.idle_n[2], t.idle_bytes[2] / M);
+           (unsigned long long)t.idle_n[1], t.idle_bytes[1] / M, (unsigned long long)t.idle_n[2], t.idle_bytes[2] / M,
+           (unsigned long long)t.gpu_target_n, t.gpu_target_bytes / M, (long long)failed, (long long)failed_rt);
 }
 
 // MKW_MEMORY and the knobs of every part of the memory layer, once the device class is known.

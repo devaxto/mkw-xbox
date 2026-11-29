@@ -392,6 +392,8 @@ void vk_dcache_dpool_stats(int *live_pools, int *retiring_pools);
 const VmaDeviceMemoryCallbacks *vk_headroom_callbacks(void);
 void vk_headroom_start(void);
 void vk_tex_pool_stats(uint64_t *block_bytes, uint64_t *alloc_bytes);   // the pool's blocks and allocations (vk_tex_image.c)
+// Images that could not be made, since start: all, and the render targets of GPU-only pools among them (vk_tex_image.c).
+void vk_tex_failed_counts(int64_t *all, int64_t *gpu_targets);
 void vk_tex_pool_start(void);   // MKW_VK_TEX_POOL_MIN: texture memory made at start (vk_tex_image.c)
 void vk_tex_pool_stop(void);    // after image destruction, before destroying the VMA allocator
 void vk_headroom_stop(void);   // before vmaDestroyAllocator
@@ -754,6 +756,9 @@ typedef struct {
     // Live and released entries whose memory is not device-local: VMA's AUTO_PREFER_DEVICE puts an image in the host
     // heap once the device-local one is at MKW_GPU_MEM_LIMIT's cap, where an allocation does not fail.
     uint64_t host_n, host_bytes;
+    // Render targets in a GPU-only pool (address in the GPU window) that could not alias its memory and took their own:
+    // they compete with the textures for the device-local heap (mem7, 29/11/2026: the scene black at the 2nd race).
+    uint64_t gpu_target_bytes, gpu_target_n;
     uint32_t epoch;
 } VkTexCensus;
 void vk_texture_census(VkTexCensus *s);

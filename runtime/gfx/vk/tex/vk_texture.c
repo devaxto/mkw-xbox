@@ -237,8 +237,10 @@ void vk_texture_census(VkTexCensus *s) {
                     if (e->pub.layers > 1 || e->pub.depth > 1) s->astc_rgba_arr_bytes += bytes;
                 }
             } else {
-                if (e->pub.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))
+                if (e->pub.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
                     s->target_bytes += bytes, s->target_n += bytes != 0;
+                    if (nvn_gpu_only(e->pub.addr)) s->gpu_target_bytes += bytes, s->gpu_target_n += bytes != 0;
+                }
                 if (e->pub.gpu_owned)
                     s->gpu_owned_bytes += bytes, s->gpu_owned_n += bytes != 0;
                 else if (e->pub.mirrored)
