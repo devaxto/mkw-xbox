@@ -394,6 +394,8 @@ static const CfgRow rows[] = {
     K("PROFILE_RENDER"),
     K("PROFILE_US"),
     K("PS5_FAST_LOCK"),
+    K("PS5_HAPTICS"),
+    K("PS5_HAPTICS_GAIN"),
     K("PS5_CCX"),
     K("PS5_PRIO_INHERIT"),
     K("PRESENT_COPY"),

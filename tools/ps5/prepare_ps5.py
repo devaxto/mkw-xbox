@@ -1136,7 +1136,10 @@ def main() -> int:
             save_state(work, state)
 
         rt_hash = hashlib.sha256(layout["rt_obj"].read_bytes()).hexdigest()[:16]
-        link_key = f"{comp_key}:{rt_hash}"
+        # The dependency archives too: a rebuilt libvpx.a (build_libvpx.py) left the previous link in place.
+        dep_hash = hashlib.sha256(b"".join(hashlib.sha256(p.read_bytes()).digest()
+                                           for p in layout["dep_libs"])).hexdigest()[:16]
+        link_key = f"{comp_key}:{rt_hash}:{dep_hash}"
         if done_map.get("link") == link_key and (out_dir / "eboot.bin").is_file() and (out_dir / "pitstop-game.id").is_file():
             emit("skip", "link")
         else:

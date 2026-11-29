@@ -90,16 +90,18 @@ void rt_log_slow_stats(uint64_t *n, uint64_t *ns, uint64_t *max) {
 
 #ifdef MKW_PS5_NATIVE
 // The platform's stderr, the stream into the kernel log, once stderr_capture has replaced it: only the log thread (or
-// a flush) waits for it.
-static FILE *g_klog;
+// a flush) writes to it, after the file and through its descriptor made non-blocking. A kernel-log write can block for
+// seconds (g_slow_*), and while it did every line after it waited, the file's too. A full kernel-log pipe now loses
+// its lines there, never in the file.
+static int g_klog_fd = -1;
 #endif
 
 // The slow part: stderr and the log file. One writer at a time (the log thread, or rt_log_flush).
 static void log_sink(const char *p, size_t n) {
     uint64_t t0 = plat_now_ns();
 #ifdef MKW_PS5_NATIVE
-    FILE *out = __atomic_load_n(&g_klog, __ATOMIC_ACQUIRE);
-    fwrite(p, 1, n, out ? out : stderr);
+    int klog = __atomic_load_n(&g_klog_fd, __ATOMIC_ACQUIRE);
+    if (klog < 0) fwrite(p, 1, n, stderr);
 #else
     fwrite(p, 1, n, stderr);
 #endif
@@ -112,6 +114,14 @@ static void log_sink(const char *p, size_t n) {
             plat_append_write(g_log_file, cut, sizeof cut - 1);
         }
     }
+#ifdef MKW_PS5_NATIVE
+    if (klog >= 0) {
+        // -1 with EAGAIN when the kernel log's pipe is full, or a short count when it is nearly full (the kernel log gets
+        // part of the line): the whole line is in the file either way
+        ssize_t w = write(klog, p, n);
+        (void)w;
+    }
+#endif
     uint64_t dt = plat_now_ns() - t0;
     if (dt >= 20000000ull) {
         __atomic_add_fetch(&g_slow_n, 1, __ATOMIC_RELAXED), __atomic_add_fetch(&g_slow_ns, dt, __ATOMIC_RELAXED);
@@ -260,10 +270,13 @@ static void stderr_capture(void) {
     if (!w) goto failed_pipe;
     setvbuf(w, NULL, _IOLBF, 0);
     fflush(stderr);
-    __atomic_store_n(&g_klog, stderr, __ATOMIC_RELEASE);
+    int klog = fileno(stderr);
+    int klog_nb = klog >= 0 && fcntl(klog, F_SETFL, fcntl(klog, F_GETFL) | O_NONBLOCK) == 0;
+    __atomic_store_n(&g_klog_fd, klog, __ATOMIC_RELEASE);
     __atomic_store_n(&g_err_read, fds[0], __ATOMIC_RELEASE);
     stderr = w;
-    fprintf(stderr, "[host] log: stderr goes through the log thread\n");
+    fprintf(stderr, "[host] log: stderr goes through the log thread; the kernel log %s\n",
+            klog_nb ? "never blocks it (a full pipe loses lines there)" : "can still block it (not made non-blocking)");
     return;
 failed_pipe:
     close(fds[0]), close(fds[1]);
