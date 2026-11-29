@@ -37,6 +37,23 @@ than the log): the median of its 60-second frame-time windows, or of its race wi
 `MKW_TRACE=perf`. Left out: reports without a log, runs with frame generation on, and crash reports (those through
 RecompLauncher carry only the end of the log).
 
+## PS5 Grand Prix, 1 player
+
+Measured on a base PS5 (30/11/2026, Mario Kart World 1.8.0, 1080p, `ps5-0.3.0-112-g39a6772c`, after the CCX pinning
+fix of PR #52): the Grand Prix benchmark (`tools/ps5/bench.py run HOST --mode gp --runs 3`, 210 s from the first
+race's start, the PS5 profile as it ships: 60 fps, frame generation off, no `MKW_TRACE=perf`). Race speed is the mean
+of the log's 5-second `game: speed` lines.
+
+| Run | Average frame time | 1% low | 0.1% low | Worst frame | Frames over 33.3 ms (over 50 ms) | Race speed |
+|---|---|---|---|---|---|---|
+| main1130b1 | 16.81 ms (59.5 fps) | 43.1 fps | 23.8 fps | 198.7 ms | 24 of 12,489 (8) | 0.97x |
+| main1130b2 | 16.78 ms (59.6 fps) | 43.8 fps | 23.0 fps | 179.3 ms | 23 of 12,515 (7) | 0.97x |
+| main1130b3 | 16.79 ms (59.6 fps) | 43.8 fps | 22.7 fps | 177.0 ms | 23 of 12,509 (8) | 0.97x |
+
+The same benchmark of `ps5-0.3.0-109-g53273c6f` (before PR #52) the same morning gave 16.79-16.80 ms and 1% lows of
+43.7-43.8 fps in two runs; the other one froze about 210 s in, after a menu (its log fell silent), most likely the
+freeze that PR #52 fixes (not proven).
+
 ## PS5 split screen
 
 Measured on a base PS5 (22/11/2026, Mario Kart World 1.8.0, 1080p, `ps5-0.1.0-12-g77aae4a`, the same build for every
