@@ -43,6 +43,10 @@ typedef struct Start {
 static pthread_mutex_t live_lock = PTHREAD_MUTEX_INITIALIZER;
 static Start *live;
 static uint64_t default_mask;
+// plat_guest_affinity: the processors of the game's own threads ("guest", "guest main"), 0 none. Kept apart from
+// default_mask so that pinning the game to one CCX does not pin every runtime thread there too.
+static uint64_t guest_mask;
+static int is_guest_name(const char *name) { return !strncmp(name, "guest", 5); }
 static pthread_t main_pthread;
 static uint32_t main_tid;
 static int base_prio = -1;
@@ -82,7 +86,8 @@ static void *start_thread(void *arg) {
         pthread_setname_np(start->thread, name);
 #endif
     }
-    uint64_t dmask = __atomic_load_n(&default_mask, __ATOMIC_ACQUIRE);
+    uint64_t gmask = __atomic_load_n(&guest_mask, __ATOMIC_ACQUIRE);
+    uint64_t dmask = gmask && is_guest_name(start->name) ? gmask : __atomic_load_n(&default_mask, __ATOMIC_ACQUIRE);
     if (dmask) plat_thread_affinity(NULL, dmask);
     start->want = PRIO_UNSET;
     self_start = start;
@@ -260,8 +265,27 @@ int plat_process_affinity(uint64_t mask) {
     int ok = 1;
     if (main_pthread) ok &= set_pthread_affinity(main_pthread, mask);
     pthread_mutex_lock(&live_lock);
+    uint64_t gmask = __atomic_load_n(&guest_mask, __ATOMIC_ACQUIRE);
     for (const Start *thread = live; thread; thread = thread->next)
-        if (thread->thread) ok &= set_pthread_affinity(thread->thread, mask);
+        if (thread->thread && !(gmask && is_guest_name(thread->name))) ok &= set_pthread_affinity(thread->thread, mask);
+    pthread_mutex_unlock(&live_lock);
+    return ok;
+}
+
+// The game's threads only, now and when they start (0: back to the process's mask). Why: with MKW_PS5_CCX the whole
+// process was pinned to CCX-0's 8 processors (plat_process_affinity) and froze about once in 20 benches, ~8 cores
+// busy for minutes, every other thread silent (huntn_21, check_3/4, 30/11/2026): this scheduler does not preempt a
+// running thread for a woken one of better priority, nor move a queued thread while no processor idles, so once all 8
+// ran spinners the thread they spun for, queued on one of them, never ran. The game runs at most 6 virtual cores'
+// threads at once (kernel_cores.c), so on 8 processors of their own two always come free.
+int plat_guest_affinity(uint64_t mask) {
+    __atomic_store_n(&guest_mask, mask, __ATOMIC_RELEASE);
+    uint64_t to = mask ? mask : __atomic_load_n(&default_mask, __ATOMIC_ACQUIRE);
+    if (!to) return 0;
+    int ok = 1;
+    pthread_mutex_lock(&live_lock);
+    for (const Start *thread = live; thread; thread = thread->next)
+        if (thread->thread && is_guest_name(thread->name)) ok &= set_pthread_affinity(thread->thread, to);
     pthread_mutex_unlock(&live_lock);
     return ok;
 }

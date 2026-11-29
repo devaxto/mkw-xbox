@@ -110,12 +110,34 @@ static void raw_out(const char *line);   // below: one line straight to the kern
 static char stk_line[SLOTS][1600];       // the report's stacks, logged through rt_log after the sampling
 static int nstk;
 
+extern int64_t plat_sample_emit_cpu_ns;   // platform/common.c: the emitted thread's CPU time, -1 it did not answer
+extern int plat_sample_emit_core;
+void kern_dump_threads_out(void (*out)(const char *line));   // kernel_diag.c
+
+// Threads that did not answer the stack signal in 200 ms: they got no CPU (huntn_21, 30/11/2026: the process kept
+// ~8 cores busy for 300 s while the watch, the logs and the console's FTP server all stopped). Listed a few per line.
+static char starved[600];
+static int nstarved;
+static void starved_flush(void) {
+    if (nstarved) raw_out(starved);
+    nstarved = 0, starved[0] = 0;
+}
+
 static void stack_line(const char *name, uint32_t tid, void *const *f, int n, void *ctx) {
     (void)ctx;
     char d[200];
+    if (plat_sample_emit_cpu_ns < 0) {
+        size_t at = strlen(starved);
+        if (at > sizeof starved - 48) starved_flush(), at = 0;
+        if (!at) at = (size_t)snprintf(starved, sizeof starved, "hang watch: no answer in 200 ms (no CPU):");
+        snprintf(starved + at, sizeof starved - at, " %s %u,", name, tid);
+        nstarved++;
+        return;
+    }
     if (nstk >= SLOTS) return;
     char *line = stk_line[nstk++];
-    int o = snprintf(line, sizeof stk_line[0], "hang watch: stack %-16s tid %u:", name, tid);
+    int o = snprintf(line, sizeof stk_line[0], "hang watch: stack %-16s tid %u (cpu %.3f s, on cpu %d):", name, tid,
+                     plat_sample_emit_cpu_ns / 1e9, plat_sample_emit_core);
     // f[0] the interrupted rip; f[1] the handler, f[2] the signal trampoline, f[3] the interrupted function again (glibc's
     // backtrace from a handler): its callers follow from f[4]
     for (int i = 0; i < n && o < (int)sizeof stk_line[0] - 220; i = i ? i + 1 : 4) {
@@ -248,6 +270,17 @@ static void report(uint64_t frame, uint64_t stalled_ns) {
             k = report_line(k, "hang watch:   %-16s tid %u: %s for %.1f s", slots[i].name, slots[i].tid, w,
                             since && now > since ? (now - since) / 1e9 : 0.0);
     }
+    // Lock-free parts first (huntn_21: everything that waits on another thread may wait for ever): every thread's
+    // stack (a thread that answers is running; the cpu time says how much it ran since the last report), then each
+    // guest thread's state, then the reporters, which call into the driver.
+    static int stacks = -1;
+    if (stacks < 0) stacks = cfg_get("MKW_HANG_STACKS") ? atoi(cfg_get("MKW_HANG_STACKS")) : 1;
+    nstk = 0;
+    if (stacks) {   // sampled before any rt_log of the report, which may wait as the hung threads do
+        plat_sample_stacks(stack_line, NULL);
+        starved_flush();
+    }
+    kern_dump_threads_out(raw_out);
     int nr = __atomic_load_n(&nreporters, __ATOMIC_ACQUIRE);
     for (int i = 0; i < nr && i < REPORTERS; i++) {
         void (*fn)(char *, int) = __atomic_load_n(&reporters[i], __ATOMIC_ACQUIRE);
@@ -257,15 +290,14 @@ static void report(uint64_t frame, uint64_t stalled_ns) {
         fn(buf, (int)sizeof buf);
         if (buf[0]) k = report_line(k, "hang watch:   %s", buf);
     }
-    static int stacks = -1;
-    if (stacks < 0) stacks = cfg_get("MKW_HANG_STACKS") ? atoi(cfg_get("MKW_HANG_STACKS")) : 1;
-    nstk = 0;
-    if (stacks) {   // sampled before any rt_log of the report, which may wait as the hung threads do
-        prof_names_init();
-        plat_sample_stacks(stack_line, NULL);
-    }
+    // With the TCP heartbeat on, every line is already out twice (kernel log, TCP): the copy through rt_log is left
+    // out, since its ring lock may be held by a thread that gets no CPU and the watch would then never report again.
+    if (hb_listen >= 0) return;
     for (int i = 0; i < k && i < REPORT_LINES; i++) rt_log("%s", rep_line[i]);
     for (int i = 0; i < nstk; i++) rt_log("%s", stk_line[i]);
+#ifndef __PROSPERO__
+    kern_dump_threads();   // the raw lines above reach only a TCP client here
+#endif
 }
 
 static void watch_main(void *arg) {
@@ -280,6 +312,18 @@ static void watch_main(void *arg) {
     enum { REPEAT_S = 30, MAX_REPORTS = 8 };
     int reported = 0;
     uint64_t next = limit, t0 = moved;
+    prof_names_init();   // here, not at a report: it reads the symbol file and allocates
+#ifdef __PROSPERO__
+    // Above every game and runtime thread (256 is the PS5's best; all others run at the process's 700 unless
+    // MKW_THREAD_PRIO): in huntn_21 the game spun on ~8 cores and this thread, which only sleeps, never ran again.
+    {
+        int was = pthread_getprio(pthread_self()), rc = -1;
+        static const int want[] = {256, 300, 400, 500};
+        for (int i = 0; i < 4 && rc; i++) rc = pthread_setprio(pthread_self(), want[i]);
+        rt_log("hang watch: thread priority %d -> %d%s", was, pthread_getprio(pthread_self()),
+               rc ? " (could not raise it)" : "");
+    }
+#endif
     hb_init();
     for (;;) {
         plat_sleep_ms(wake);
