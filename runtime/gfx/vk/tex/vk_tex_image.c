@@ -366,7 +366,48 @@ static void alpha_job(void *arg, uint32_t i0, uint32_t i1) {
     }
 }
 
+static int astc_alpha_one_(const uint8_t *p, uint64_t size, int bw, int bh);
+
+// MKW_ALPHA_CACHE (default 0; "ab"): astc_alpha_one's answers kept by the storage's hash (XXH3, vk_texpre_hash), its
+// size and block size, so a texture made again from the same bytes (a pool imported again, an entry evicted and made
+// again) reads its answer instead of decoding its alpha blocks. 1.8.0 GP, boot to the race's end (wws-1..3,
+// 01/12/2026): ~8,800 images made, ~2,650 of them decoded, 572-613 ms in all, ~220 us each, the bulk of the ~80 us a
+// new texture took in the replay's slow precheck passes (138 made in 10.9 ms). The hash reads the bytes once; the
+// decode reads them and decodes every alpha-mode block. TRACE=perf: hits counted on the "ASTC BC1" lines.
+#define ALPHA_CACHE 16384u
+static struct { uint64_t h, size; uint8_t bw, bh, one, used; } alpha_cache[ALPHA_CACHE];
+static PlatMutex alpha_lock = PLAT_MUTEX_INIT;
+static volatile int64_t alpha_hits, alpha_misses;
+static int alpha_cache_k = -1;
+
 static int astc_alpha_one(const uint8_t *p, uint64_t size, int bw, int bh) {
+    if (alpha_cache_k < 0) alpha_cache_k = rt_knob("ALPHA_CACHE", "0");
+    if (!RT_KNOB_ON(alpha_cache_k) || !size) return astc_alpha_one_(p, size, bw, bh);
+    uint64_t h = vk_texpre_hash(p, size);
+    uint32_t i0 = (uint32_t)(h ^ h >> 32) % ALPHA_CACHE;
+    plat_mutex_lock(&alpha_lock);
+    for (uint32_t k = 0, i = i0; k < 8; k++, i = (i + 1) % ALPHA_CACHE)
+        if (alpha_cache[i].used && alpha_cache[i].h == h && alpha_cache[i].size == size && alpha_cache[i].bw == bw &&
+            alpha_cache[i].bh == bh) {
+            int one = alpha_cache[i].one;
+            plat_mutex_unlock(&alpha_lock);
+            __atomic_add_fetch(&alpha_hits, 1, __ATOMIC_RELAXED);
+            return one;
+        }
+    plat_mutex_unlock(&alpha_lock);
+    int one = astc_alpha_one_(p, size, bw, bh);
+    __atomic_add_fetch(&alpha_misses, 1, __ATOMIC_RELAXED);
+    plat_mutex_lock(&alpha_lock);
+    uint32_t i = i0;   // a free one of the 8, else the first (replaced)
+    for (uint32_t k = 0, j = i0; k < 8; k++, j = (j + 1) % ALPHA_CACHE)
+        if (!alpha_cache[j].used) { i = j; break; }
+    alpha_cache[i].h = h, alpha_cache[i].size = size, alpha_cache[i].bw = (uint8_t)bw, alpha_cache[i].bh = (uint8_t)bh;
+    alpha_cache[i].one = (uint8_t)one, alpha_cache[i].used = 1;
+    plat_mutex_unlock(&alpha_lock);
+    return one;
+}
+
+static int astc_alpha_one_(const uint8_t *p, uint64_t size, int bw, int bh) {
     if (make_fast < 0) make_fast = rt_knob("TEX_MAKE_FAST", "1");
     uint64_t blocks = size / 16;
     if (RT_KNOB_ON(make_fast) && blocks >= 4 * ALPHA_RANGE) {
@@ -621,8 +662,9 @@ Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
         for (int i = 0; i < 6; i++) all += why[i];
         if (all % 256 == 0)
             rt_log("vk: ASTC BC1 (MKW_ASTC_BC1): %d of %d images; BC7 for 4096+ %d, no CPU storage %d, GPU-only %d, "
-                   "sparse %d, alpha %d (BC1 for alpha 1 decoded in every texel %d, %.0f ms decoding)", why[0], all,
-                   why[1], why[2], why[3], why[4], why[5], alpha_one, alpha_ns / 1e6);
+                   "sparse %d, alpha %d (BC1 for alpha 1 decoded in every texel %d, %.0f ms decoding; MKW_ALPHA_CACHE hits %lld, "
+                   "misses %lld)", why[0], all, why[1], why[2], why[3], why[4], why[5], alpha_one, alpha_ns / 1e6,
+                   (long long)alpha_hits, (long long)alpha_misses);
     }
     if (!tex_vk_format_supported(&f)) {
         log_limited(&n_unsupported, "texture format %#x: VkFormat %d lacks features %#x", d->format, (int)f.vk, (unsigned)f.need);
