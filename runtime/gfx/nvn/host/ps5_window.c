@@ -40,13 +40,20 @@ static int supports_display(VkPhysicalDevice device, uint32_t plane, VkDisplayKH
     return found;
 }
 
-static uint64_t mode_score(VkDisplayModeParametersKHR mode) {
+static uint64_t mhz_diff(uint64_t a, uint64_t b) { return a < b ? b - a : a - b; }
+
+static uint64_t mode_score(VkDisplayModeParametersKHR mode, int want_120) {
     // Prefer the 1080p60 mode used by the native template. Rank alternatives
     // by their distance from that extent and refresh.
+    // With frame generation on at start (MKW_FRAMEGEN not off), a 119.88/120 Hz mode of the same size wins: VideoOut
+    // offers FIFO only, so a race at 60 fps can show its made frames only on 120 refreshes a second (60 Hz: auto makes
+    // none, 2x halves the game). Any other rate stays behind the 60 Hz ones: 100 Hz splits no game rate evenly. Idea
+    // from dkb-ps5-recomp's dkb_display_ps5.c (GPL-3.0, no code), which shows 60 -> 120 that way on the same console.
     uint64_t w = mode.visibleRegion.width, h = mode.visibleRegion.height, hz = mode.refreshRate;
     uint64_t dw = w < 1920 ? 1920 - w : w - 1920;
     uint64_t dh = h < 1080 ? 1080 - h : h - 1080;
-    uint64_t dr = hz < 60000 ? 60000 - hz : hz - 60000;
+    uint64_t dr = want_120 && mhz_diff(hz, 120000) <= 1000 ? mhz_diff(hz, 120000)
+                                                          : (want_120 ? 2000 : 0) + mhz_diff(hz, 60000);
     return (dw + dh) * 1000000 + dr;
 }
 
@@ -66,7 +73,7 @@ static void choose_mode(VkPhysicalDevice device, const VkDisplayPropertiesKHR *d
             for (uint32_t i = 0; i < mode_count; i++) {
                 VkDisplayModeParametersKHR mode = modes[i].parameters;
                 if (!mode.visibleRegion.width || !mode.visibleRegion.height || !mode.refreshRate) continue;
-                uint64_t candidate = mode_score(mode);
+                uint64_t candidate = mode_score(mode, vk_fg_wanted());
                 if (candidate >= *score) continue;
                 VkDisplayPlaneCapabilitiesKHR caps;
                 if (vkGetDisplayPlaneCapabilitiesKHR(device, modes[i].displayMode, plane, &caps) != VK_SUCCESS ||
@@ -143,8 +150,9 @@ VkSurfaceKHR wsys_surface(VkInstance instance) {
     __atomic_store_n(&display_size, ((uint64_t)selected.extent.width << 32) | selected.extent.height, __ATOMIC_RELEASE);
     gfx_window_set_refresh(selected.refresh_mhz / 1000.0);
     gfx_window_focus_changed(1);
-    rt_log("gfx: PS5 direct display %ux%u at %.3f Hz", selected.extent.width, selected.extent.height,
-           selected.refresh_mhz / 1000.0);
+    // The mode is picked once: frame generation switched on later in the menu keeps this rate until a restart.
+    rt_log("gfx: PS5 direct display %ux%u at %.3f Hz%s", selected.extent.width, selected.extent.height,
+           selected.refresh_mhz / 1000.0, vk_fg_wanted() ? " (frame generation on: 120 Hz preferred)" : "");
     return selected.surface;   // gfx_present.c owns and destroys it from here
 }
 
