@@ -245,6 +245,11 @@ void make_fresh(Tex *e);
 // MKW_ASTC_BC1_ALPHA: ASTC bytes going into a BC1 image checked for alpha below 1 (vk_tex_image.c)
 void vk_astc_bc1_alpha_note(uint64_t addr, const uint8_t *src, size_t size, uint32_t bw, uint32_t bh, const char *path);
 void make_fresh_snap(Tex *e);
+// The storage hash the ASTC alpha check (MKW_ALPHA_CACHE) just took on this thread, handed to the first upload's
+// MKW_ARM_DEFER hash of the same bytes (one XXH3 pass a new texture less): tex_hash_note stores it, tex_hash_take
+// returns it once when (p, n) match and hashes otherwise. (vk_tex_image.c)
+void tex_hash_note(const void *p, uint64_t n, uint64_t h);
+uint64_t tex_hash_take(const void *p, uint64_t n);
 void upload_first(Tex *e);   // MKW_PRECHECK_MAKE: a new entry's first upload, on a decode pool thread
 // MKW_PRECHECK_MAKE (vk_tex_slots.c): set on a thread that makes and uploads entries no one else sees yet, without
 // tex_lock: create_tex gives up instead of freeing memory (released and idle entries are tex_lock's), upload stages

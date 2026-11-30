@@ -279,14 +279,20 @@ int vk_texture_checked(int id, uint32_t ep) {
 // to the caller's serial vk_texture_by_id_locked. The caller holds tex_lock throughout: nothing else changes the
 // entries meanwhile. Rsplit bench (28/11/2026): the precheck was 1.5 ms of a normal frame's replay and 4-6.7 ms in the
 // frames over 20 ms, done on the replay thread while the chunk threads waited for the walk.
-typedef struct { TexSlot *s; Tex *e; int id; uint32_t prev, now; int res; } PeekItem;
+typedef struct { TexSlot *s; Tex *e; int id; uint32_t prev, now; int res, pending; } PeekItem;
 static PeekItem *pk_items;
 static uint32_t pk_cap;
 
 static void peek_range(void *arg, uint32_t i0, uint32_t i1) {
     PeekItem *it = arg;
-    for (uint32_t i = i0; i < i1; i++)
+    for (uint32_t i = i0; i < i1; i++) {
+        if (it[i].pending) {   // MKW_ARM_DEFER: pages not armed yet; the check is the bytes against the upload's hash
+            const Tex *e = it[i].e;
+            it[i].res = vk_texpre_hash(e->t.mem, e->t.L.size) == e->rhash ? 0 : 1, it[i].now = e->wgen;
+            continue;
+        }
         it[i].res = vk_mem_changed_peek(it[i].e->pub.addr, it[i].e->t.L.size, it[i].prev, &it[i].now);
+    }
 }
 
 int vk_texture_precheck_par(const uint32_t *ids, int n, uint32_t ep) {
@@ -307,7 +313,11 @@ int vk_texture_precheck_par(const uint32_t *ids, int n, uint32_t ep) {
         if (!e || s->cgen != agen[sinfo[id] & 0xffff] || s->cepoch == ep || e->checked == ep || !e->uploaded ||
             !e->pub.mirrored || e->pub.gpu_owned || e->up_pending)
             continue;
-        pk_items[m++] = (PeekItem){.s = s, .e = e, .id = id, .prev = e->wgen};
+        // MKW_ARM_DEFER's waiting entries: their hash check in parallel too (the serial make_fresh_snap did it one by
+        // one); a written one is left to the serial check, which uploads it again
+        int pending = e->arm_pending && e->rhash_nup == e->n_up && e->n_up && e->t.mem;
+        if (e->arm_pending && !pending) continue;
+        pk_items[m++] = (PeekItem){.s = s, .e = e, .id = id, .prev = e->wgen, .pending = pending};
     }
     if (m < 64 || !astc_mt_for(peek_range, pk_items, m, 64)) return 0;   // (pool busy: the serial path does all)
     int done = 0;

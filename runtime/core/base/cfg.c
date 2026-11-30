@@ -243,6 +243,7 @@ static const CfgRow rows[] = {
     K("ADDR_SPIN"),
     K("ADDR_SPIN_US"),
     K("ALPHA_CACHE"),
+    K("ALPHA_CACHE_FILE"),
     K("APP_POOL"),
     K("ARM_DEFER"),
     K("ASSUME_FOCUS"),

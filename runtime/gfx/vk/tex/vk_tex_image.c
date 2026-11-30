@@ -380,10 +380,94 @@ static PlatMutex alpha_lock = PLAT_MUTEX_INIT;
 static volatile int64_t alpha_hits, alpha_misses;
 static int alpha_cache_k = -1;
 
+// MKW_ALPHA_CACHE_FILE (default 1, with MKW_ALPHA_CACHE): the answers kept in <game dir>/astc-alpha-cache.bin across
+// launches. Each is the answer for those exact bytes (hash, size and block size), so a texture of any launch, version
+// or course reads it again; within one launch 67 % of the checks hit (boot and one race), 89 % over a full Grand Prix
+// (acache*, acache-watch, 01/12/2026), the misses ~360 ms of decoding a session, at loads and race starts. Read once at
+// the first check; written by a thread of its own every 30 s with new answers (the PS5's file writes can block for
+// seconds: never on the replay thread).
+static volatile int alpha_dirty;   // alpha_lock: answers since the last write
+static void alpha_saver(void *arg) {
+    (void)arg;
+    plat_thread_background();
+    plat_thread_priority(PLAT_PRIO_LOWEST);
+    char path[1024];
+    snprintf(path, sizeof path, "%s/astc-alpha-cache.bin", cfg_game_dir());
+    static uint8_t buf[16 + ALPHA_CACHE * 24];
+    for (;;) {
+        plat_sleep_ms(30000);
+        plat_mutex_lock(&alpha_lock);
+        if (!alpha_dirty) { plat_mutex_unlock(&alpha_lock); continue; }
+        alpha_dirty = 0;
+        uint32_t n = 0;
+        memcpy(buf, "MKWALPH1", 8);
+        for (uint32_t i = 0; i < ALPHA_CACHE; i++) {
+            if (!alpha_cache[i].used) continue;
+            uint8_t *o = buf + 16 + (size_t)n * 24;
+            memcpy(o, &alpha_cache[i].h, 8), memcpy(o + 8, &alpha_cache[i].size, 8);
+            o[16] = alpha_cache[i].bw, o[17] = alpha_cache[i].bh, o[18] = alpha_cache[i].one;
+            memset(o + 19, 0, 5);
+            n++;
+        }
+        memcpy(buf + 8, &n, 4), memset(buf + 12, 0, 4);
+        plat_mutex_unlock(&alpha_lock);
+        if (!plat_file_write_atomic(path, buf, 16 + (size_t)n * 24)) rt_log("vk: cannot write %s", path);
+    }
+}
+static void alpha_file_load(void) {
+    static int done;
+    if (__atomic_load_n(&done, __ATOMIC_ACQUIRE)) return;
+    plat_mutex_lock(&alpha_lock);
+    if (done) { plat_mutex_unlock(&alpha_lock); return; }
+    __atomic_store_n(&done, 1, __ATOMIC_RELEASE);
+    plat_mutex_unlock(&alpha_lock);
+    if (!rt_knob("ALPHA_CACHE_FILE", "1")) return;
+    char path[1024];
+    snprintf(path, sizeof path, "%s/astc-alpha-cache.bin", cfg_game_dir());
+    uint64_t sz = 0;
+    uint8_t *d = plat_file_read(path, &sz);
+    uint32_t n = 0, got = 0;
+    if (d && sz >= 16 && !memcmp(d, "MKWALPH1", 8)) {
+        memcpy(&n, d + 8, 4);
+        if (n > ALPHA_CACHE || 16 + (uint64_t)n * 24 > sz) n = 0;
+        plat_mutex_lock(&alpha_lock);
+        for (uint32_t k = 0; k < n; k++) {
+            const uint8_t *e = d + 16 + (size_t)k * 24;
+            uint64_t h, size;
+            memcpy(&h, e, 8), memcpy(&size, e + 8, 8);
+            uint32_t i0 = (uint32_t)(h ^ h >> 32) % ALPHA_CACHE;
+            for (uint32_t j = 0, i = i0; j < 8; j++, i = (i + 1) % ALPHA_CACHE)
+                if (!alpha_cache[i].used) {
+                    alpha_cache[i].h = h, alpha_cache[i].size = size, alpha_cache[i].bw = e[16], alpha_cache[i].bh = e[17];
+                    alpha_cache[i].one = e[18], alpha_cache[i].used = 1;
+                    got++;
+                    break;
+                }
+        }
+        plat_mutex_unlock(&alpha_lock);
+    }
+    free(d);
+    rt_log("vk: ASTC alpha answers from %s: %u (MKW_ALPHA_CACHE_FILE)", path, got);
+    if (!plat_thread_spawn(alpha_saver, NULL, "alpha cache", 0)) rt_log("vk: MKW_ALPHA_CACHE_FILE: no thread, not written");
+}
+
+static _Thread_local struct { const void *p; uint64_t n, h; uint32_t ep; } th_hash;   // (ep: only this submission's)
+void tex_hash_note(const void *p, uint64_t n, uint64_t h) { th_hash.p = p, th_hash.n = n, th_hash.h = h, th_hash.ep = submit_epoch; }
+uint64_t tex_hash_take(const void *p, uint64_t n) {
+    if (th_hash.p == p && th_hash.n == n && p && th_hash.ep == submit_epoch) {
+        th_hash.p = NULL;
+        return th_hash.h;
+    }
+    return vk_texpre_hash(p, n);
+}
+
+static void alpha_file_load(void);
 static int astc_alpha_one(const uint8_t *p, uint64_t size, int bw, int bh) {
     if (alpha_cache_k < 0) alpha_cache_k = rt_knob("ALPHA_CACHE", "0");
     if (!RT_KNOB_ON(alpha_cache_k) || !size) return astc_alpha_one_(p, size, bw, bh);
+    alpha_file_load();
     uint64_t h = vk_texpre_hash(p, size);
+    tex_hash_note(p, size, h);   // (MKW_ARM_DEFER's hash of the same bytes, next)
     uint32_t i0 = (uint32_t)(h ^ h >> 32) % ALPHA_CACHE;
     plat_mutex_lock(&alpha_lock);
     for (uint32_t k = 0, i = i0; k < 8; k++, i = (i + 1) % ALPHA_CACHE)
@@ -403,6 +487,7 @@ static int astc_alpha_one(const uint8_t *p, uint64_t size, int bw, int bh) {
         if (!alpha_cache[j].used) { i = j; break; }
     alpha_cache[i].h = h, alpha_cache[i].size = size, alpha_cache[i].bw = (uint8_t)bw, alpha_cache[i].bh = (uint8_t)bh;
     alpha_cache[i].one = (uint8_t)one, alpha_cache[i].used = 1;
+    alpha_dirty++;
     plat_mutex_unlock(&alpha_lock);
     return one;
 }

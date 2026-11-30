@@ -1713,7 +1713,7 @@ static int arm_defer_first(Tex *e, int perf) {
     uint32_t g0 = vk_mem_gen_peek(), nup = e->n_up;
     tex_pin(e);
     note_storage(e);
-    uint64_t h = vk_texpre_hash(e->t.mem, e->t.L.size);   // before the upload reads it
+    uint64_t h = tex_hash_take(e->t.mem, e->t.L.size);   // before the upload reads it (the alpha check's, if just taken)
     upload(e, 0);
     if (e->n_up != nup) e->rhash = h, e->rhash_nup = e->n_up;
     tex_unpin(e);
