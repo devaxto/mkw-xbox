@@ -785,6 +785,12 @@ static const struct { const char *key, *value; } PS5[] = {
     // 50.5 / 52.8 / 74.8 ms, frames over 33 ms 9 / 11 / 15; off 42.6 / 42.6, 25.5 / 26.5, 70.2 / 80.8 ms, 20 / 13. The
     // user watched all five in PXPlay: clean.
     {"ARM_DEFER", "1"},
+    // ASTC alpha checks (BC1 or BC7) kept by the storage's hash (vk_tex_image.c astc_alpha_one): 67 % of them answered
+    // from earlier textures of the same bytes, decoding 572-613 -> 361 ms over boot and a race. Six 150 s 1.8.0 Grand
+    // Prix alternating with ARM_DEFER (acache*, 01/12/2026): on 1 % low 44.1 / 44.2 / 45.1, 0.1 % 27.7 / 28.8 / 30.4,
+    // worst 48.2 / 60.4 / 48.2 ms, frames over 50 ms 0 / 1 / 0; off 43.8 / 43.2 / 43.9, 27.2 / 27.1 / 25.9, 62.9 / 65.3
+    // / 56.7 ms, 6 / 2 / 2. The user watched a full Grand Prix with it on: clean.
+    {"ALPHA_CACHE", "1"},
     // The console's own controller: PlayStation icons rather than auto, which guesses from the pad's labels (Xbox when
     // it reports none), and the DualSense's vibration at 100 % (the table's 130 % suits PC pads; asked for by the user,
     // 24/11/2026). Both stay in Pit Stop > Controls.
