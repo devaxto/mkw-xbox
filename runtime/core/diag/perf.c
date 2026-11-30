@@ -134,12 +134,12 @@ static void ledger_fmt(char *out, size_t cap, const uint64_t *ns, double div) {
     static const char *const extra[LG_ALL - PERF_LG_N] = {
         "replay",     "prot_fault",  "prot_arm",  "prot_hold",  "prot_change", "prot_early", "unpack",
         "prot_calls", "back_alloc",  "back_map",  "back_fill",  "back_fixed",  "back_fresh", "back_fresh_n",
-        "back_total"};
+        "back_total", "back_spin",   "back_spin_sleeps"};
     size_t o = 0;
     out[0] = 0;
     for (int i = 0; i < LG_ALL && o < cap; i++) {
         int count = i == LG_PLAT + PLAT_MEM_COST_PROT_CALLS || i == LG_PLAT + PLAT_MEM_COST_BACK_FRESH_N ||
-                    i == PERF_LG_DRAWS;   // a count, not ns
+                    i == LG_PLAT + PLAT_MEM_COST_SPIN_SLEEPS || i == PERF_LG_DRAWS;   // a count, not ns
         double ms = (double)ns[i] / (count ? 1.0 : 1e6) / div;
         if (ms >= 0.05) o += (size_t)snprintf(out + o, cap - o, " %s %.2f", i < PERF_LG_N ? ledger_name[i] : extra[i - PERF_LG_N], ms);
     }
