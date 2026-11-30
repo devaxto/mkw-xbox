@@ -398,6 +398,26 @@ static uint32_t pack_since;
 static int pack_frozen(uint64_t a) { return a >= pack_lo && a < pack_hi ? 7 : 0; }
 static uint32_t pack_frozen_ms(uint64_t a) { return pack_frozen(a) ? pack_since : 0; }
 uint32_t plat_thread_id(void) { return 1; }
+// Helper threads (MKW_ZERO_POOL's zeroing thread, MKW_UNPACK_PAR's helpers) as detached pthreads
+typedef struct { PlatThreadFn fn; void *arg; } SpawnArg;
+static void *spawn_run(void *p) {
+    SpawnArg a = *(SpawnArg *)p;
+    free(p);
+    a.fn(a.arg);
+    return NULL;
+}
+int plat_thread_spawn(PlatThreadFn fn, void *arg, const char *name, size_t stack) {
+    (void)name, (void)stack;
+    SpawnArg *a = malloc(sizeof *a);
+    pthread_t t;
+    if (!a) return 0;
+    *a = (SpawnArg){fn, arg};
+    if (pthread_create(&t, NULL, spawn_run, a)) return free(a), 0;
+    pthread_detach(t);
+    return 1;
+}
+void plat_thread_background(void) {}
+void plat_thread_priority(int prio) { (void)prio; }
 int plat_sample_self_name(char *out, size_t cap) {
     snprintf(out, cap, "test");
     return 1;
@@ -405,6 +425,38 @@ int plat_sample_self_name(char *out, size_t cap) {
 
 static void fill_text(uint8_t *p, uint32_t seed) {
     for (size_t i = 0; i < UNIT; i++) p[i] = (uint8_t)("packed guest unit "[(i + seed) % 18] + (i / 4096));
+}
+
+// MKW_UNPACK_PAR: a run of packed units read in order; once the walk is seen (the unit before backed), helpers unpack
+// the units ahead of it, and every byte reads back as written whoever unpacked it.
+static void test_unpack_par(uint64_t addr) {
+    enum { N = 12 };
+    static uint8_t want[N][UNIT];
+    assert(plat_mem_commit(addr, N * UNIT) && plat_mem_back(addr, N * UNIT));
+    for (int u = 0; u < N; u++) fill_text(want[u], (uint32_t)u * 3 + 1), memcpy((void *)(uintptr_t)(addr + u * UNIT), want[u], UNIT);
+    assert(plat_mem_protect(addr, N * UNIT, PLAT_PROT_READ));
+    pack_lo = addr, pack_hi = addr + N * UNIT;
+    pack_since = ((uint32_t)plat_now_ms() - 10000) | 1;
+    plat_mem_frozen_hook(pack_frozen);
+    plat_mem_frozen_ms_hook(pack_frozen_ms);
+    PlatPackParams pp = {.target_bytes = 64 * UNIT, .store_cap = 64ull << 20, .cold_ms = 5000};
+    plat_mem_pack(&pp);
+    char line[1024];
+    plat_mem_pack_summary(line, sizeof line);
+    assert(strstr(line, "12 packed"));
+    assert(!plat_mem_unpack_par_mode(2));
+    uint64_t st[4];
+    plat_mem_unpack_par_stats(st);
+    for (int u = 0; u < N; u++) {
+        assert(!memcmp((void *)(uintptr_t)(addr + u * UNIT), want[u], UNIT));
+        if (u == 1) plat_sleep_ns(20000000);   // the walk seen at unit 1: the helpers unpack ahead meanwhile
+    }
+    plat_mem_unpack_par_stats(st);
+    assert(st[0] >= 1 && st[1] >= 1);   // queued, and some unpacked by the helpers
+    assert(!plat_mem_unpack_par_mode(0));
+    pack_lo = pack_hi = 0;
+    assert(plat_mem_decommit(addr, N * UNIT));
+    plat_mem_pack_collect();
 }
 
 static void test_pack(uint64_t addr) {
@@ -656,6 +708,7 @@ static void test_memory(void) {
     test_early_batch(RT_ALIAS_BASE);
     test_backing_release(RT_ALIAS_BASE + 4 * UNIT);
     test_pack(RT_ALIAS_BASE + 8 * UNIT);
+    test_unpack_par(RT_ALIAS_BASE + 64 * UNIT);
     test_pack_watch(RT_ALIAS_BASE + 24 * UNIT);
     test_cold_census(RT_ALIAS_BASE + 32 * UNIT);
     test_prot_watch_subpage(RT_ALIAS_BASE + 48 * UNIT);

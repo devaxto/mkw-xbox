@@ -343,7 +343,8 @@ static void pks_free(void *p) {
     pks_unlink(sl);
     if (ps5_mem_unmap_host(sl, PKS_SLAB, sl->physical) == 0) pks_slabs--;
 }
-static struct { volatile int lock; ZSTD_DCtx *d; } pk_dctx[PK_DCTX];   // shared by the fault handlers, made up front
+static struct { volatile int lock; ZSTD_DCtx *d; uint8_t *buf; } pk_dctx[PK_DCTX];   // shared by the fault handlers,
+                                                                                    // made up front; buf: one unit
 static PackBlob *volatile pk_free;                                     // unpacked blobs, freed by plat_mem_pack_collect
 static size_t packed_units[3];
 static uint64_t pk_packed_bytes, pk_store_bytes, pk_ever;
@@ -354,21 +355,29 @@ static uint64_t pk_verify_checked, pk_verify_bad, pk_verify_addr, pk_fill_bad;
 static struct { uint32_t tid; uint64_t n; char name[24]; } pk_thr[PK_THREADS];   // unpacks by thread
 static uint32_t (*g_frozen_ms_hook)(uint64_t addr);
 
-// The fault handler's half: signal-safe, no malloc, no lock but a free decompression context's.
-static int unpack_fill(void *ctx, void *dst) {
-    PackBlob *b = ctx;
-    size_t got = 0;
+
+// The unpack in two steps: the decompression into a context's own buffer first, then the unit's commit copies it in
+// (unpack_copy). The commit's fill runs inside MKW_FILL_WINDOW's spin lock (ps5_memory.c fill_window), so with
+// the decompression inside that fill a unit's whole decompression (~80 us of the ~90 us an unpacked unit cost: 411 units, 36.9 ms of
+// unpack, 33.9 of fill, pmake1-1 frame 8316, 01/12/2026) held every other thread's unpack and fresh commit behind it;
+// now only a 64 KiB copy does. The context stays taken until the copy is done. Signal-safe: no malloc, no lock but
+// the context's spin flag.
+typedef struct { const uint8_t *buf; int bad; } UnpackCopy;
+static int pk_dctx_take(void) {
     Ps5SpinWait w = {0};
-    for (int done = 0; !done;) {
-        for (int i = 0; i < PK_DCTX && !done; i++) {
-            if (__atomic_test_and_set(&pk_dctx[i].lock, __ATOMIC_ACQUIRE)) continue;
-            got = ZSTD_decompressDCtx(pk_dctx[i].d, dst, PS5_MEM_UNIT, b->data, b->csize);
-            __atomic_clear(&pk_dctx[i].lock, __ATOMIC_RELEASE);
-            done = 1;
-        }
-        if (!done) ps5_spin_wait(&w);   // all four busy: as ps5_spin_lock, sleeps once the wait runs long
+    for (;;) {
+        for (int i = 0; i < PK_DCTX; i++)
+            if (!__atomic_test_and_set(&pk_dctx[i].lock, __ATOMIC_ACQUIRE)) {
+                ps5_spin_done(&w);
+                return i;
+            }
+        ps5_spin_wait(&w);   // all busy: as ps5_spin_lock, sleeps once the wait runs long
     }
-    ps5_spin_done(&w);
+}
+static void pk_dctx_give(int i) { __atomic_clear(&pk_dctx[i].lock, __ATOMIC_RELEASE); }
+// 0 good, PS5_MEM_BAD_REQUEST bytes that do not decompress
+static int pk_decompress(PackBlob *b, uint8_t *dst, ZSTD_DCtx *d, uint64_t addr) {
+    size_t got = ZSTD_decompressDCtx(d, dst, PS5_MEM_UNIT, b->data, b->csize);
     int bad = ZSTD_isError(got) || got != PS5_MEM_UNIT;
     if (bad) __atomic_add_fetch(&pk_fill_bad, 1, __ATOMIC_RELAXED);
     if (b->raw) {   // MKW_PACK_VERIFY: the kept bytes win, and a difference is counted
@@ -376,15 +385,20 @@ static int unpack_fill(void *ctx, void *dst) {
         if (bad || memcmp(dst, b->raw, PS5_MEM_UNIT)) {
             uint64_t z = 0;
             __atomic_add_fetch(&pk_verify_bad, 1, __ATOMIC_RELAXED);
-            __atomic_compare_exchange_n(&pk_verify_addr, &z, (uint64_t)(uintptr_t)dst, 0, __ATOMIC_RELAXED,
-                                        __ATOMIC_RELAXED);
+            __atomic_compare_exchange_n(&pk_verify_addr, &z, addr, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
             memcpy(dst, b->raw, PS5_MEM_UNIT);
             bad = 0;
         }
     }
     if (bad) return PS5_MEM_BAD_REQUEST;
     for (unsigned g = 0; g < PS5_MEM_UNIT / PAGE; g++)
-        if (b->zmask >> g & 1) memset((uint8_t *)dst + (size_t)g * PAGE, 0, PAGE);
+        if (b->zmask >> g & 1) memset(dst + (size_t)g * PAGE, 0, PAGE);
+    return 0;
+}
+static int unpack_copy(void *ctx, void *dst) {
+    const UnpackCopy *c = ctx;
+    if (c->bad) return c->bad;
+    memcpy(dst, c->buf, PS5_MEM_UNIT);
     return 0;
 }
 
@@ -500,7 +514,15 @@ static bool back_unit_locked(Ps5MixedBlock *unit, RangeKind kind, int in_signal,
     Ps5ProtBatch ub, *outer = NULL;
     int batched = __atomic_load_n(&back_batch_on, __ATOMIC_ACQUIRE);
     if (batched) outer = ps5_mem_batch_swap(NULL), ps5_mem_batch_begin(&ub);
-    int rc = pk ? ps5_mixed_back_fill(unit, &rep, unpack_fill, pk) : ps5_mixed_back_report(unit, &rep);
+    int rc;
+    if (pk) {   // decompressed before the commit, outside its fill's lock (pk_decompress)
+        int di = pk_dctx_take();
+        UnpackCopy uc = {pk_dctx[di].buf, pk_decompress(pk, pk_dctx[di].buf, pk_dctx[di].d, unit->backing.address)};
+        rc = ps5_mixed_back_fill(unit, &rep, unpack_copy, &uc);
+        pk_dctx_give(di);
+    } else {
+        rc = ps5_mixed_back_report(unit, &rep);
+    }
     if (rc && batched) ps5_mem_batch_end(), ps5_mem_batch_swap(outer);
     // The guest modes' protections land before the early-read pages' own calls below, as without the batch: flushed
     // after them, a page's mode would undo its early-read protection. The armed pages' then go in the batch again.
@@ -750,6 +772,96 @@ int plat_mem_storm_take(char *out, size_t cap, uint32_t min_faults) {
     return want;
 }
 
+// MKW_UNPACK_PAR=N (default 0; "ab" as N or 0): N helper threads unpack ahead of a sequential walk through packed
+// memory. The race's slowest frames left after the texture work were unpack bursts: one region of 100-440 packed units
+// read or written in one frame by a game or replay thread, ~90 us a unit (~80 of it decompression), 17-45 ms a burst,
+// at the same points of each race (pmake*, acache*, 01/12/2026: 409 bursts of 50 units or more, 259 of them write
+// faults on alias pools). An unpack fault whose unit follows a backed one (the walk) queues the next UP_AHEAD packed
+// units of its range; the helpers back them as any runtime read would (back_unit_locked under the unit's lock), so
+// the walk finds them backed or waits on the unit's lock for the one in progress. The decompression is outside the
+// fill window's lock (pk_decompress), so they run side by side, up to PK_DCTX at once. A queued unit the walk never
+// reaches is backed for nothing (packed again once cold). A single helper with the decompression inside that lock
+// (MKW_UNPACK_AHEAD, 28/11/2026) scored as noise.
+enum { UP_SLOTS = 512, UP_AHEAD = 24, UP_MAX_HELPERS = 8 };
+static volatile uint64_t up_slot[UP_SLOTS];      // queued unit addresses, 0 free
+static volatile int up_helpers;                  // active (MKW_UNPACK_PAR), 0 off
+static int up_started;
+static volatile uint64_t up_queued_n, up_done_n, up_skip_n, up_full_n;
+
+static void up_queue(uint64_t addr) {   // signal-safe
+    static volatile uint32_t at;
+    uint32_t i0 = __atomic_fetch_add(&at, 1, __ATOMIC_RELAXED);
+    for (uint32_t k = 0; k < 32; k++) {
+        uint64_t z = 0;
+        if (__atomic_compare_exchange_n(&up_slot[(i0 + k) % UP_SLOTS], &z, addr, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+            __atomic_add_fetch(&up_queued_n, 1, __ATOMIC_RELAXED);
+            return;
+        }
+    }
+    __atomic_add_fetch(&up_full_n, 1, __ATOMIC_RELAXED);   // (crowded: the walk unpacks it itself)
+}
+
+// The fault handler, after it unpacked unit (base) of range r: ahead of a sequential walk, the next packed units
+static void up_ahead(VmRange *r, uint64_t base) {
+    if (!__atomic_load_n(&up_helpers, __ATOMIC_RELAXED) || base < r->base + PS5_MEM_UNIT) return;
+    Ps5MixedBlock *prev = find_unit_lockfree(r, base - PS5_MEM_UNIT);
+    if (!prev || !prev->backing.committed) return;   // not a walk: the unit before it is not backed
+    for (int k = 1; k <= UP_AHEAD; k++) {
+        uint64_t a = base + (uint64_t)k * PS5_MEM_UNIT;
+        if (a >= r->end) break;
+        Ps5MixedBlock *u = find_unit_lockfree(r, a);
+        if (!u || !u->pack || u->backing.committed) break;   // the packed run ends
+        if (__atomic_exchange_n(&u->pk_queued, 1, __ATOMIC_ACQ_REL)) continue;   // queued already
+        up_queue(a);
+    }
+}
+
+static void up_main(void *arg) {
+    int me = (int)(intptr_t)arg;
+    plat_thread_background();
+    plat_thread_priority(PLAT_PRIO_ABOVE_NORMAL);   // (a game thread waits on what it unpacks)
+    for (;;) {
+        if (me >= __atomic_load_n(&up_helpers, __ATOMIC_RELAXED)) { usleep(2000); continue; }
+        int took = 0;
+        for (uint32_t i = 0; i < UP_SLOTS; i++) {
+            uint64_t a = __atomic_load_n(&up_slot[i], __ATOMIC_ACQUIRE);
+            if (!a || !__atomic_compare_exchange_n(&up_slot[i], &a, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) continue;
+            took = 1;
+            VmRange *r = find_range_lockfree(a);
+            Ps5MixedBlock *u = r ? find_unit_lockfree(r, a) : NULL;
+            if (!u) continue;
+            unit_lock(u);
+            if (u->backing.reserved && u->live_pages && !u->backing.committed && u->pack) {
+                Ps5ProtBatch *outer = ps5_mem_batch_swap(NULL);
+                back_unit_locked(u, r->kind, 0, PLAT_BACK_RT_READ);
+                ps5_mem_batch_swap(outer);
+                __atomic_add_fetch(&up_done_n, 1, __ATOMIC_RELAXED);
+            } else {
+                __atomic_add_fetch(&up_skip_n, 1, __ATOMIC_RELAXED);   // the walk got there first
+            }
+            __atomic_store_n(&u->pk_queued, 0, __ATOMIC_RELEASE);
+            unit_unlock(u);
+        }
+        if (!took) usleep(250);
+    }
+}
+
+int plat_mem_unpack_par_mode(int n) {
+    if (n < 0) n = 0;
+    if (n > UP_MAX_HELPERS) n = UP_MAX_HELPERS;
+    if (n > PK_DCTX) n = PK_DCTX;   // (more would wait on the decompression contexts)
+    while (up_started < n) {
+        if (!plat_thread_spawn(up_main, (void *)(intptr_t)up_started, "unpack ahead", 0)) break;
+        up_started++;
+    }
+    __atomic_store_n(&up_helpers, n < up_started ? n : up_started, __ATOMIC_RELEASE);
+    return 0;
+}
+void plat_mem_unpack_par_stats(uint64_t out[4]) {
+    out[0] = __atomic_exchange_n(&up_queued_n, 0, __ATOMIC_RELAXED), out[1] = __atomic_exchange_n(&up_done_n, 0, __ATOMIC_RELAXED);
+    out[2] = __atomic_exchange_n(&up_skip_n, 0, __ATOMIC_RELAXED), out[3] = __atomic_exchange_n(&up_full_n, 0, __ATOMIC_RELAXED);
+}
+
 static void fault_handler(int sig, siginfo_t *si, void *uc) {
     ucontext_t *u = (ucontext_t *)uc;
 #ifdef __PROSPERO__
@@ -780,7 +892,9 @@ static void fault_handler(int sig, siginfo_t *si, void *uc) {
             Ps5GuestPage st = ps5_mixed_state(unit, addr);
             bool perm_ok = is_write ? (st == PS5_GUEST_RW) : (st >= PS5_GUEST_READ);
             if (committed && perm_ok && !unit->backing.committed) {
+                bool was_packed = unit->pack != NULL;
                 bool backed = back_unit_locked(unit, r->kind, 1, is_write ? PLAT_BACK_WRITE_FAULT : PLAT_BACK_READ_FAULT);
+                if (backed && was_packed) up_ahead(r, unit->backing.address);   // (MKW_UNPACK_PAR)
                 storm_note(addr, rip, 1);
                 // An armed page is read-only again (back_unit_locked): the retry faults once more and prot_watch_fault
                 // takes it as any watched write. Marked here, it would stay read-only with nothing to unprotect it.
@@ -1725,6 +1839,7 @@ static bool pk_init(void) {
     for (int i = 0; i < PK_DCTX; i++) {
         void *m = malloc(dsz);
         if (!m || !(pk_dctx[i].d = ZSTD_initStaticDCtx(m, dsz))) return false;
+        if (!(pk_dctx[i].buf = malloc(PS5_MEM_UNIT))) return false;
     }
     pk_cbound = ZSTD_compressBound(PS5_MEM_UNIT);
     pk_cctx = ZSTD_createCCtx();
@@ -1732,7 +1847,7 @@ static bool pk_init(void) {
     pk_cbuf = malloc(pk_cbound);
     if (!pk_cctx || !pk_copy || !pk_cbuf) return false;
     // The decompression contexts (~94 KiB each) and the packer's buffers are the store's too.
-    __atomic_add_fetch(&pk_store_bytes, PK_DCTX * dsz + PS5_MEM_UNIT + pk_cbound, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&pk_store_bytes, PK_DCTX * (dsz + PS5_MEM_UNIT) + PS5_MEM_UNIT + pk_cbound, __ATOMIC_RELAXED);
     state = 1;
     return true;
 }

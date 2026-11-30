@@ -594,6 +594,29 @@ static void fill_window_placement(void) {
     applied = on;
 }
 
+// MKW_UNPACK_PAR=N (default 0; "ab": N in the B blocks): N helpers unpack ahead of sequential walks through packed
+// memory (ps5_guest_memory.c up_ahead). TRACE=perf: their counts every 600 presents.
+static void unpack_par_placement(uint64_t frame) {
+    static int mode = -1, applied = -1, n;
+    if (mode < 0) {
+        mode = rt_knob("UNPACK_PAR", "0");
+        const char *v = cfg_get("MKW_UNPACK_PAR");
+        n = mode == 2 ? 4 : v && atoi(v) > 0 ? atoi(v) : 0;   // ("ab": 4 helpers in the B blocks)
+        if (n && plat_mem_unpack_par_mode(0) < 0) mode = 0, n = 0, applied = 0;
+        else if (n) rt_log("mem: %d helpers unpack ahead of walks through packed memory%s (MKW_UNPACK_PAR)", n,
+                           mode == 2 ? " in the B blocks" : "");
+    }
+    int on = n && RT_KNOB_ON(mode) ? n : 0;
+    if (on != applied) plat_mem_unpack_par_mode(on), applied = on;
+    if (n && (rt_trace & RT_TRACE_PERF) && frame % 600 == 0) {
+        uint64_t s[4];
+        plat_mem_unpack_par_stats(s);
+        rt_log("perf: frame %llu: unpack ahead: %llu queued, %llu unpacked by the helpers, %llu reached first by the walk, "
+               "%llu not queued (full) (MKW_UNPACK_PAR)", (unsigned long long)frame, (unsigned long long)s[0],
+               (unsigned long long)s[1], (unsigned long long)s[2], (unsigned long long)s[3]);
+    }
+}
+
 void perf_present(uint64_t frame) {
     static uint64_t last, sum, max, n, win_start, ab_b;
     static int64_t win_prev[PERF_CNT_N];
@@ -642,6 +665,7 @@ void perf_present(uint64_t frame) {
     zero_pool_placement();
     decommit_run_placement();
     fill_window_placement();
+    unpack_par_placement(frame);
     if (__atomic_load_n(&overlay, __ATOMIC_RELAXED))   // the overlay's only cost while it is off: this branch
         perfmon_frame(now, d, frame_ns, rep, __atomic_load_n(&counts[PERF_CNT_TEX_UP], __ATOMIC_RELAXED));
     kern_core_diag_frame(frame, d);

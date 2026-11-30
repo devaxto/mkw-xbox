@@ -499,6 +499,7 @@ static const CfgRow rows[] = {
     K("UNMAP_DEFER"),
     K("UNMAP_SLICE"),
     K("UNPACK_BATCH"),
+    K("UNPACK_PAR"),
     K("UPDATE_AS"),
     K("UPDATE_REPO"),
     K("USNAP_ASYNC"),
