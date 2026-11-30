@@ -327,6 +327,12 @@ void plat_mem_cost_ns(uint64_t out[PLAT_MEM_COST_N]);
 // The fault storm since the last call (PS5; 0 elsewhere): with min_faults or more, the busiest regions and writers into
 // out and 1; the tables are cleared either way (ps5_guest_memory.c storm_note).
 int plat_mem_storm_take(char *out, size_t cap, uint32_t min_faults);
+// The slowest commit, decommit or protect (plat_mem_*) since the last call, when it took min_ns or more (PS5; 0
+// elsewhere): its caller, range, vm_lock wait and the holder then, into out and 1 (ps5_guest_memory.c vm_slow).
+int plat_mem_slow_vm_take(char *out, size_t cap, uint64_t min_ns);
+// The unit backings since the last call, when they took min_ns or more in all (PS5; 0 elsewhere): count, unpacks, the
+// span of their addresses and the slowest one, into out and 1 (ps5_guest_memory.c bk_slow).
+int plat_mem_slow_back_take(char *out, size_t cap, uint64_t min_ns);
 int plat_mem_unpack_batch_mode(int on);   // MKW_UNPACK_BATCH (PS5; -1 elsewhere)
 int plat_mem_zero_pool_mode(int on);      // MKW_ZERO_POOL (PS5; -1 elsewhere)
 int plat_mem_decommit_run_mode(int on);   // MKW_DECOMMIT_RUN (PS5; -1 elsewhere)

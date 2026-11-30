@@ -449,6 +449,48 @@ int plat_mem_unpack_batch_mode(int on) {
     return 0;
 }
 
+// The backings since plat_mem_slow_back_take (MKW_TRACE=perf's slow frame lines): how many units, how many of them
+// unpacks, the span of their addresses, their whole time, and the slowest one. Atomics only (the fault handler); the
+// slowest's fields are written after a winning compare of its time, so a race between two can mix them (diagnosis).
+// The race's slowest frames carried 37-63 ms of unpacks with 33-93 ms of protection changes (parm runs, 30/11/2026)
+// and the ledger cannot tell one long call from a region faulted in unit by unit.
+static struct {
+    uint64_t n, n_pk, ns, lo, hi, slow_ns, slow_addr;
+    int slow_pk, slow_cause, slow_kind;
+} bk_slow = {.lo = UINT64_MAX};
+static void back_note(uint64_t addr, uint64_t ns, int pk, int cause, int kind) {
+    __atomic_add_fetch(&bk_slow.n, 1, __ATOMIC_RELAXED);
+    if (pk) __atomic_add_fetch(&bk_slow.n_pk, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&bk_slow.ns, ns, __ATOMIC_RELAXED);
+    uint64_t v = __atomic_load_n(&bk_slow.lo, __ATOMIC_RELAXED);
+    while (addr < v && !__atomic_compare_exchange_n(&bk_slow.lo, &v, addr, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+    v = __atomic_load_n(&bk_slow.hi, __ATOMIC_RELAXED);
+    while (addr > v && !__atomic_compare_exchange_n(&bk_slow.hi, &v, addr, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+    v = __atomic_load_n(&bk_slow.slow_ns, __ATOMIC_RELAXED);
+    while (ns > v) {
+        if (__atomic_compare_exchange_n(&bk_slow.slow_ns, &v, ns, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            bk_slow.slow_addr = addr, bk_slow.slow_pk = pk, bk_slow.slow_cause = cause, bk_slow.slow_kind = kind;
+            break;
+        }
+    }
+}
+
+int plat_mem_slow_back_take(char *out, size_t cap, uint64_t min_ns) {
+    uint64_t n = __atomic_exchange_n(&bk_slow.n, 0, __ATOMIC_RELAXED), npk = __atomic_exchange_n(&bk_slow.n_pk, 0, __ATOMIC_RELAXED);
+    uint64_t ns = __atomic_exchange_n(&bk_slow.ns, 0, __ATOMIC_RELAXED);
+    uint64_t lo = __atomic_exchange_n(&bk_slow.lo, UINT64_MAX, __ATOMIC_RELAXED), hi = __atomic_exchange_n(&bk_slow.hi, 0, __ATOMIC_RELAXED);
+    uint64_t sns = __atomic_exchange_n(&bk_slow.slow_ns, 0, __ATOMIC_RELAXED), sa = bk_slow.slow_addr;
+    int spk = bk_slow.slow_pk, sc = bk_slow.slow_cause, sk = bk_slow.slow_kind;
+    if (!n || ns < min_ns) return 0;
+    static const char *const cause[] = {"write fault", "read fault", "runtime read", "import", "commit"};
+    static const char *const kinds[] = {"heap", "alias", "other"};
+    snprintf(out, cap, "%llu units (%llu unpacks) in %.2f ms over %#llx-%#llx; slowest %#llx %.2f ms (%s, %s, %s)",
+             (unsigned long long)n, (unsigned long long)npk, ns / 1e6, (unsigned long long)lo,
+             (unsigned long long)(hi + PS5_MEM_UNIT), (unsigned long long)sa, sns / 1e6, spk ? "unpack" : "fresh",
+             (unsigned)sc < PLAT_BACK_N ? cause[sc] : "?", (unsigned)sk < 3 ? kinds[sk] : "?");
+    return 1;
+}
+
 static bool back_unit_locked(Ps5MixedBlock *unit, RangeKind kind, int in_signal, int cause) {
     if (unit->backing.committed) return true;
     PackBlob *pk = unit->pack;
@@ -508,7 +550,9 @@ static bool back_unit_locked(Ps5MixedBlock *unit, RangeKind kind, int in_signal,
         if (ps5_mem_batch_end()) prot_watch_mark_written(unit->backing.address, PS5_MEM_UNIT);
         ps5_mem_batch_swap(outer);
     }
-    __atomic_add_fetch(&back_total_ns, plat_now_ns() - bt0, __ATOMIC_RELAXED);
+    uint64_t bdt = plat_now_ns() - bt0;
+    __atomic_add_fetch(&back_total_ns, bdt, __ATOMIC_RELAXED);
+    back_note(unit->backing.address, bdt, pk != NULL, cause, (int)kind);
     prot_watch_touch(unit->backing.address, PS5_MEM_UNIT);   // the pages not armed: written
     size_t total = __atomic_load_n(&backed_units[RANGE_HEAP], __ATOMIC_RELAXED) +
                    __atomic_load_n(&backed_units[RANGE_ALIAS], __ATOMIC_RELAXED) +
@@ -1153,19 +1197,63 @@ static bool change(uint64_t address, uint64_t bytes, Change action, int protecti
     return ok_all;
 }
 
-static int change_locked(uint64_t address, uint64_t bytes, Change action, int protection) {
-    pthread_mutex_lock(&vm_lock);
+// The slowest change_locked call since plat_mem_slow_vm_take (MKW_TRACE=perf's slow frame lines): its caller and range,
+// its wait for vm_lock and the change_locked caller holding it as the wait began (0: another taker of vm_lock), and its
+// own time under the lock. The race's slowest frames carried 33-93 ms of protection changes beside unpacks (parm runs,
+// 30/11/2026: 73.7 and 117.9 ms frames) that the per-kind totals cannot split into waiting and kernel time.
+static struct {
+    uint64_t total, wait, addr, bytes;
+    uintptr_t ra, hra;
+    int act, hact;
+} vm_slow;                                  // vm_lock
+static volatile uintptr_t vm_holder_ra;     // the change_locked caller holding vm_lock, 0 none
+static volatile int vm_holder_act;
+
+static int change_locked(uint64_t address, uint64_t bytes, Change action, int protection, uintptr_t ra) {
+    uint64_t t0 = plat_now_ns(), wait = 0;
+    uintptr_t hra = 0;
+    int hact = 0;
+    if (pthread_mutex_trylock(&vm_lock)) {
+        hra = __atomic_load_n(&vm_holder_ra, __ATOMIC_RELAXED), hact = __atomic_load_n(&vm_holder_act, __ATOMIC_RELAXED);
+        pthread_mutex_lock(&vm_lock);
+        wait = plat_now_ns() - t0;
+    }
+    __atomic_store_n(&vm_holder_ra, ra, __ATOMIC_RELAXED), __atomic_store_n(&vm_holder_act, (int)action, __ATOMIC_RELAXED);
     bool ok = change(address, bytes, action, protection);
+    uint64_t total = plat_now_ns() - t0;
+    if (total > vm_slow.total)
+        vm_slow.total = total, vm_slow.wait = wait, vm_slow.addr = address, vm_slow.bytes = bytes, vm_slow.ra = ra,
+        vm_slow.hra = hra, vm_slow.act = (int)action, vm_slow.hact = hact;
+    __atomic_store_n(&vm_holder_ra, 0, __ATOMIC_RELAXED);
     pthread_mutex_unlock(&vm_lock);
     return ok;
 }
 
-int plat_mem_commit(uint64_t address, size_t bytes) { return change_locked(address, bytes, COMMIT, PLAT_PROT_RW); }
-int plat_mem_decommit(uint64_t address, uint64_t bytes) { return change_locked(address, bytes, DECOMMIT, 0); }
+int plat_mem_slow_vm_take(char *out, size_t cap, uint64_t min_ns) {
+    if (pthread_mutex_trylock(&vm_lock)) return 0;   // (held: the record waits for the next present)
+    typeof(vm_slow) v = vm_slow;
+    memset(&vm_slow, 0, sizeof vm_slow);
+    pthread_mutex_unlock(&vm_lock);
+    if (v.total < min_ns) return 0;
+    static const char *const act[] = {"commit", "decommit", "protect"};
+    snprintf(out, cap, "%s %#llx+%#llx by exe+%#llx: %.2f ms, vm_lock wait %.2f ms (holder: %s by exe+%#llx)",
+             (unsigned)v.act < 3 ? act[v.act] : "change", (unsigned long long)v.addr, (unsigned long long)v.bytes,
+             (unsigned long long)(v.ra - plat_exe_base()), v.total / 1e6, v.wait / 1e6,
+             !v.wait ? "none" : !v.hra ? "other" : (unsigned)v.hact < 3 ? act[v.hact] : "change",
+             (unsigned long long)(v.hra ? v.hra - plat_exe_base() : 0));
+    return 1;
+}
+
+__attribute__((noinline)) int plat_mem_commit(uint64_t address, size_t bytes) {
+    return change_locked(address, bytes, COMMIT, PLAT_PROT_RW, (uintptr_t)__builtin_return_address(0));
+}
+__attribute__((noinline)) int plat_mem_decommit(uint64_t address, uint64_t bytes) {
+    return change_locked(address, bytes, DECOMMIT, 0, (uintptr_t)__builtin_return_address(0));
+}
 __attribute__((noinline)) int plat_mem_protect(uint64_t address, uint64_t bytes, int protection) {
     uint64_t t0 = plat_now_ns();
     int ok = protection >= PLAT_PROT_NONE && protection <= PLAT_PROT_RW &&
-             change_locked(address, bytes, PROTECT, protection);
+             change_locked(address, bytes, PROTECT, protection, (uintptr_t)__builtin_return_address(0));
     pstat_add((uintptr_t)__builtin_return_address(0), plat_now_ns() - t0, PLAT_MEM_COST_PROT_CHANGE);
     return ok;
 }

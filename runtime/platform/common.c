@@ -174,6 +174,14 @@ __attribute__((weak)) int plat_mem_storm_take(char *out, size_t cap, uint32_t mi
     (void)out, (void)cap, (void)min_faults;
     return 0;
 }
+__attribute__((weak)) int plat_mem_slow_back_take(char *out, size_t cap, uint64_t min_ns) {
+    (void)out, (void)cap, (void)min_ns;
+    return 0;
+}
+__attribute__((weak)) int plat_mem_slow_vm_take(char *out, size_t cap, uint64_t min_ns) {
+    (void)out, (void)cap, (void)min_ns;
+    return 0;
+}
 __attribute__((weak)) void plat_mem_cost_ns(uint64_t out[PLAT_MEM_COST_N]) {
     for (int i = 0; i < PLAT_MEM_COST_N; i++) out[i] = 0;
 }
