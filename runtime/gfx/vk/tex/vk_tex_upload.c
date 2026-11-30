@@ -1635,14 +1635,159 @@ int tex_snap_scoped(void) {
     return scoped && RT_KNOB_ON(scoped);
 }
 
+// MKW_ARM_DEFER (default 0; "ab"): a texture's first upload from a draw binding (make_fresh_snap) leaves its pages
+// unarmed and a worker arms them, off the replay and outside tex_lock. Why: arming is a protect call per run of pages,
+// and on the PS5 its cost follows the pages protected (merging the calls saved nothing: PRECHECK_ARM, 30/11/2026); the
+// 0.1 % low's frames were 30 of 42 the replay's precheck making new textures under tex_lock, the worst two 94 and 100 ms
+// with 42-43 ms of arming each (svm-1..3, 01/12/2026), the game's threads waiting on that lock meanwhile.
+// Correct as the write watch: the storage's hash is taken before the upload reads it (rhash, as MKW_REUP_SAME's); until
+// the worker arms the pages, each check of the entry hashes the storage instead (ARM_DEFER_MAX bounds that cost) and
+// uploads again, armed the usual way from then on, if the bytes differ. The worker queries and re-arms the span under
+// a new generation g1, then hashes the storage under tex_lock: the same bytes as uploaded, so nothing written before
+// the arm is missing, and the entry's generation becomes g1 (a write after the arm faults and carries a newer one).
+// Different bytes: the entry keeps its generation from before the upload, so its next check finds the stamps of the
+// worker's query newer and uploads again.
+#define ARM_DEFER_MAX (1ull << 20)   // larger storage is armed at once: its hash at each check would cost more
+#define ARM_RING 8192u
+typedef struct { Tex *e; TexKey key; uint64_t addr, size; uint32_t nup; } ArmJob;
+static struct {
+    PlatMutex lock;
+    PlatEvent ev;
+    ArmJob ring[ARM_RING];
+    uint32_t head, tail;   // lock
+    int knob, started;
+    uint64_t n_deferred, n_full, n_hash_clean, n_hash_dirty, n_done, n_done_dirty, n_gone, n_untracked, arm_ns;
+} AD = {.knob = -1};
+
+static void arm_main(void *arg);
+static int arm_defer_on(void) {
+    if (AD.knob < 0) {
+        AD.knob = rt_knob("ARM_DEFER", "0");
+        if (AD.knob) {
+            plat_mutex_init(&AD.lock);
+            plat_event_init(&AD.ev, 0, 0);
+            if (plat_thread_spawn(arm_main, NULL, "vk arm", 0)) {
+                AD.started = 1;
+                rt_log("vk: new textures' write watch armed on a worker after their first upload (MKW_ARM_DEFER%s)",
+                       AD.knob == 2 ? ", in the B blocks" : "");
+            } else {
+                AD.knob = 0;
+                rt_log("vk: MKW_ARM_DEFER: no thread, armed at the first upload");
+            }
+        }
+    }
+    return AD.started && RT_KNOB_ON(AD.knob);
+}
+
+// tex_lock held. 1: the bytes equal those of the last upload (rhash of upload n_up)
+static int arm_same(const Tex *e) {
+    return e->rhash_nup == e->n_up && e->n_up && e->t.mem &&
+           vk_texpre_hash(e->t.mem, e->t.L.size) == e->rhash;
+}
+
+// tex_lock held: the first upload, unarmed. 1 done (uploaded or deferred for staging), 0 the caller does it as before.
+static int arm_defer_first(Tex *e, int perf) {
+    if (!e->t.mem || !e->t.L.size || e->t.L.size > ARM_DEFER_MAX || !tex_snap_scoped() || !arm_defer_on()) return 0;
+    plat_mutex_lock(&AD.lock);
+    int room = AD.tail - AD.head < ARM_RING;
+    plat_mutex_unlock(&AD.lock);
+    if (!room) return AD.n_full++, 0;
+    uint64_t t1 = perf ? kern_now_ns() : 0;
+    uint32_t g0 = vk_mem_gen_peek(), nup = e->n_up;
+    tex_pin(e);
+    note_storage(e);
+    uint64_t h = vk_texpre_hash(e->t.mem, e->t.L.size);   // before the upload reads it
+    upload(e, 0);
+    if (e->n_up != nup) e->rhash = h, e->rhash_nup = e->n_up;
+    tex_unpin(e);
+    if (perf)
+        __atomic_add_fetch(&vk_pc_up_n, 1, __ATOMIC_RELAXED),
+            __atomic_add_fetch(&vk_pc_up_ns, kern_now_ns() - t1, __ATOMIC_RELAXED);
+    if (!e->uploaded) return 1;   // staging short: up_pending, the next check comes here again
+    e->wgen = g0, e->last_ch = 0, e->arm_pending = 1;
+    plat_mutex_lock(&AD.lock);
+    if (AD.tail - AD.head < ARM_RING) {
+        AD.ring[AD.tail++ % ARM_RING] = (ArmJob){e, e->key, e->pub.addr, e->t.L.size, e->n_up};
+        AD.n_deferred++;
+    } else {
+        e->arm_pending = 0;   // (filled meanwhile) the next check arms it as before: its pages read written
+    }
+    plat_mutex_unlock(&AD.lock);
+    plat_event_set(&AD.ev);
+    return 1;
+}
+
+// tex_lock held: the job's entry, if it is still that upload's and still waits for its arm
+static Tex *arm_entry(const ArmJob *j) {
+    Tex *e = nvn_hm_get(&by_key, &j->key);
+    return e == j->e && e->arm_pending && e->n_up == j->nup && !e->pub.gpu_owned ? e : NULL;
+}
+
+static void arm_main(void *arg) {
+    (void)arg;
+    plat_thread_background();
+    plat_thread_priority(PLAT_PRIO_BELOW_NORMAL);
+    uint64_t log_at = 0;
+    for (;;) {
+        plat_event_wait_ns(&AD.ev, 100000000ull);
+        for (;;) {
+            plat_mutex_lock(&AD.lock);
+            int have = AD.head != AD.tail;
+            ArmJob j = have ? AD.ring[AD.head++ % ARM_RING] : (ArmJob){0};
+            plat_mutex_unlock(&AD.lock);
+            if (!have) break;
+            lock();
+            int live = arm_entry(&j) != NULL;
+            unlock();
+            if (!live) { AD.n_gone++; continue; }
+            uint64_t t0 = plat_now_ns();
+            int64_t g1 = vk_mem_arm_span(j.addr, j.size);   // the protect calls, outside tex_lock
+            AD.arm_ns += plat_now_ns() - t0;
+            lock();
+            Tex *e = arm_entry(&j);
+            if (!e) AD.n_gone++;
+            else if (g1 < 0) AD.n_untracked++, e->arm_pending = 0;   // its next check decides as before
+            else if (arm_same(e)) AD.n_done++, e->wgen = (uint32_t)g1, e->arm_pending = 0;
+            else AD.n_done_dirty++, e->arm_pending = 0;   // wgen from before the upload: the next check uploads
+            unlock();
+        }
+        uint64_t f = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) / 600;
+        if ((rt_trace & RT_TRACE_PERF) && f != log_at) {
+            log_at = f;
+            rt_log("perf: frame %llu: deferred arms: %llu first uploads left unarmed (%llu armed at once, queue full); "
+                   "checks while waiting %llu same bytes, %llu written; armed %llu (%.1f ms), of them written before "
+                   "the arm %llu, gone %llu, not watched %llu (MKW_ARM_DEFER)", (unsigned long long)f * 600,
+                   (unsigned long long)AD.n_deferred, (unsigned long long)AD.n_full,
+                   (unsigned long long)AD.n_hash_clean, (unsigned long long)AD.n_hash_dirty,
+                   (unsigned long long)AD.n_done, AD.arm_ns / 1e6, (unsigned long long)AD.n_done_dirty,
+                   (unsigned long long)AD.n_gone, (unsigned long long)AD.n_untracked);
+            AD.n_deferred = AD.n_full = AD.n_hash_clean = AD.n_hash_dirty = AD.n_done = AD.n_done_dirty = 0;
+            AD.n_gone = AD.n_untracked = AD.arm_ns = 0;
+        }
+    }
+}
+
 void make_fresh_snap(Tex *e) {
     e->seen = submit_epoch;   // as make_fresh
     if (!e->pub.mirrored) return;
     int took = e->pub.gpu_owned && cpu_took_back(e);
     if (e->pub.gpu_owned) return;
+    int perf = (rt_trace & RT_TRACE_PERF) != 0;
+    // MKW_ARM_DEFER: an entry whose pages wait for the worker's arm is checked by its bytes; the first upload of a new
+    // one leaves them unarmed (arm_defer_first)
+    if (e->uploaded && e->arm_pending && !e->up_pending && !took) {
+        n_checks++;
+        if (arm_same(e)) {
+            AD.n_hash_clean++, e->last_ch = 0;
+            return;
+        }
+        AD.n_hash_dirty++, e->arm_pending = 0;   // written: checked, armed and uploaded again as before
+    } else if (!e->uploaded && !e->up_pending && arm_defer_first(e, perf)) {
+        n_checks++;
+        return;
+    }
     uint32_t now, prev_wgen = e->uploaded ? e->wgen : 0;
     n_checks++;
-    int perf = (rt_trace & RT_TRACE_PERF) != 0;
     uint64_t t0 = perf ? kern_now_ns() : 0;
     int ch = tex_snap_scoped() ? vk_mem_changed_scoped(e->pub.addr, e->t.L.size, prev_wgen, &now)
                                : vk_mem_changed_snap(e->pub.addr, e->t.L.size, prev_wgen, submit_epoch, &now);

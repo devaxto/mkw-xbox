@@ -357,6 +357,30 @@ int vk_mem_changed_scoped(uint64_t addr, uint64_t size, uint32_t since, uint32_t
     return tracked ? changed : -1;
 }
 
+// MKW_ARM_DEFER (vk_tex_upload.c): the newest generation handed out, without a query
+uint32_t vk_mem_gen_peek(void) {
+    gen_lock_s();
+    uint32_t g = gen_now;
+    plat_mutex_unlock_shared(&gen_lock);
+    return g;
+}
+
+// MKW_ARM_DEFER's worker: the query and re-arm vk_mem_changed_scoped would make for [addr, addr + size), rounded out
+// to whole native pages, under a new generation, which it returns: pages written (or writable and never armed) since
+// their last query carry it from here on. -1: the span is not write-watched.
+int64_t vk_mem_arm_span(uint64_t addr, uint64_t size) {
+    uint64_t wp = plat_mem_watch_page();
+    uint64_t lo = addr & ~(wp - 1), hi = (addr + size + wp - 1) & ~(wp - 1);
+    if (hi <= lo || (hi - 1) >> REG_SHIFT >= SNAP_REGIONS) return -1;
+    gen_lock_x();
+    uint32_t g = ++gen_now;
+    int frozen = 1, tracked = 1;   // (a span wholly in frozen regions has nothing to report: no write since the freeze)
+    for (uint64_t a = lo & ~((1ull << REG_SHIFT) - 1); a < hi && frozen; a += 1ull << REG_SHIFT) frozen = mem_frozen(a);
+    if (!frozen) tracked = query_stamp(lo, hi, g);
+    plat_mutex_unlock(&gen_lock);
+    return tracked ? (int64_t)g : -1;
+}
+
 // Per-subresource dirty check against the page generation table already populated by vk_mem_changed / vk_mem_changed_snap:
 // takes gen_lock_s() once for all subresources of a re-uploaded texture so unchanged mip levels / array layers are skipped.
 void vk_mem_ranges_written_since(uint64_t base, const uint64_t *offs, const uint64_t *sizes, uint8_t *dirty, uint32_t n,

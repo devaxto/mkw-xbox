@@ -60,6 +60,7 @@ typedef struct Tex {
     uint16_t pin;                 // held by a caller inside an upload or texel copy (tex_pin): eviction and the release
                                   // sweeps skip it, since staging that runs short trims textures on this same thread
                                   // (the lock is recursive) and the caller goes on using the entry afterwards
+    uint8_t arm_pending;          // MKW_ARM_DEFER: uploaded with its pages not armed yet; checked by hash meanwhile
     uint8_t cpu_newer;            // GPU-owned and mirrored: a WriteTexels reached the storage but not the image (no
                                   // staging), so the storage is the newer content (make_fresh takes it back)
     VkBuffer rb;                  // readback of a compute-written pitch texture (readback_record_locked): host-visible

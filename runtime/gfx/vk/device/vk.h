@@ -432,6 +432,8 @@ int vk_mem_changed_snap(uint64_t addr, uint64_t size, uint32_t since, uint32_t e
 // MKW_SNAP_SCOPED: the same answer from the range's own pages (a peek; a query of the range only if it may be written).
 int vk_mem_changed_scoped(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now);
 int vk_mem_changed_peek(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now);   // read-only; -2: the full check
+uint32_t vk_mem_gen_peek(void);                         // MKW_ARM_DEFER: the newest generation, no query
+int64_t vk_mem_arm_span(uint64_t addr, uint64_t size);   // MKW_ARM_DEFER: query + re-arm under a new generation; -1 untracked
 // After vk_mem_changed / vk_mem_changed_snap reported a texture's storage written, tests each [base+offs[i], +sizes[i])
 // against the page generation table (no OS write-watch query) so re-uploads only deswizzle and copy dirty subresources.
 void vk_mem_ranges_written_since(uint64_t base, const uint64_t *offs, const uint64_t *sizes, uint8_t *dirty, uint32_t n,
