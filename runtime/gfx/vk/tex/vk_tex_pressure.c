@@ -99,18 +99,18 @@ static int outside_vram(VkCtx *c, uint32_t type) {
 
 static int drop_textures(VkCtx *c, uint32_t min_age, uint64_t *bytes) {
     int out = 0;
-    while (min_age <= 1 && rel_head) {   // released entries kept for reuse: the first pass takes them all
-        VmaAllocationInfo vi = {0};
-        if (rel_head->alloc) vmaGetAllocationInfo(c->vma, rel_head->alloc, &vi);
+    for (Tex *r; min_age <= 1 && (r = rel_oldest());) {   // released entries kept for reuse: the first pass takes
+        VmaAllocationInfo vi = {0};                         // them all (rel_oldest: not one a caller has pinned)
+        if (r->alloc) vmaGetAllocationInfo(c->vma, r->alloc, &vi);
         *bytes += vi.size, out++;
-        destroy_idle(rel_head);
+        destroy_idle(r);
     }
     Tex **cand = malloc(sizeof *cand * (size_t)(by_key.n + 1));
     if (!cand) return out;
     int n = 0;
     for (uint32_t i = 0; i < by_key.cap; i++) {   // collected first: destroy_idle changes the table
         Tex *e = by_key.vals[i];
-        if (e && e->alloc && e->pub.mirrored && !e->pub.gpu_owned && !e->gpu_dirty && !e->released &&
+        if (e && e->alloc && e->pub.mirrored && !e->pub.gpu_owned && !e->gpu_dirty && !e->released && !e->pin &&
             age_of(e) >= min_age)
             cand[n++] = e;
     }
