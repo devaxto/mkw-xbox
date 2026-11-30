@@ -4,11 +4,13 @@
 #include "prot_watch.h"
 #include "platform.h"
 
+#include <errno.h>
 #include <ps5platform/kernel.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 _Static_assert(PS5_MEM_PAGE == PS5_KERNEL_PAGE_SIZE, "unexpected PS5 protection page");
 _Static_assert(PS5_MEM_UNIT == PS5_KERNEL_DIRECT_ALIGNMENT, "unexpected PS5 direct-memory unit");
@@ -37,7 +39,8 @@ static bool zp_give(int64_t physical);
 // and more under load: the race's 50-73 ms unpack frames carried 17 ms of private maps beside 35 ms of decompression
 // (dr_1 frame 8474), read faults of the vk replay thread on units MKW_PACK had packed a lap before. A slot keeps its
 // unit mapped (unused) until the flush, so a unit's physical memory is never given back or recycled while a slot still
-// holds it: release_physical flushes first. Spin-locked: fills run in the fault handler. Lock order: unit, then fw.
+// holds it: release_physical flushes first. Spin-locked (ps5_spin_lock, which sleeps when a wait runs long): fills run
+// in the fault handler. Lock order: unit, then fw.
 enum { FW_UNITS = 32 };
 static volatile int fw_on;
 static char fw_spin;
@@ -45,8 +48,8 @@ static void *fw_va;                 // fw_spin: the window, NULL none yet (or lo
 static int64_t fw_phys[FW_UNITS];   // fw_spin: the units in its slots
 static int fw_n;                    // fw_spin
 static uint64_t fw_flushes;
-static void fw_lock(void) { while (__atomic_test_and_set(&fw_spin, __ATOMIC_ACQUIRE)) {} }
-static void fw_unlock(void) { __atomic_clear(&fw_spin, __ATOMIC_RELEASE); }
+static void fw_lock(void) { ps5_spin_lock(&fw_spin); }
+static void fw_unlock(void) { ps5_spin_unlock(&fw_spin); }
 static void fw_flush_locked(void) {
     if (!fw_n) return;
     size_t win = (size_t)FW_UNITS * PS5_MEM_UNIT;
@@ -131,6 +134,41 @@ static uint64_t commit_ns[PS5_COMMIT_N];
 #define COMMIT_ADD(k, v) __atomic_add_fetch(&commit_ns[k], (v), __ATOMIC_RELAXED)
 void ps5_mem_commit_times(uint64_t out[PS5_COMMIT_N]) {
     for (int i = 0; i < PS5_COMMIT_N; i++) out[i] = __atomic_load_n(&commit_ns[i], __ATOMIC_RELAXED);
+}
+
+// ps5_spin_lock's wait. A fill window hold is one 64 KiB map and the unit's fill: back_map + back_fill came to 9-29 us
+// a unit in the hung run's frames (parm1-1, 30/11/2026: 3.00 + 4.43 ms over 836 fresh units, 14.49 + 3.87 over 629),
+// and a flush unmaps the 2 MiB window (14.5 us, MKW_MAP_PROBE); eight threads queued behind each other wait ~200 us.
+// Past that the holder is taken to be off its CPU, and each step sleeps instead: the sleeping waiters' CPUs go idle,
+// and the PS5 scheduler moves the holder onto one. Not sched_yield: it only lets another thread queued on the same CPU
+// run, and keeps the CPU busy; the holder may sit in another CPU's queue, which is not moved while none is idle, or rank
+// below its waiters (MKW_THREAD_PRIO).
+enum { SPIN_ONLY_NS = 200000, SPIN_SLEEP_NS = 50000 };
+void ps5_spin_wait(Ps5SpinWait *w) {
+    uint64_t now = plat_now_ns();
+    if (!w->t0) w->t0 = now ? now : 1;
+    if (now - w->t0 < SPIN_ONLY_NS) {
+        for (int i = 0; i < 16; i++) plat_pause();
+        return;
+    }
+    int saved = errno;   // the fault handler's caller keeps its errno
+    struct timespec ts = {0, SPIN_SLEEP_NS};
+    nanosleep(&ts, NULL);   // EINTR: the caller tries the lock again, as after a full sleep
+    errno = saved;
+    w->sleeps++;
+}
+void ps5_spin_done(const Ps5SpinWait *w) {
+    if (!w->t0) return;
+    COMMIT_ADD(PS5_COMMIT_SPIN_NS, plat_now_ns() - w->t0);
+    if (w->sleeps) COMMIT_ADD(PS5_COMMIT_SPIN_SLEEPS, w->sleeps);
+}
+void ps5_spin_lock_slow(volatile void *lock) {
+    Ps5SpinWait w = {0};
+    do {   // read until free, then try: the waiters do not keep pulling the holder's line away with their writes
+        do ps5_spin_wait(&w);
+        while (__atomic_load_n((volatile char *)lock, __ATOMIC_RELAXED));
+    } while (__atomic_test_and_set(lock, __ATOMIC_ACQUIRE));
+    ps5_spin_done(&w);
 }
 
 // MKW_FILL_WINDOW: the same through a slot of the shared window; 1 when the window could not take it (no change made).
@@ -289,8 +327,8 @@ static char zp_spin;
 static int64_t zp_ready[ZP_CAP], zp_dirty[ZP_CAP];   // zp_spin
 static int zp_nready, zp_ndirty;                     // zp_spin
 static uint64_t zp_st[5];   // taken zeroed, taken dirty, missed, recycled, zeroed by the thread
-static void zp_lock(void) { while (__atomic_test_and_set(&zp_spin, __ATOMIC_ACQUIRE)) {} }
-static void zp_unlock(void) { __atomic_clear(&zp_spin, __ATOMIC_RELEASE); }
+static void zp_lock(void) { ps5_spin_lock(&zp_spin); }
+static void zp_unlock(void) { ps5_spin_unlock(&zp_spin); }
 
 // 1 a zeroed unit, 2 a recycled one not zeroed yet (its first contents still to write), 0 none. A fill takes a zeroed
 // one only when no other is left.

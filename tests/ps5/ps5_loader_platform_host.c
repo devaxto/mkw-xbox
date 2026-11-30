@@ -9,6 +9,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #include <ps5platform/kernel.h>
 
@@ -817,6 +818,72 @@ static void test_fast_lock(void) {
     puts("fast lock: eight threads, three locks: no hang, exclusion held");
 }
 
+// ps5_spin_lock (the fault path's spin locks): exclusion under contention, on a byte lock and on an int one (a unit's
+// lock); and a long hold puts its waiters to sleep instead of keeping their CPUs. The console's hang (30/11/2026) needs a
+// scheduler that never gives a ready holder a CPU back, which Linux's does not reproduce: the waiters' CPU time stands in.
+enum { SL_THREADS = 8, SL_ROUNDS = 20000, SL_HOLD_MS = 40 };
+static char sl_byte;
+static volatile int sl_int;
+static uint64_t sl_a, sl_b;
+static volatile int sl_go;
+static uint64_t sl_cpu_ns[SL_THREADS];
+static uint64_t thread_cpu_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+    return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+}
+static void *spin_worker(void *arg) {
+    uintptr_t i = (uintptr_t)arg;
+    for (int r = 0; r < SL_ROUNDS; r++) {
+        volatile void *l = (r + i) & 1 ? (volatile void *)&sl_byte : (volatile void *)&sl_int;
+        uint64_t *v = (r + i) & 1 ? &sl_a : &sl_b;
+        ps5_spin_lock(l);
+        uint64_t x = *v;
+        if (!(r & 255)) sched_yield();   // a holder off its CPU now and then
+        *v = x + 1;
+        ps5_spin_unlock(l);
+    }
+    return NULL;
+}
+static void *spin_waiter(void *arg) {
+    uintptr_t i = (uintptr_t)arg;
+    while (!__atomic_load_n(&sl_go, __ATOMIC_ACQUIRE)) sched_yield();
+    uint64_t c0 = thread_cpu_ns();
+    ps5_spin_lock(&sl_byte);
+    sl_cpu_ns[i] = thread_cpu_ns() - c0;
+    ps5_spin_unlock(&sl_byte);
+    return NULL;
+}
+static void test_spin_lock(void) {
+    pthread_t t[SL_THREADS];
+    for (uintptr_t i = 0; i < SL_THREADS; i++) assert(!pthread_create(&t[i], NULL, spin_worker, (void *)i));
+    for (int i = 0; i < SL_THREADS; i++) assert(!pthread_join(t[i], NULL));
+    assert(sl_a + sl_b == (uint64_t)SL_THREADS * SL_ROUNDS && !sl_byte && !sl_int);
+    uint64_t before[PS5_COMMIT_N], after[PS5_COMMIT_N];
+    ps5_mem_commit_times(before);
+    ps5_spin_lock(&sl_byte);   // held for SL_HOLD_MS while SL_THREADS threads wait
+    for (uintptr_t i = 0; i < SL_THREADS; i++) assert(!pthread_create(&t[i], NULL, spin_waiter, (void *)i));
+    __atomic_store_n(&sl_go, 1, __ATOMIC_RELEASE);
+    struct timespec hold = {0, SL_HOLD_MS * 1000000l};
+    while (nanosleep(&hold, &hold)) {}
+    ps5_spin_unlock(&sl_byte);
+    uint64_t worst = 0;
+    for (int i = 0; i < SL_THREADS; i++) {
+        assert(!pthread_join(t[i], NULL));
+        if (sl_cpu_ns[i] > worst) worst = sl_cpu_ns[i];
+    }
+    ps5_mem_commit_times(after);
+    uint64_t sleeps = after[PS5_COMMIT_SPIN_SLEEPS] - before[PS5_COMMIT_SPIN_SLEEPS];
+    uint64_t waited = after[PS5_COMMIT_SPIN_NS] - before[PS5_COMMIT_SPIN_NS];
+    // a pure spin keeps each waiter on its CPU for the whole hold (40 ms each); sleeping, ~0.2 ms of spin and the sleeps'
+    // system calls
+    assert(worst < SL_HOLD_MS * 1000000ull / 4);
+    assert(sleeps >= SL_THREADS && waited >= (uint64_t)SL_THREADS * SL_HOLD_MS * 1000000ull / 2);
+    printf("spin lock: %d threads x %d rounds exclusive; %d waiters behind a %d ms hold slept %llu times, "
+           "most CPU %.2f ms\n", SL_THREADS, SL_ROUNDS, SL_THREADS, SL_HOLD_MS, (unsigned long long)sleeps,
+           worst / 1e6);
+}
+
 // The log's total of free direct memory adds up every free area, not only the largest.
 static void test_dmem_scan(void) {
     bool saved[sizeof units];
@@ -958,6 +1025,7 @@ int main(void) {
     test_memory();
     test_io_and_mutex();
     test_fast_lock();
+    test_spin_lock();
     test_dmem_scan();
     test_fault_step();
     test_fault_emulate();

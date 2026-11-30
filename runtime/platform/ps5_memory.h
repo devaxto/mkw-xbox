@@ -45,10 +45,31 @@ int ps5_mem_commit_fill(Ps5MemBlock *block, Ps5MemCommitReport *report, int (*fi
 int ps5_mem_commit_probe(Ps5MemBlock *block, Ps5MemCommitReport *report);
 // Running totals in ns of the commits' steps, every thread (never reset): direct-memory allocation, the private map and
 // its unmap, the fill (zeros for a fresh unit, the bytes of a packed one), the fixed map at the guest address; then the
-// same commits' whole time and count for fresh units (no fill function) apart. plat_mem_cost_ns reads them.
+// same commits' whole time and count for fresh units (no fill function) apart; then the time threads waited for the
+// fault path's spin locks (ps5_spin_lock) and how many sleeps those waits took. plat_mem_cost_ns reads them.
 enum { PS5_COMMIT_ALLOC, PS5_COMMIT_PRIVMAP, PS5_COMMIT_FILL, PS5_COMMIT_FIXED, PS5_COMMIT_FRESH_NS, PS5_COMMIT_FRESH_N,
-       PS5_COMMIT_N };
+       PS5_COMMIT_SPIN_NS, PS5_COMMIT_SPIN_SLEEPS, PS5_COMMIT_N };
 void ps5_mem_commit_times(uint64_t out[PS5_COMMIT_N]);
+
+// The spin locks of the guest fault path (a unit's lock, MKW_FILL_WINDOW's, MKW_ZERO_POOL's, MKW_PACK's decompression
+// contexts): spin while the holder is likely running, then sleep, so that a holder off its CPU gets one back. A pure
+// spin froze the game twice on 30/11/2026 (frames 1372 and 1374, menus): 8 guest threads spun in fw_lock on all 8 CPUs
+// of CCX-0, where MKW_PS5_CCX pins guest threads, for minutes, and the lock was never let go. Its holder is not in those
+// logs (the hang watch lists threads with no CPU only in the kernel log); every other thread waited on a condition
+// variable, so it was a guest thread off its CPU: the PS5 scheduler neither preempts a running thread for a woken one
+// nor moves a queued one while no CPU of its mask is idle (the CCX livelock of 2310222c). Signal-safe (nanosleep,
+// errno kept), for the fault handler.
+typedef struct {
+    uint64_t t0;       // first failed try, 0 none yet
+    uint32_t sleeps;
+} Ps5SpinWait;
+void ps5_spin_wait(Ps5SpinWait *w);         // one step of the wait, after a failed try
+void ps5_spin_done(const Ps5SpinWait *w);   // the lock is taken: the wait into the PS5_COMMIT_SPIN_* totals
+void ps5_spin_lock_slow(volatile void *lock);
+static inline void ps5_spin_lock(volatile void *lock) {   // a byte for __atomic_test_and_set, cleared to unlock
+    if (__builtin_expect(__atomic_test_and_set(lock, __ATOMIC_ACQUIRE), 0)) ps5_spin_lock_slow(lock);
+}
+static inline void ps5_spin_unlock(volatile void *lock) { __atomic_clear((volatile char *)lock, __ATOMIC_RELEASE); }
 typedef enum { PS5_MEM_NONE, PS5_MEM_READ, PS5_MEM_RW } Ps5MemProt;
 int ps5_mem_protect_native(Ps5MemBlock *block, size_t offset, size_t bytes, Ps5MemProt protection);
 // A protect batch (one per thread): while one is open, ps5_mem_protect_native records each native page's final mode and

@@ -82,13 +82,11 @@ _Thread_local uint64_t plat_fault_pc, plat_fault_ret;
 static struct sigaction prev_sigsegv, prev_sigbus, prev_sigill, prev_sigfpe;
 static pthread_once_t fault_once = PTHREAD_ONCE_INIT;
 
-static inline void unit_lock(Ps5MixedBlock *u) {
-    while (__atomic_test_and_set(&u->lock, __ATOMIC_ACQUIRE)) {}
-}
+// Held across the unit's backing (direct-memory calls, an unpack): a waiter sleeps once a wait runs long, so a holder
+// off its CPU gets one back (ps5_spin_lock, ps5_memory.h).
+static inline void unit_lock(Ps5MixedBlock *u) { ps5_spin_lock(&u->lock); }
 
-static inline void unit_unlock(Ps5MixedBlock *u) {
-    __atomic_clear(&u->lock, __ATOMIC_RELEASE);
-}
+static inline void unit_unlock(Ps5MixedBlock *u) { ps5_spin_unlock(&u->lock); }
 
 static bool sdk_ok(const char *operation, uint64_t address, uint64_t bytes, int result) {
     if (result)
@@ -360,13 +358,17 @@ static uint32_t (*g_frozen_ms_hook)(uint64_t addr);
 static int unpack_fill(void *ctx, void *dst) {
     PackBlob *b = ctx;
     size_t got = 0;
-    for (int done = 0; !done;)
+    Ps5SpinWait w = {0};
+    for (int done = 0; !done;) {
         for (int i = 0; i < PK_DCTX && !done; i++) {
             if (__atomic_test_and_set(&pk_dctx[i].lock, __ATOMIC_ACQUIRE)) continue;
             got = ZSTD_decompressDCtx(pk_dctx[i].d, dst, PS5_MEM_UNIT, b->data, b->csize);
             __atomic_clear(&pk_dctx[i].lock, __ATOMIC_RELEASE);
             done = 1;
         }
+        if (!done) ps5_spin_wait(&w);   // all four busy: as ps5_spin_lock, sleeps once the wait runs long
+    }
+    ps5_spin_done(&w);
     int bad = ZSTD_isError(got) || got != PS5_MEM_UNIT;
     if (bad) __atomic_add_fetch(&pk_fill_bad, 1, __ATOMIC_RELAXED);
     if (b->raw) {   // MKW_PACK_VERIFY: the kept bytes win, and a difference is counted
@@ -579,6 +581,7 @@ void plat_mem_cost_ns(uint64_t out[PLAT_MEM_COST_N]) {
     out[PLAT_MEM_COST_BACK_FILL] = ct[PS5_COMMIT_FILL], out[PLAT_MEM_COST_BACK_FIXED] = ct[PS5_COMMIT_FIXED];
     out[PLAT_MEM_COST_BACK_FRESH] = ct[PS5_COMMIT_FRESH_NS], out[PLAT_MEM_COST_BACK_FRESH_N] = ct[PS5_COMMIT_FRESH_N];
     out[PLAT_MEM_COST_BACK_TOTAL] = __atomic_load_n(&back_total_ns, __ATOMIC_RELAXED);
+    out[PLAT_MEM_COST_SPIN_WAIT] = ct[PS5_COMMIT_SPIN_NS], out[PLAT_MEM_COST_SPIN_SLEEPS] = ct[PS5_COMMIT_SPIN_SLEEPS];
 }
 
 void plat_mem_protect_stats(void (*emit)(uintptr_t ra, uint64_t n, uint64_t ns, void *ctx), void *ctx) {
