@@ -120,6 +120,7 @@ static const char *const ledger_name[PERF_LG_N] = {"sync_replay", "sync_gpu",   
                                                    "capture",     "sparse",     "replay_walk",   "replay_chunks",
                                                    "draws_n"};
 
+__attribute__((weak)) int vk_mem_ww_sites_take(char *out, size_t cap, uint64_t min_ns);   // vk_mem_gen.c
 void perf_ledger(int kind, uint64_t ns) {
     if (ns && __atomic_load_n(&perf_on, __ATOMIC_RELAXED)) plat_add64(&ledger[kind], (int64_t)ns);
 }
@@ -659,6 +660,8 @@ void perf_present(uint64_t frame) {
     ledger_take(costs, sizeof costs, rep);   // every present, so a slow frame's ledger is its own period's
     // the period's slowest memory change, when 2 ms or more (ps5_guest_memory.c vm_slow); shown on a slow frame's line
     int has_vm = plat_mem_slow_vm_take(vmslow, sizeof vmslow, 2000000ull);
+    char wwsites[256];   // the period's write-watch query time by caller, when 2 ms or more (vk_mem_gen.c ww_sites)
+    int has_ww = vk_mem_ww_sites_take ? vk_mem_ww_sites_take(wwsites, sizeof wwsites, 2000000ull) : 0;
     char bkslow[256];   // the period's unit backings, when 2 ms or more in all (ps5_guest_memory.c bk_slow)
     int has_bk = plat_mem_slow_back_take(bkslow, sizeof bkslow, 2000000ull);
     if (plat_mem_storm_take(storm, sizeof storm, 64))   // 64+ write faults: ~3x a normal frame's (protsplit, 28/11)
@@ -669,11 +672,12 @@ void perf_present(uint64_t frame) {
         if (d > max) max = d, memcpy(worst_ns, frame_ns, sizeof worst_ns);
         if (d >= slow_ns)
             rt_log("perf: slow frame %llu: %.1f ms; blocked pipeline %.1f texture %.1f astc %.1f fence %.1f pacing %.1f; "
-                   "costs ms:%s; ab=%c%s%s%s%s",
+                   "costs ms:%s; ab=%c%s%s%s%s%s%s",
                    (unsigned long long)frame, d / 1e6, frame_ns[PERF_PIPE] / 1e6,
                    frame_ns[PERF_TEX] / 1e6, frame_ns[PERF_ASTC] / 1e6, frame_ns[PERF_FENCE] / 1e6,
                    frame_ns[PERF_PACE] / 1e6, costs, rt_ab() ? 'B' : 'A', has_vm ? "; slowest memory change " : "",
-                   has_vm ? vmslow : "", has_bk ? "; backings " : "", has_bk ? bkslow : "");
+                   has_vm ? vmslow : "", has_bk ? "; backings " : "", has_bk ? bkslow : "",
+                   has_ww ? "; write-watch queries " : "", has_ww ? wwsites : "");
     }
     memset(frame_ns, 0, sizeof frame_ns);
     last = now;

@@ -24,7 +24,7 @@ from pathlib import Path
 TICK = 1000 / 60  # ms of a 60 fps frame
 SLOW = re.compile(
     r"perf: slow frame (\d+): ([\d.]+) ms; blocked (.*?)(?:; costs ms:(.*?))?(?:; ab=([AB]))?"
-    r"(?:; slowest memory change .*?)?(?:; backings .*)?$"
+    r"(?:; slowest memory change .*?)?(?:; backings .*?)?(?:; write-watch queries .*)?$"
 )
 ABWIN = re.compile(r"interval avg .*; ab (\d+)/(\d+);")  # the 60-frame perf line: B frames of the window
 WINDOW = re.compile(r"perf: frame (\d+): costs ms/f:(.*?)(?:;.*)?$")

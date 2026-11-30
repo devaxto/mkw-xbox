@@ -40,10 +40,71 @@ void vk_mem_chunk_thread_mark(void) { is_chunk_thread = 1; }
 
 int ww_peek;   // gen_lock: ww_query leaves the written pages unprotected (a hot shadow pool, MKW_SHADOW_HOT)
 
+// MKW_TRACE=perf: write-watch query time (its arm protects included) by the caller of the vk_mem_* entry point that
+// made it (WW_SITE: the outermost one on the thread), read by the slow frame lines (vk_mem_ww_sites_take). The PS5's
+// slow precheck frames still carried 8-15 ms of arming with MKW_ARM_DEFER on (adef*, 01/12/2026), from queries other
+// than the new textures'.
+#define WW_SITES 32
+static struct { uintptr_t ra; uint64_t n, ns; } ww_sites[WW_SITES];
+static _Thread_local uintptr_t ww_site;
+static uintptr_t ww_site_begin(uintptr_t ra) {
+    uintptr_t prev = ww_site;
+    if (!prev && (rt_trace & RT_TRACE_PERF)) ww_site = ra;
+    return prev;
+}
+static void ww_site_end(uintptr_t *prev) {
+    if (!*prev && ww_site) ww_site = 0;
+}
+#define WW_SITE() __attribute__((cleanup(ww_site_end))) uintptr_t ww_prev_ = ww_site_begin((uintptr_t)__builtin_return_address(0))
+static void ww_site_add(uint64_t ns) {
+    uintptr_t ra = ww_site ? ww_site : 1;
+    for (uint32_t i = (uint32_t)((ra >> 4) * 0x9e3779b1u) % WW_SITES, k = 0; k < WW_SITES; k++, i = (i + 1) % WW_SITES) {
+        uintptr_t cur = __atomic_load_n(&ww_sites[i].ra, __ATOMIC_ACQUIRE);
+        if (!cur) {
+            uintptr_t z = 0;
+            if (!__atomic_compare_exchange_n(&ww_sites[i].ra, &z, ra, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) cur = z;
+            else cur = ra;
+        }
+        if (cur == ra) {
+            __atomic_add_fetch(&ww_sites[i].n, 1, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&ww_sites[i].ns, ns, __ATOMIC_RELAXED);
+            return;
+        }
+    }
+}
+
+// The three sites with the most query time since the last call, when they sum to min_ns or more; reset either way
+int vk_mem_ww_sites_take(char *out, size_t cap, uint64_t min_ns) {
+    uintptr_t ra[WW_SITES];
+    uint64_t n[WW_SITES], ns[WW_SITES], tot = 0;
+    for (int i = 0; i < WW_SITES; i++) {
+        ra[i] = __atomic_load_n(&ww_sites[i].ra, __ATOMIC_ACQUIRE);
+        n[i] = __atomic_exchange_n(&ww_sites[i].n, 0, __ATOMIC_RELAXED);
+        ns[i] = __atomic_exchange_n(&ww_sites[i].ns, 0, __ATOMIC_RELAXED);
+        tot += ns[i];
+    }
+    if (tot < min_ns) return 0;
+    size_t o = (size_t)snprintf(out, cap, "%.2f ms:", tot / 1e6);
+    uintptr_t base = plat_exe_base();
+    for (int k = 0; k < 3; k++) {
+        int b = -1;
+        for (int i = 0; i < WW_SITES; i++)
+            if (ns[i] && (b < 0 || ns[i] > ns[b])) b = i;
+        if (b < 0 || o >= cap) break;
+        if (ra[b] == 1) o += (size_t)snprintf(out + o, cap - o, " other %.2f ms (%llu)", ns[b] / 1e6, (unsigned long long)n[b]);
+        else
+            o += (size_t)snprintf(out + o, cap - o, " exe+%#llx %.2f ms (%llu)", (unsigned long long)(ra[b] - base),
+                                  ns[b] / 1e6, (unsigned long long)n[b]);
+        ns[b] = 0;
+    }
+    return 1;
+}
+
 static uint64_t ww_query(uint64_t addr, uint64_t size) {
     uint64_t t0 = qpc();
     uint64_t n = (ww_peek ? mem_written_peek : mem_written_pages)(addr, size, gen_pages, sizeof gen_pages / sizeof *gen_pages);
     uint64_t dt = qpc() - t0;
+    if (ww_site) ww_site_add(dt);   // (qpc: ns)
     ww_ticks += dt, ww_calls++, ww_bytes += size;
     if (plat_thread_id() == prof_replay_tid) ww_replay_ticks += dt;
     else if (is_chunk_thread) ww_chunk_ticks += dt;
@@ -154,6 +215,7 @@ void vk_guest_written(uint64_t addr, uint64_t size) { written_stamp(addr, size, 
 void vk_gpu_written_stamp(uint64_t addr, uint64_t size) { written_stamp(addr, size, 0); }
 
 int vk_mem_changed(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now) {
+    WW_SITE();
     if (!size) { *now = since; return 0; }
     uint64_t lo = addr & ~0xfffull, hi = (addr + size + 0xfff) & ~0xfffull;
     gen_lock_x();
@@ -226,6 +288,7 @@ uint64_t snap_regions(uint64_t r0, uint64_t r1, uint32_t epoch) {
 uint64_t vk_snap_q_ns, vk_snap_lock_ns;   // MKW_TRACE=perf: queries made by checks, and waits for gen_lock (precheck)
 
 int vk_mem_changed_snap(uint64_t addr, uint64_t size, uint32_t since, uint32_t epoch, uint32_t *now) {
+    WW_SITE();
     if (!size) { *now = since; return 0; }
     uint64_t lo = addr & ~0xfffull, hi = (addr + size + 0xfff) & ~0xfffull;
     uint64_t r0 = lo >> SNAP_SHIFT, r1 = (hi - 1) >> SNAP_SHIFT;
@@ -312,6 +375,7 @@ int vk_mem_changed_peek(uint64_t addr, uint64_t size, uint32_t since, uint32_t *
 }
 
 int vk_mem_changed_scoped(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now) {
+    WW_SITE();
     if (!size) { *now = since; return 0; }
     uint64_t lo = addr & ~0xfffull, hi = (addr + size + 0xfff) & ~0xfffull;
     uint64_t r0 = lo >> REG_SHIFT, r1 = (hi - 1) >> REG_SHIFT;
@@ -369,6 +433,7 @@ uint32_t vk_mem_gen_peek(void) {
 // to whole native pages, under a new generation, which it returns: pages written (or writable and never armed) since
 // their last query carry it from here on. -1: the span is not write-watched.
 int64_t vk_mem_arm_span(uint64_t addr, uint64_t size) {
+    WW_SITE();
     uint64_t wp = plat_mem_watch_page();
     uint64_t lo = addr & ~(wp - 1), hi = (addr + size + wp - 1) & ~(wp - 1);
     if (hi <= lo || (hi - 1) >> REG_SHIFT >= SNAP_REGIONS) return -1;
@@ -417,6 +482,7 @@ void vk_mem_snap_stats(uint64_t *checks, uint64_t *calls, uint64_t *untracked) {
 
 // gen_lock held exclusively. 0: the range is not write-watched.
 int query_stamp(uint64_t lo, uint64_t hi, uint32_t g) {
+    WW_SITE();
     for (;;) {
         uint64_t n = ww_query(lo, hi - lo);
         if (n == UINT64_MAX) return 0;
