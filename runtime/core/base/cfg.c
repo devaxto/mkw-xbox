@@ -778,6 +778,12 @@ static const struct { const char *key, *value; } PS5[] = {
     // watched all three in PXPlay: two clean, a couple of black texture flashes in drf_2 (none in the DECOMMIT_RUN-only
     // runs around it); added at the user's request, 28/11/2026.
     {"FILL_WINDOW", "1"},
+    // A new texture's first upload leaves its write watch to a worker (vk_tex_upload.c arm_defer_first): the 0.1 % low's
+    // frames over 33 ms were 30 of 42 the replay's precheck making new textures under tex_lock (svm-1..3). Five 150 s
+    // 1.8.0 Grand Prix alternating (adef*, 01/12/2026): on 1 % low 44.8 / 44.2 / 43.9, 0.1 % 29.2 / 26.6 / 26.9, worst
+    // 50.5 / 52.8 / 74.8 ms, frames over 33 ms 9 / 11 / 15; off 42.6 / 42.6, 25.5 / 26.5, 70.2 / 80.8 ms, 20 / 13. The
+    // user watched all five in PXPlay: clean.
+    {"ARM_DEFER", "1"},
     // The console's own controller: PlayStation icons rather than auto, which guesses from the pad's labels (Xbox when
     // it reports none), and the DualSense's vibration at 100 % (the table's 130 % suits PC pads; asked for by the user,
     // 24/11/2026). Both stay in Pit Stop > Controls.
