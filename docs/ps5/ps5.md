@@ -467,6 +467,42 @@ stale when the generator or `runtime/cpu`'s headers change: `build_game.py --pgo
 found out of date or without data, and those are compiled without the profile. Retake the profile then. `--gen-opt O2`
 compiles the generated C at `-O2`; `-O1` stays the default.
 
+### The runtime, profiled on the console
+
+**Measured: 1 % low +1.5 fps** (30/11/2026, 1.8.0 Grand Prix benchmark, 150 s, three alternating rounds on one
+console): the base build's 1 % low 43.8 / 43.8 / 43.6 fps, ThinLTO alone 44.2 / 44.0 / 43.0, the console profile with
+ThinLTO 45.4 / 45.7 / 44.6; worst frame 73 / 57 / 84 ms, 65 / 54 / 66, 60 / 51 / 53. The average sits at the 60 cap
+(59.5-59.8) and the 0.1 % low (26-32) did not move. The profile was one 150 s Grand Prix of the instrumented build
+(54.3 fps while it counts). Releases do not use it yet: the profile is a build input of its own, retaken when the runtime
+changes (clang compiles a changed function without it). The game-code profile above leaves out the runtime, which sets the race frame's
+critical path (the replay thread, the memory layer, the kernel), and a PC run could not profile the PS5's runtime: half
+of it is PS5-only (`ps5_*.c`, `MKW_PS5_NATIVE` branches). So the runtime is instrumented on the console itself. The idea
+comes from Longshot Oberon (GPL, ideas only), whose renderer went from 11.4 to 10.7 µs a draw with a console profile and
+to 10.1 with ThinLTO on top.
+
+The PS5 SDK has no `libclang_rt.profile`, and the host's prebuilt one is glibc code with a stack canary at `%fs:0x28`.
+`build_game.py --pgo-gen-runtime` compiles the part of compiler-rt that lays the raw profile out in memory
+(`InstrProfiling`, `InstrProfilingBuffer`, `InstrProfilingWriter`, `InstrProfilingInternal`, `InstrProfilingVersionVar`
+from LLVM 21.1.8, the clang the SDK runs; fetched into `build/pgo/src`, see the script's message) and
+`runtime/core/diag/pgo_ps5_rt.c` gives it the section bounds. The runtime is instrumented through the compiler's own
+flag (`-Xclang -fprofile-instrument=clang`): the driver's `-fprofile-instr-generate` makes each object ask the link for
+`libclang_rt.profile_nosubmission.a`, which the SDK does not have. Value profiling is off. The generated C is not
+instrumented. `pgo.c` writes `logs/mkw-pgo-<pid>-exit.profraw` beside `mkw.log` at a clean exit (a benchmark ends with
+`plat_exit(0)`) and drops what was counted while the function-entry hook was on (the benchmark's menus).
+
+```sh
+uv run tools/ps5/build_game.py ... --pgo-gen-runtime          # instrumented: objects in game-objects/rt-gen
+# a 150 s Grand Prix benchmark on the console, then fetch logs/mkw-pgo-*-exit.profraw over FTP
+llvm-profdata-21 merge -o build/pgo/rt.profdata mkw-pgo-*-exit.profraw
+uv run tools/ps5/build_game.py ... --pgo-use-runtime build/pgo/rt.profdata --lto thin   # rt-pgo-lto
+```
+
+`--lto thin` compiles the runtime as ThinLTO bitcode. Both relocatable links (`ld.lld -r`, the runtime and loader
+inventories) do its code generation, with `-mllvm -emulated-tls` as `prospero-lld` passes it to the title link: the
+code generation of a link does not take it from the objects, and native TLS needs a linker layout the console accepts
+(Longshot Oberon's `ps5-pie-tls.ld`). A built image has `__emutls_v.*` and no `.tdata`/`.tbss`. Each combination has its
+own object folder, so the plain build's objects stay where they were.
+
 ## Pit Stop placeholder and PC builder
 
 A redistributable PS5 package cannot ship the full `eboot.bin` (which statically links the recompiled game C),
