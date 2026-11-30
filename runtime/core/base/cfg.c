@@ -444,6 +444,7 @@ static const CfgRow rows[] = {
     K("RTSIG"),
     K("RTSTATS"),
     K("RUMBLE"),
+    K("SCRATCH_RESERVE"),
     K("SCREEN_RAW"),
     K("SHADOW"),
     K("SHADOW_AUTO_RUNS"),
@@ -797,6 +798,21 @@ static const struct { const char *key, *value; } PS5[] = {
     // worst 48.2 / 60.4 / 48.2 ms, frames over 50 ms 0 / 1 / 0; off 43.8 / 43.2 / 43.9, 27.2 / 27.1 / 25.9, 62.9 / 65.3
     // / 56.7 ms, 6 / 2 / 2. The user watched a full Grand Prix with it on: clean.
     {"ALPHA_CACHE", "1"},
+    // A unit the game reads back after its pack is never packed again (ps5_guest_memory.c, MKW_PACK_BACKOFF=2): the
+    // regions a lap reads again stopped bouncing. Six 150 s 1.8.0 Grand Prix alternating (pbo*, 01/12/2026): 1 % low
+    // 43.9 / 44.7 / 45.9 against 44.0 / 43.7 / 43.8, frames over 50 ms 1 / 1 / 1 against 2 / 3 / 2, the same free
+    // memory. Its cost is long sessions' memory: a Knockout Tour with it alone ran out at 14 min (ko-bo2), so it comes
+    // with the reserves and the race purge below (asked for by the user, 01/12/2026).
+    {"PACK_BACKOFF", "2"},
+    // Out of a race, textures go so the texture blocks can empty and the direct memory comes back in larger pieces
+    // (upstream #911, vk_tex_pressure.c tex_race_purge): Knockout Tours ran out with the largest free area at 68 MiB.
+    {"TEX_RACE_PURGE", "1"},
+    // The replay's transient chunks kept through the governor's trims, and a wait for a finished one before the fatal
+    // (vk_exec_cb.c, MKW_SCRATCH_RESERVE): the allocation that ended the Knockout Tours (ko-bo2; koTEX2, koTFA 27/11).
+    {"SCRATCH_RESERVE", "8"},
+    // GPU-only pools' render targets in own memory go to a reserve of their own (upstream ec044c28, vk_tex_image.c
+    // rt_pool), made up front: 128 MiB here instead of upstream's sixteenth of the heap (504 MiB of the PS5's 8 GiB).
+    {"VK_RT_RESERVE", "128"},
     // The console's own controller: PlayStation icons rather than auto, which guesses from the pad's labels (Xbox when
     // it reports none), and the DualSense's vibration at 100 % (the table's 130 % suits PC pads; asked for by the user,
     // 24/11/2026). Both stay in Pit Stop > Controls.

@@ -58,6 +58,16 @@ static Chunk spare_chunk[SPARE_CHUNKS];
 static Chunk spare_db[SPARE_CHUNKS];
 static int nspare_pool, nspare_chunk, nspare_db;
 static int cb_live_pools, cb_live_chunks;
+// MKW_SCRATCH_RESERVE=N (default 0, 8 in the PS5 profile; at most SPARE_CHUNKS): the replay's 4 MiB transient chunks
+// kept through the memory governor's trims, at least N spares (vk_exec_cb_trim_spare), and a chunk that cannot be
+// made waits up to SCRATCH_WAIT_MS for one a finished command buffer gives back before the fatal. A 1.8.0 Knockout
+// Tour on the PS5 ended at 14 min (ko-bo2, 01/12/2026), and those of 27/11 at ~38, on "transient buffer of 4194304
+// bytes failed": the governor's hard passes had trimmed the spares to 2, and the next chunk needed new memory with
+// the largest free area of direct memory at 68 MiB. The idea of memory kept for large buffers comes from upstream
+// ec044c28 (its render target reserve), itself from a PS5 port's (discussion #944).
+#define SCRATCH_WAIT_MS 500
+static int scratch_reserve = -1;
+static uint64_t scratch_waits, scratch_wait_ms;
 
 void vk_exec_cb_dpool_stats(int *live_pools, int *spare_pools, int *live_chunks, int *spare_chunks) {
     if (live_pools) *live_pools = __atomic_load_n(&cb_live_pools, __ATOMIC_RELAXED);
@@ -120,7 +130,41 @@ CbRes *cb_res_new(VkExec *ex) {
     return cur;
 }
 
+// MKW_SCRATCH_RESERVE: the reserve's chunks made at the first transient allocation (memory is plentiful then) and put
+// on the spare list, which keeps them through the governor's trims
+static void scratch_reserve_init(void) {
+    if (__atomic_load_n(&scratch_reserve, __ATOMIC_ACQUIRE) >= 0) return;
+    plat_mutex_lock(&spare_lock);
+    if (scratch_reserve >= 0) { plat_mutex_unlock(&spare_lock); return; }
+    const char *e = cfg_get("MKW_SCRATCH_RESERVE");
+    int n = e && *e ? atoi(e) : 0;
+    if (n < 0) n = 0;
+    if (n > SPARE_CHUNKS) n = SPARE_CHUNKS;
+    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = CHUNK_BYTES,
+                             .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                      VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                                      VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                                      (vk_ctx()->use_desc_buf ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0)};
+    VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+                                  .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT};
+    int made = 0;
+    while (nspare_chunk < n) {
+        Chunk ch = {0};
+        VmaAllocationInfo info;
+        if (vmaCreateBuffer(vk_ctx()->vma, &bi, &ai, &ch.buf, &ch.alloc, &info) != VK_SUCCESS) break;
+        ch.map = info.pMappedData, ch.size = CHUNK_BYTES, ch.used = 0;
+        spare_chunk[nspare_chunk++] = ch;
+        __atomic_add_fetch(&cb_live_chunks, 1, __ATOMIC_RELAXED);
+        made++;
+    }
+    __atomic_store_n(&scratch_reserve, n, __ATOMIC_RELEASE);
+    plat_mutex_unlock(&spare_lock);
+    if (n) rt_log("vk: transient chunks: %d of %d MiB kept through memory trims (%d made now; MKW_SCRATCH_RESERVE)", n,
+                  CHUNK_BYTES >> 20, made);
+}
+
 uint8_t *scratch(VkExec *ex, uint64_t size, VkBuffer *buf, VkDeviceSize *off) {
+    scratch_reserve_init();
     CbRes *r = cb_res(ex);
     size = (size + 255) & ~255ull;
     Chunk *c = r->nchunks ? &r->chunks[r->nchunks - 1] : NULL;
@@ -154,6 +198,31 @@ uint8_t *scratch(VkExec *ex, uint64_t size, VkBuffer *buf, VkDeviceSize *off) {
         if (res != VK_SUCCESS) {   // new.log, 09/11/2026: a 4 MiB chunk ended a capture replay at MKW_GPU_MEM_LIMIT=2048
             vk_mem_relieve(2 * n + (8ull << 20), "a transient buffer");
             res = vmaCreateBuffer(vk_ctx()->vma, &bi, &ai, &c->buf, &c->alloc, &info);
+        }
+        if (res != VK_SUCCESS && n == CHUNK_BYTES && scratch_reserve > 0) {   // a chunk the GPU is done with, soon
+            uint64_t w0 = plat_now_ms();
+            int got = 0;
+            while (!got && plat_now_ms() - w0 < SCRATCH_WAIT_MS) {
+                plat_sleep_ms(1);
+                plat_mutex_lock(&spare_lock);
+                if (nspare_chunk) *c = spare_chunk[--nspare_chunk], got = 1;
+                plat_mutex_unlock(&spare_lock);
+            }
+            scratch_waits++, scratch_wait_ms += plat_now_ms() - w0;
+            static volatile int32_t n_wait_log;
+            if (plat_inc32(&n_wait_log) <= 16)
+                rt_log("vk: transient chunk: no memory for a new one; %s a finished one after %llu ms "
+                       "(MKW_SCRATCH_RESERVE; %llu waits, %llu ms in all)", got ? "took" : "found no",
+                       (unsigned long long)(plat_now_ms() - w0), (unsigned long long)scratch_waits,
+                       (unsigned long long)scratch_wait_ms);
+            if (got) {
+                c->used = 0;
+                r->nchunks++;
+                *buf = c->buf;
+                *off = 0;
+                c->used = size;
+                return c->map;
+            }
         }
         if (res != VK_SUCCESS) {
             vk_oom_census("transient buffer");
@@ -277,6 +346,7 @@ int vk_exec_cb_trim_spare(int keep) {
     VkCtx *c = vk_ctx();
     if (!c) return 0;
     if (keep < 0) keep = 0;
+    if (keep < scratch_reserve) keep = scratch_reserve;   // (MKW_SCRATCH_RESERVE)
     typeof(spare_chunk[0]) drop[32];
     int ndrop = 0;
     plat_mutex_lock(&spare_lock);
