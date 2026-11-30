@@ -802,7 +802,8 @@ Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
         // Out of memory: released entries kept for a re-use go first, oldest first, then the retry (run115: 1 230
         // released entries held 596 MiB while new textures failed). Their images go to the deferred list; what the
         // GPU finished with is freed by vk_mem_collect.
-        for (int round = 0; can_fit && r == VK_ERROR_OUT_OF_DEVICE_MEMORY && rel_oldest() && round < 8; round++) {
+        for (int round = 0; can_fit && r == VK_ERROR_OUT_OF_DEVICE_MEMORY && !tex_pf_thread && rel_oldest() && round < 8;
+             round++) {
             VkDeviceSize freed = 0;
             for (Tex *rl; freed < 2 * need + (16ull << 20) && (rl = rel_oldest());) {
                 VmaAllocationInfo vi = {0};
@@ -812,6 +813,12 @@ Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
             }
             vk_mem_collect();
             r = vma_image(c, &ci, &ai, &img, &e->alloc);
+        }
+        // A thread making entries off tex_lock frees nothing (released and idle entries are tex_lock's): the slot's
+        // serial check makes it instead (MKW_PRECHECK_MAKE, vk_tex_slots.c; from upstream b2aa929c)
+        if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY && tex_pf_thread) {
+            free(e);
+            return NULL;
         }
         if (can_fit && r == VK_ERROR_OUT_OF_DEVICE_MEMORY && drop_overwritten_live()) {   // issue 11
             vk_mem_collect();

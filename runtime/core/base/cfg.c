@@ -383,6 +383,7 @@ static const CfgRow rows[] = {
     K("POOL_LOG"),
     K("POOL_RELEASE"),
     K("POOL_SPILL"),
+    K("PRECHECK_MAKE"),
     K("PRECHECK_PAR"),
     K("PRECHECK_YIELD"),
     K("PRECHECK_YIELD_TIME"),

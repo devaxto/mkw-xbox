@@ -245,6 +245,14 @@ void make_fresh(Tex *e);
 // MKW_ASTC_BC1_ALPHA: ASTC bytes going into a BC1 image checked for alpha below 1 (vk_tex_image.c)
 void vk_astc_bc1_alpha_note(uint64_t addr, const uint8_t *src, size_t size, uint32_t bw, uint32_t bh, const char *path);
 void make_fresh_snap(Tex *e);
+void upload_first(Tex *e);   // MKW_PRECHECK_MAKE: a new entry's first upload, on a decode pool thread
+// MKW_PRECHECK_MAKE (vk_tex_slots.c): set on a thread that makes and uploads entries no one else sees yet, without
+// tex_lock: create_tex gives up instead of freeing memory (released and idle entries are tex_lock's), upload stages
+// without the upload lock and sets tex_pf_failed when it cannot (from upstream b2aa929c's prefetch thread, #899, MIT)
+extern _Thread_local int tex_pf_thread, tex_pf_failed;
+// MKW_PRECHECK_MAKE: an entry made off tex_lock, put in the cache with its first upload's hash and generation, its
+// write watch left to MKW_ARM_DEFER's worker when that is on (vk_tex_upload.c); tex_lock held
+void tex_made_publish(Tex *e, uint32_t g0, uint64_t h);
 void expand_rgb(int format, const uint8_t *src, uint8_t *dst, size_t n);
 void shrink_rgb(int format, const uint8_t *src, uint8_t *dst, size_t n);
 int storage_rewritten(const Tex *e, uint32_t since, uint32_t *now);

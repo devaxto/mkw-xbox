@@ -323,6 +323,22 @@ void *vk_staging(VkDeviceSize size, VkBuffer *buf, VmaAllocation *alloc) { retur
 // The same, NULL when out of memory even after waiting for the GPU (the caller gives up on what it was doing).
 void *vk_staging_try(VkDeviceSize size, VkBuffer *buf, VmaAllocation *alloc) { return staging(size, buf, alloc, 0); }
 
+// MKW_PRECHECK_MAKE (vk_tex_slots.c): a caller-owned staging buffer, or NULL with nothing trimmed, sent or waited for (released and idle
+// entries belong to tex_lock, which that thread does not hold while it stages; from upstream b2aa929c, #899, MIT)
+void *vk_staging_try_nowait(VkDeviceSize size, VkBuffer *buf, VmaAllocation *alloc) {
+    VkCtx *c = vk_ctx();
+    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size ? size : 16,
+                             .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+    VmaAllocationCreateInfo aci = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+                                   .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT};
+    // the staging pool once staging() made it (the first upload); the default pool before
+    if (__atomic_load_n(&stg_pool_tried, __ATOMIC_ACQUIRE) && stg_pool && bi.size <= STG_BLOCK / 2) aci.pool = stg_pool;
+    VmaAllocationInfo info;
+    VkResult r = create_staging(c, &bi, &aci, buf, alloc, &info);
+    if (r != VK_SUCCESS && aci.pool) aci.pool = NULL, r = create_staging(c, &bi, &aci, buf, alloc, &info);
+    return r == VK_SUCCESS ? info.pMappedData : NULL;
+}
+
 // Out of memory: released and idle textures go (vk_texture_trim), and, with no vk_upload_begin open (this thread's or
 // another's: the lock waits for it), the open batch is sent and waited for; then the GPU and the batches in flight are
 // waited for and what they held is freed. What was released or evicted while the batch was open waits for it (defer),

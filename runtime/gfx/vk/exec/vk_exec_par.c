@@ -139,6 +139,7 @@ static struct {
     uint64_t n_qcut;      // chunks cut at a queue switch
     uint64_t n_pre, pre_ns;   // slots checked ahead, and the time (precheck)
     uint64_t n_pre_par;       // of them, checked clean in parallel (MKW_PRECHECK_PAR)
+    uint64_t n_pre_made;      // new textures made on the decode pool (MKW_PRECHECK_MAKE)
     uint64_t pre_texlock_ns, pre_snap_ns, pre_q_ns, pre_lock_ns, pre_up_n, pre_up_ns;   // MKW_TRACE=perf: its split
     // where the first send waits (summed over submissions): chunk 0's draws, walk start to its hand-out, to its record
     uint64_t t_walk, ch0_draws, ch0_pub_ns, ch0_rdy_ns;
@@ -274,6 +275,17 @@ static void precheck(void) {
         tl_wait_ns += hold_t0 - rt0;
         n_yield++;
     }
+    // MKW_PRECHECK_MAKE (default 0; "ab"): the new textures of the slots left made on the decode pool, tex_lock let go
+    // meanwhile (vk_tex_slots.c vk_texture_precheck_make)
+    static int make_k = -1;
+    if (make_k < 0) make_k = rt_knob("PRECHECK_MAKE", "0");
+    int n_made = 0;
+    uint64_t make_ns = 0;
+    if (RT_KNOB_ON(make_k)) {
+        n_made = vk_texture_precheck_make(P.tids + P.pre_from, P.ntid - P.pre_from, ep, &make_ns);
+        if (make_ns) hold_t0 = kern_now_ns();   // (held again from here)
+        P.n_pre_made += (uint64_t)n_made;
+    }
     vk_astc_batch_begin();
     uint64_t last_up = vk_pc_up_n;
     int checked_since = 0;
@@ -324,11 +336,12 @@ static void precheck(void) {
         if (__atomic_add_fetch(&logged, 1, __ATOMIC_RELAXED) <= 200)
             rt_log("perf: slow precheck %.1f ms: %d slots, uploads %llu in %.1f ms, snapshot answers %.1f ms, texture lock "
                    "%.1f ms; slots resolved again %llu in %.1f ms (new entries %llu in %.1f ms); parallel clean checks "
-                   "%.1f ms; slowest slot check %d %.1f ms; yields %d (handed over %d)%s", pre_dt / 1e6,
+                   "%.1f ms; slowest slot check %d %.1f ms; yields %d (handed over %d); made on the pool %d in %.1f ms%s",
+                   pre_dt / 1e6,
                    P.ntid - pre_from0, (unsigned long long)(vk_pc_up_n - u0), (vk_pc_up_ns - un0) / 1e6,
                    (vk_pc_snap_ns - s0) / 1e6, (double)tl_wait_ns / 1e6, (unsigned long long)rn, rns / 1e6,
                    (unsigned long long)cn, cns / 1e6, par_ns / 1e6, slow_id, slow_ns / 1e6, n_yield, n_handed,
-                   ytime ? " (MKW_PRECHECK_YIELD_TIME)" : "");
+                   n_made, make_ns / 1e6, ytime ? " (MKW_PRECHECK_YIELD_TIME)" : "");
     } else if (rt_trace & RT_TRACE_PERF) {
         uint64_t a_, b_, c_, d_;
         vk_texture_resolve_stats(&a_, &b_, &c_, &d_);   // (a pass's own: reset at each)

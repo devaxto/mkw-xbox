@@ -245,6 +245,7 @@ void vk_sampler_register(int id, const samp_par *s);                // sampler d
 uint64_t vk_texture_trim_gov(uint64_t bytes);   // the governor's: idle longer, oldest first, the lock released between batches
 uint64_t vk_texture_trim(uint64_t bytes);      // out of memory: released and idle mirrored textures go (vk_staging)
 void vk_texture_resolve_stats(uint64_t *n, uint64_t *ns, uint64_t *made, uint64_t *made_ns);   // tex_lock held
+int vk_texture_precheck_make(const uint32_t *ids, int n, uint32_t ep, uint64_t *ns);   // MKW_PRECHECK_MAKE, tex_lock held
 int vk_texture_precheck_par(const uint32_t *ids, int n, uint32_t ep);   // MKW_PRECHECK_PAR, tex_lock held: slots checked
 uint64_t vk_texture_trim_released(uint64_t keep_bytes); // shed released-texture cache down to keep_bytes
 void vk_texture_release(const tex_t *t);   // TextureFinalize: the image stays for slots that still name its storage
@@ -453,6 +454,8 @@ VkCommandBuffer vk_upload_begin(void);
 void vk_upload_end(void);
 void *vk_staging(VkDeviceSize size, VkBuffer *buf, VmaAllocation *alloc);
 void *vk_staging_try(VkDeviceSize size, VkBuffer *buf, VmaAllocation *alloc);   // NULL when out of memory
+// A caller-owned staging buffer, or NULL with nothing trimmed, sent or waited for (MKW_PRECHECK_MAKE)
+void *vk_staging_try_nowait(VkDeviceSize size, VkBuffer *buf, VmaAllocation *alloc);
 extern int vk_staging_fail_test;   // --probe-vkmem: that many staging buffers fail as out of memory (vk_mem_upload.c)
 // MKW_GPU_ONLY_RELEASE (vk_memory.c): a GPU-owned texture's storage in a CPU_NO_ACCESS pool released; whether a
 // packaged texture's storage overlaps such a release (its bytes lost: counted)

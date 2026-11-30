@@ -329,6 +329,110 @@ int vk_texture_precheck_par(const uint32_t *ids, int n, uint32_t ep) {
     return done;
 }
 
+// MKW_PRECHECK_MAKE (default 0; "ab"; vk_exec_par.c precheck): the new textures the serial checks of slots ids[0..n)
+// would make one after another under tex_lock (entry_of: the image, its ASTC alpha check; make_fresh_snap: the first
+// upload) are made and uploaded on the decode pool in parallel, tex_lock let go meanwhile, then put in the cache as
+// entry_of would put them. With MKW_ARM_DEFER and MKW_ALPHA_CACHE on, the replay's slow precheck passes were still
+// 9-24 ms of new textures (~80 us to make, ~90 us to upload each, 68-138 a pass), and the chunk threads and the game's
+// threads waited 20-57 ms a frame on tex_lock behind them (acache1-1..3, 01/12/2026). Only textures nothing at their
+// address names yet, that the CPU's storage fills (tex_mirrored, not linear, sparse or a buffer, up to MAKE_MAX), on a
+// thread marked tex_pf_thread: create_tex gives up there when out of memory and upload stages on its own (from
+// upstream b2aa929c's prefetch, #899, MIT). Their upload goes into the open upload batch, sent ahead of the replay's
+// next part, as the serial one's does. Something put at the address meanwhile wins (the made one is dropped). Each
+// made entry is marked checked in epoch ep: its upload read the storage in this submission. tex_lock held on entry and
+// return. Returns the entries put in the cache; *ns the time without tex_lock.
+_Thread_local int tex_pf_thread, tex_pf_failed;
+#define MAKE_MAX (32ull << 20)
+#define MAKE_MIN 4   // fewer: the pool's wake-up costs more than it saves
+typedef struct { tex_t t; TexKey k; Tex *e; uint64_t h; uint32_t g0; } MakeItem;
+static MakeItem *mk_items;
+static uint32_t mk_cap;
+
+static void make_range(void *arg, uint32_t i0, uint32_t i1) {
+    MakeItem *it = arg;
+    int prev = tex_pf_thread;
+    tex_pf_thread = 1;
+    for (uint32_t i = i0; i < i1; i++) {
+        MakeItem *m = &it[i];
+        tex_pf_failed = 0;
+        m->g0 = vk_mem_gen_peek();
+        m->h = vk_texpre_hash(m->t.mem, m->t.L.size);   // before the upload reads it (tex_made_publish)
+        Tex *e = create_tex(&m->t, &m->k, 0);
+        if (!e) continue;
+        e->t = m->t;
+        if (e->pub.mirrored && !e->pub.gpu_owned) upload_first(e);
+        if (tex_pf_failed || !e->uploaded) {   // nothing names it but the upload batch: it goes once that is done
+            vk_defer_image(e->pub.image, e->alloc);
+            free(e->gpu_base);
+            free(e);
+            continue;
+        }
+        m->e = e;
+    }
+    tex_pf_thread = prev;
+}
+
+static int make_wanted(const tex_t *t) {
+    const nvn_texdesc *d = &t->d;
+    int bw, bh;
+    return t->mem && d->target != NVN_TEXTURE_TARGET_BUFFER && !(d->flags & NVN_TEXTURE_FLAGS_SPARSE) &&
+           d->samples <= 1 && !nvn_tex_is_linear(d) && t->L.size && t->L.size <= MAKE_MAX &&
+           nvn_fmt_bpb(d->format, &bw, &bh) && !nvn_gpu_only((uintptr_t)t->mem) && tex_mirrored(t);
+}
+
+int vk_texture_precheck_make(const uint32_t *ids, int n, uint32_t ep, uint64_t *ns) {
+    *ns = 0;
+    if (n < MAKE_MIN || vk_astc_mode() == VK_ASTC_CHECK || vk_texpre_on()) return 0;
+    uint32_t m = 0;
+    for (int i = 0; i < n; i++) {
+        int id = (int)ids[i];
+        if (id < 0 || id >= ntslots || !tslots[id].used || vk_texture_checked(id, ep)) continue;
+        TexSlot *s = &tslots[id];
+        if (s->ce && s->cgen == agen[sinfo[id] & 0xffff]) continue;   // resolved: no entry to make
+        if (!make_wanted(&s->t)) continue;
+        TexKey k;
+        make_key(&s->t, &k);
+        if (nvn_hm_get(&by_key, &k) || nvn_hm_get(&by_addr, &k.addr)) continue;   // something there: as before
+        uint32_t j = 0;
+        while (j < m && memcmp(&mk_items[j].k, &k, sizeof k)) j++;
+        if (j < m) continue;   // (another slot of the same texture)
+        if (m == mk_cap) {
+            uint32_t c = mk_cap ? mk_cap * 2 : 256;
+            MakeItem *p = realloc(mk_items, sizeof *p * c);
+            if (!p) break;
+            mk_items = p, mk_cap = c;
+        }
+        mk_items[m++] = (MakeItem){.t = s->t, .k = k};
+    }
+    if (m < MAKE_MIN) return 0;
+    uint64_t t0 = plat_now_ns();
+    unlock();
+    int ran = astc_mt_for(make_range, mk_items, m, 1);   // (the pool busy: the serial checks make them)
+    lock();
+    *ns = plat_now_ns() - t0;
+    if (!ran) return 0;
+    int made = 0;
+    for (uint32_t i = 0; i < m; i++) {
+        Tex *e = mk_items[i].e;
+        if (!e) continue;
+        const TexKey *k = &mk_items[i].k;
+        if (nvn_hm_get(&by_key, k) || nvn_hm_get(&by_addr, &k->addr)) {   // made meanwhile by another thread
+            vk_defer_image(e->pub.image, e->alloc);
+            free(e->gpu_base);
+            free(e);
+            continue;
+        }
+        e->next_at = NULL;
+        e->checked = e->seen = ep;
+        nvn_hm_put(&by_addr, &k->addr, e);
+        nvn_hm_put(&by_key, k, e);
+        tex_gen_bump(k->addr);
+        tex_made_publish(e, mk_items[i].g0, mk_items[i].h);
+        made++;
+    }
+    return made;
+}
+
 // vk_dump: the swizzle selectors of the descriptor registered in slot id; 0 when the slot is empty.
 int vk_texture_slot_swz(int id, uint8_t swz[4]) {
     lock();

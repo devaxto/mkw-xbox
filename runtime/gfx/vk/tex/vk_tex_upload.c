@@ -559,7 +559,7 @@ static int upload(Tex *e, uint32_t partial_since) {
     const nvn_texdesc *d = &t->d;
     int bw, bh, bpb = nvn_fmt_bpb(d->format, &bw, &bh);
     if (!bpb || !t->mem) return 1;
-    uint64_t p0 = perf_begin(), u0 = kern_now_ns();
+    uint64_t p0 = tex_pf_thread ? 0 : perf_begin(), u0 = kern_now_ns();   // (perf_end counts the render threads only)
     uint64_t ph[UPH_N] = {0}, ph_t = u0;   // phase times (MKW_TRACE=perf)
 #define UP_PHASE(i) do { uint64_t now_ = kern_now_ns(); ph[i] += now_ - ph_t; ph_t = now_; } while (0)
     int linear = nvn_tex_is_linear(d), is3d = d->target == NVN_TEXTURE_TARGET_3D, one_d = e->pub.type == VK_IMAGE_TYPE_1D;
@@ -701,9 +701,21 @@ static int upload(Tex *e, uint32_t partial_since) {
     VkBuffer sb, rbuf = VK_NULL_HANDLE;
     VmaAllocation ralloc = NULL;
     uint8_t *stg;
-    VkCommandBuffer cb = vk_upload_begin_staging(total, &sb, (void **)&stg);
+    // A thread making entries off tex_lock (tex_pf_thread) stages on its own and takes the upload lock only to record (below): the replay's uploads and
+    // its submissions' flushes wait for that lock, and the deswizzle would hold it (MKW_PRECHECK_MAKE, vk_tex_slots.c; from upstream b2aa929c)
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    VmaAllocation salloc = NULL;
+    if (tex_pf_thread) {
+        if (!(stg = vk_staging_try_nowait(total, &sb, &salloc))) {
+            tex_pf_failed = 1;
+            free(br), free(ar), free(rg);
+            return 0;
+        }
+    } else {
+        cb = vk_upload_begin_staging(total, &sb, (void **)&stg);
+    }
     UP_PHASE(UPH_STAGING);
-    if (!cb) {   // out of staging memory: the image keeps what it had, and the upload comes again next frame
+    if (!cb && !tex_pf_thread) {   // out of staging memory: the image keeps what it had, and the upload comes again next frame
         free(br);
         free(ar);
         free(rg);
@@ -773,6 +785,11 @@ static int upload(Tex *e, uint32_t partial_since) {
         if (p && astc) vk_pool_diag_note(p->flags, 3, raw_all);
     }
     UP_PHASE(UPH_DESWIZZLE);
+    if (tex_pf_thread) {   // its staging goes with the batch it is recorded in (the batch counts as its last user)
+        vmaFlushAllocation(vk_ctx()->vma, salloc, 0, VK_WHOLE_SIZE);
+        cb = vk_upload_begin();
+        vk_defer_buffer(sb, salloc);
+    }
     uint8_t *raw_copy = acheck || bcheck ? malloc(total) : NULL;
     if (raw_copy) memcpy(raw_copy, stg, total);
     int astc_batched = agpu && !acheck && !bcheck && vk_astc_batch_active();
@@ -822,8 +839,8 @@ static int upload(Tex *e, uint32_t partial_since) {
 counted:;
 #undef UP_PHASE
     uint64_t dt = kern_now_ns() - u0;
-    perf_ledger(PERF_LG_UPLOAD, dt);
-    if (rt_trace & RT_TRACE_PERF) {
+    if (!tex_pf_thread) perf_ledger(PERF_LG_UPLOAD, dt);   // (the frame's costs: not a pool thread's share)
+    if ((rt_trace & RT_TRACE_PERF) && !tex_pf_thread) {
         up_ph_n++;
         for (int i = 0; i < UPH_N; i++) up_ph_ns[i] += ph[i];
         if (dt > up_slow.total_ns) {
@@ -845,7 +862,7 @@ counted:;
                        (unsigned long long)e->pub.addr, d->format, d->width, d->height, t->L.size / 1024.0, dt / 1e6);
         }
     } else {
-        n_uploads++, perf_count(PERF_CNT_TEX_UP);
+        __atomic_add_fetch(&n_uploads, 1, __ATOMIC_RELAXED), perf_count(PERF_CNT_TEX_UP);   // pool threads too (MKW_PRECHECK_MAKE)
     }
     // MKW_TEX_UP_LOG=N (diagnosis): the first N uploads from frame MKW_TEX_UP_LOG_AT (2300) on, with how many submits
     // the game had made past the one being recorded: their storage is read now, from guest memory (Hookshot: MKW's
@@ -1717,6 +1734,26 @@ static int arm_defer_first(Tex *e, int perf) {
     return 1;
 }
 
+// MKW_PRECHECK_MAKE (vk_tex_slots.c): an entry made and uploaded off tex_lock goes into the cache's bookkeeping here,
+// tex_lock held: the hash of its storage taken before the upload read it, and the generation from before; its pages
+// are armed by MKW_ARM_DEFER's worker when that is on, else its next check queries them (they read written: the hash
+// then spares the upload, MKW_REUP_SAME).
+void tex_made_publish(Tex *e, uint32_t g0, uint64_t h) {
+    e->rhash = h, e->rhash_nup = e->n_up;
+    e->wgen = g0, e->last_ch = 0;
+    if (!e->t.mem || e->t.L.size > ARM_DEFER_MAX || !tex_snap_scoped() || !arm_defer_on()) return;
+    plat_mutex_lock(&AD.lock);
+    if (AD.tail - AD.head < ARM_RING) {
+        e->arm_pending = 1;
+        AD.ring[AD.tail++ % ARM_RING] = (ArmJob){e, e->key, e->pub.addr, e->t.L.size, e->n_up};
+        AD.n_deferred++;
+    } else {
+        AD.n_full++;
+    }
+    plat_mutex_unlock(&AD.lock);
+    plat_event_set(&AD.ev);
+}
+
 // tex_lock held: the job's entry, if it is still that upload's and still waits for its arm
 static Tex *arm_entry(const ArmJob *j) {
     Tex *e = nvn_hm_get(&by_key, &j->key);
@@ -1766,6 +1803,8 @@ static void arm_main(void *arg) {
         }
     }
 }
+
+void upload_first(Tex *e) { upload(e, 0); }
 
 void make_fresh_snap(Tex *e) {
     e->seen = submit_epoch;   // as make_fresh
