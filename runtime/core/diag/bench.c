@@ -355,7 +355,11 @@ static void host_kart_calc(Cpu *c) {
     int32_t saved_pidx = -1;
     uint32_t saved_type = 0, saved_flags = 0;
     int patched = 0;
-    if (e0 && n > 1) {
+    // Only in a race (race_scene.c): in the free-roam menus (MapDirector2, PartsSelectEx) other game threads look
+    // racers up by +0x54, and one that ran while it was -1 found no racer for player 1 and read through a null kart
+    // (1.8.0 main+0xd002e0 -> main+0xf710 -> [0 + 0x9c] in main+0x7ef100; 2-player Grand Prix benchmark, 3 of 3
+    // runs on 30/11/2026 at kart select or the cup list, at 60 and at 30 fps).
+    if (e0 && n > 1 && race_scene_on()) {
         uint64_t e1 = e0 + 0xd8;
         int32_t *pidx = (int32_t *)(uintptr_t)(e0 + 0x54);
         uint32_t *tp = (uint32_t *)(uintptr_t)(e0 + 0xa8);
@@ -434,8 +438,9 @@ static int32_t ai_prepare(Cpu *c, uint64_t ai) {
     // Bit 5 (0x20) of [kart + 0x110] selects CPU driving (1.8.0 main+0xb48c68 / main+0x449060, 1.0.0 main+0xd67398)
     // and bit 2 (0x04) selects human pad input, checked before bit 5 at 1.8.0 main+0x656e18: clearing bit 2 and
     // setting bit 5 hands steering/throttle/items to the AI buffer [kart + 0x78] while [racer_entry + 0xd0] & 3
-    // stays 3 so camera, HUD and race results still treat racer 0 as player 1.
-    if (racer_id == 0) {
+    // stays 3 so camera, HUD and race results still treat racer 0 as player 1. Only in a race, as host_kart_calc:
+    // the menus' free-roam kart stays player 1's.
+    if (racer_id == 0 && race_scene_on()) {
         uint32_t old = *(uint32_t *)(uintptr_t)(kart + 0x110);
         uint32_t nw = (old & ~0x04u) | 0x20u;
         if (nw != old) {
