@@ -300,6 +300,9 @@ void plat_mem_early_resolve(uint64_t addr, size_t n);
 void plat_mem_thaw_hook(void (*fn)(uint64_t addr, size_t n));
 enum { PLAT_BACK_WRITE_FAULT, PLAT_BACK_READ_FAULT, PLAT_BACK_RT_READ, PLAT_BACK_IMPORT, PLAT_BACK_COMMIT, PLAT_BACK_N };
 int plat_mem_back_hold_as(uint64_t addr, size_t n, int cause);
+// MKW_PACK_OVERWRITE: the same for a host copy or fill about to write all of [addr, addr + n) without reading it
+// (src, srcn: the copy's source; 0 for a fill): packed units it overwrites whole are not decompressed (PS5)
+int plat_mem_back_hold_over(uint64_t addr, size_t n, uint64_t src, size_t srcn);
 void plat_mem_back_release(uint64_t addr, size_t n);
 uint64_t plat_mem_backed_bytes(uint64_t addr, uint64_t size);
 // Returns bytes physically released. The optional callback receives each discarded span and may stop the scan.

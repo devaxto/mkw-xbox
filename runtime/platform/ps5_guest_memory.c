@@ -788,17 +788,18 @@ static volatile int up_helpers;                  // active (MKW_UNPACK_PAR), 0 o
 static int up_started;
 static volatile uint64_t up_queued_n, up_done_n, up_skip_n, up_full_n;
 
-static void up_queue(uint64_t addr) {   // signal-safe
+static int up_queue(uint64_t addr) {   // signal-safe; 0 full
     static volatile uint32_t at;
     uint32_t i0 = __atomic_fetch_add(&at, 1, __ATOMIC_RELAXED);
     for (uint32_t k = 0; k < 32; k++) {
         uint64_t z = 0;
         if (__atomic_compare_exchange_n(&up_slot[(i0 + k) % UP_SLOTS], &z, addr, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
             __atomic_add_fetch(&up_queued_n, 1, __ATOMIC_RELAXED);
-            return;
+            return 1;
         }
     }
     __atomic_add_fetch(&up_full_n, 1, __ATOMIC_RELAXED);   // (crowded: the walk unpacks it itself)
+    return 0;
 }
 
 // The fault handler, after it unpacked unit (base) of range r: ahead of a sequential walk, the next packed units
@@ -812,7 +813,7 @@ static void up_ahead(VmRange *r, uint64_t base) {
         Ps5MixedBlock *u = find_unit_lockfree(r, a);
         if (!u || !u->pack || u->backing.committed) break;   // the packed run ends
         if (__atomic_exchange_n(&u->pk_queued, 1, __ATOMIC_ACQ_REL)) continue;   // queued already
-        up_queue(a);
+        if (!up_queue(a)) __atomic_store_n(&u->pk_queued, 0, __ATOMIC_RELEASE);   // (not queued: may be later)
     }
 }
 
@@ -1543,6 +1544,39 @@ __attribute__((noinline)) int plat_mem_early_open_read(uint64_t addr, size_t n) 
     return ok;
 }
 
+// MKW_PACK_OVERWRITE (nvn_api_core.c guest_write_hold): plat_mem_back_hold_as for a host copy or fill about to write
+// all of [addr, addr + n) without reading it: a packed unit wholly inside that span and outside [src, src + srcn)
+// (the copy's source; srcn 0 for a fill), every page of it guest-writable, drops its packed bytes and is backed fresh
+// instead of decompressed (~80 of the ~90 us of an unpack, MKW_PACK). 259 of the 409 unpack bursts of 50 units or
+// more in the 01/12/2026 runs were such holds (cause "write fault": ov_memcpy / ov_memset_host, MKW_MEMCPY_HOLD).
+// Units the span covers in part, or the source overlaps, unpack as before. A thread reading the unit between this and
+// the copy sees zeros instead of the old bytes: memory a copy is overwriting, which the game itself would race on.
+static volatile uint64_t pk_overwritten;   // units dropped instead of unpacked (the pack summary)
+int plat_mem_back_hold_over(uint64_t addr, size_t n, uint64_t src, size_t srcn) {
+    if (!n || n > UINT64_MAX - addr) return plat_mem_back_hold_as(addr, n, PLAT_BACK_WRITE_FAULT);
+    uint64_t end = addr + n;
+    for (uint64_t at = (addr + PS5_MEM_UNIT - 1) & ~(uint64_t)(PS5_MEM_UNIT - 1); at + PS5_MEM_UNIT <= end;
+         at += PS5_MEM_UNIT) {
+        if (srcn && at < src + srcn && src < at + PS5_MEM_UNIT) continue;   // the copy reads it
+        VmRange *r = find_range_lockfree(at);
+        Ps5MixedBlock *u = r && !r->host ? find_unit_lockfree(r, at) : NULL;
+        if (!u || !u->pack) continue;
+        unit_lock(u);
+        int all_rw = u->backing.reserved && u->live_pages && !u->backing.committed && u->pack != NULL;
+        for (size_t i = 0; all_rw && i < PS5_MEM_UNIT / PAGE; i++) all_rw = u->pages[i] == PS5_GUEST_RW;
+        if (all_rw) {
+            PackBlob *b = u->pack;
+            u->pack = NULL;
+            __atomic_sub_fetch(&packed_units[r->kind], 1, __ATOMIC_RELAXED);
+            __atomic_sub_fetch(&pk_packed_bytes, b->csize, __ATOMIC_RELAXED);
+            pk_drop(b);
+            __atomic_add_fetch(&pk_overwritten, 1, __ATOMIC_RELAXED);
+        }
+        unit_unlock(u);
+    }
+    return plat_mem_back_hold_as(addr, n, PLAT_BACK_WRITE_FAULT);   // the rest as before: fresh, or unpacked
+}
+
 int plat_mem_back_hold_as(uint64_t addr, size_t n, int cause) {
     if (!n) return 1;
     if (n > UINT64_MAX - addr) return 0;
@@ -2060,14 +2094,15 @@ void plat_mem_pack_summary(char *out, size_t cap) {
     uint64_t pb = __atomic_load_n(&pk_packed_bytes, __ATOMIC_RELAXED);
     int o = snprintf(out, cap,
                      "%zu units, %.1f MiB in %.1f MiB (%.2f); since the last: %llu passes, %llu packed (%.1f -> %.1f MiB, "
-                     "%.0f us each), %llu zero released, %llu unpacked (mean %.0f us, max %.0f us; write fault %llu, read "
+                     "%.0f us each), %llu zero released, %llu dropped for an overwrite, %llu unpacked (mean %.0f us, max %.0f us; write fault %llu, read "
                      "fault %llu, runtime read %llu, import %llu, commit %llu); last pass: %llu frozen units, skipped gpu "
                      "%llu, early %llu, young %llu, ratio %llu (+%llu known), store %llu, other %llu; verify %llu checked, "
                      "%llu differed (first %#llx); %llu failed to decompress; unpacked by:",
                      units, (units * (double)PS5_MEM_UNIT) / 1048576.0, pb / 1048576.0,
                      units ? pb / (units * (double)PS5_MEM_UNIT) : 0.0, (unsigned long long)passes,
                      (unsigned long long)packs, raw / 1048576.0, comp / 1048576.0, packs ? pns / 1e3 / packs : 0.0,
-                     (unsigned long long)zeros, (unsigned long long)un, un ? uns / 1e3 / un : 0.0, umax / 1e3,
+                     (unsigned long long)zeros, (unsigned long long)X(pk_overwritten), (unsigned long long)un,
+                     un ? uns / 1e3 / un : 0.0, umax / 1e3,
                      (unsigned long long)uc[PLAT_BACK_WRITE_FAULT], (unsigned long long)uc[PLAT_BACK_READ_FAULT],
                      (unsigned long long)uc[PLAT_BACK_RT_READ], (unsigned long long)uc[PLAT_BACK_IMPORT],
                      (unsigned long long)uc[PLAT_BACK_COMMIT], L(pk_last_frozen), L(pk_last_skip[SK_GPU]),

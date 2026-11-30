@@ -69,18 +69,25 @@ void nvn_guest_written(uint64_t addr, uint64_t size) {
 // 4 frames, 130-374 faults in the frames of the 1 % low at 40-90 us each, with the packed units' unpacks in the same
 // frames. The pages end up written as the faults would leave them; the range is exact, so nothing more is marked.
 #define MEMCPY_HOLD_MIN (64u << 10)
-static int guest_write_hold(uint64_t dst, uint64_t n) {
-    static int mode = -1;
+// MKW_PACK_OVERWRITE (default 0; "ab"): the hold of a copy or fill that writes all of [dst, dst + n) (src, srcn: what
+// a copy reads; 0 for a fill) does not decompress the packed units it overwrites whole (ps5_guest_memory.c
+// plat_mem_back_hold_over): 259 of the race's 409 unpack bursts of 50 units or more came through here (01/12/2026).
+static int guest_write_hold(uint64_t dst, uint64_t n, uint64_t src, uint64_t srcn) {
+    static int mode = -1, over = -1;
     if (n < MEMCPY_HOLD_MIN) return 0;
     int m = __atomic_load_n(&mode, __ATOMIC_RELAXED);
     if (m < 0) __atomic_store_n(&mode, m = rt_knob("MEMCPY_HOLD", "0"), __ATOMIC_RELAXED);
-    return RT_KNOB_ON(m) && plat_mem_back_hold_as(dst, (size_t)n, PLAT_BACK_WRITE_FAULT);
+    if (!RT_KNOB_ON(m)) return 0;
+    int o = __atomic_load_n(&over, __ATOMIC_RELAXED);
+    if (o < 0) __atomic_store_n(&over, o = rt_knob("PACK_OVERWRITE", "0"), __ATOMIC_RELAXED);
+    return RT_KNOB_ON(o) ? plat_mem_back_hold_over(dst, (size_t)n, src, (size_t)srcn)
+                         : plat_mem_back_hold_as(dst, (size_t)n, PLAT_BACK_WRITE_FAULT);
 }
 
 static void ov_memcpy(Cpu *c) {
     uint64_t dst = arg_x(c, 0), src = arg_x(c, 1), n = arg_x(c, 2);
     if (n >= 1024) gfx_backend()->guest_read(src, n);
-    int held = guest_write_hold(dst, n);
+    int held = guest_write_hold(dst, n, src, n);
     memmove((void *)(uintptr_t)dst, (const void *)(uintptr_t)src, n);
     if (held) plat_mem_back_release(dst, (size_t)n);
     ret_x(c, dst);
@@ -96,7 +103,7 @@ HOST_OVERRIDE("memcpy", ov_memcpy);
 // bytes, so there is no guest_read as in memcpy. Called through every module's PLT (main, sdk, subsdk0).
 void ov_memset_host(Cpu *c) {
     uint64_t dst = arg_x(c, 0), n = arg_x(c, 2);
-    int held = guest_write_hold(dst, n);   // (MKW_MEMCPY_HOLD, above)
+    int held = guest_write_hold(dst, n, 0, 0);   // (MKW_MEMCPY_HOLD, above)
     memset((void *)(uintptr_t)dst, (int)(uint8_t)arg_x(c, 1), (size_t)n);
     if (held) plat_mem_back_release(dst, (size_t)n);
     ret_x(c, dst);

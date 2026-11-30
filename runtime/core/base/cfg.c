@@ -368,6 +368,7 @@ static const CfgRow rows[] = {
     K("ONE_PER_CORE"),
     K("PACK_COLD_S"),
     K("PACK_FEED_S"),
+    K("PACK_OVERWRITE"),
     K("PACK_STORE_MIB"),
     K("PACK_VERIFY"),
     K("PASS_HAZARDS"),

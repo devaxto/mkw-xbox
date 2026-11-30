@@ -459,6 +459,40 @@ static void test_unpack_par(uint64_t addr) {
     plat_mem_pack_collect();
 }
 
+// MKW_PACK_OVERWRITE: a fill over three packed units and part of a fourth drops the three whole ones (backed fresh,
+// read as zeros before the fill writes them) and unpacks the fourth; a copy's source unit is unpacked, not dropped.
+static void test_pack_overwrite(uint64_t addr) {
+    enum { N = 5 };
+    static uint8_t want[N][UNIT];
+    assert(plat_mem_commit(addr, N * UNIT) && plat_mem_back(addr, N * UNIT));
+    for (int u = 0; u < N; u++) fill_text(want[u], (uint32_t)u * 7 + 2), memcpy((void *)(uintptr_t)(addr + u * UNIT), want[u], UNIT);
+    assert(plat_mem_protect(addr, N * UNIT, PLAT_PROT_READ));   // as a freeze leaves them
+    pack_lo = addr, pack_hi = addr + N * UNIT;
+    pack_since = ((uint32_t)plat_now_ms() - 10000) | 1;
+    plat_mem_frozen_hook(pack_frozen);
+    plat_mem_frozen_ms_hook(pack_frozen_ms);
+    PlatPackParams pp = {.target_bytes = 64 * UNIT, .store_cap = 64ull << 20, .cold_ms = 5000};
+    plat_mem_pack(&pp);
+    char line[1024];
+    plat_mem_pack_summary(line, sizeof line);
+    assert(strstr(line, "5 packed"));
+    assert(plat_mem_protect(addr, N * UNIT, PLAT_PROT_RW));   // guest-writable again (a thaw), still packed
+    // a fill of units 0-2 and half of unit 3; unit 4 is a copy's source inside the span's reach
+    uint64_t dst = addr, n = 3 * UNIT + UNIT / 2;
+    assert(plat_mem_back_hold_over(dst, n, addr + 4 * UNIT, UNIT));
+    memset((void *)(uintptr_t)dst, 0x5a, n);
+    plat_mem_back_release(dst, n);
+    for (int u = 0; u < 3; u++)
+        for (size_t i = 0; i < UNIT; i++) assert(((uint8_t *)(uintptr_t)(addr + u * UNIT))[i] == 0x5a);
+    assert(!memcmp((void *)(uintptr_t)(addr + 3 * UNIT + UNIT / 2), want[3] + UNIT / 2, UNIT / 2));   // unpacked
+    assert(!memcmp((void *)(uintptr_t)(addr + 4 * UNIT), want[4], UNIT));
+    plat_mem_pack_summary(line, sizeof line);
+    assert(strstr(line, "3 dropped for an overwrite") && strstr(line, "2 unpacked"));
+    pack_lo = pack_hi = 0;
+    assert(plat_mem_decommit(addr, N * UNIT));
+    plat_mem_pack_collect();
+}
+
 static void test_pack(uint64_t addr) {
     static uint8_t want[4][UNIT];
     fill_text(want[0], 0);                                       // packs
@@ -709,6 +743,7 @@ static void test_memory(void) {
     test_backing_release(RT_ALIAS_BASE + 4 * UNIT);
     test_pack(RT_ALIAS_BASE + 8 * UNIT);
     test_unpack_par(RT_ALIAS_BASE + 64 * UNIT);
+    test_pack_overwrite(RT_ALIAS_BASE + 96 * UNIT);
     test_pack_watch(RT_ALIAS_BASE + 24 * UNIT);
     test_cold_census(RT_ALIAS_BASE + 32 * UNIT);
     test_prot_watch_subpage(RT_ALIAS_BASE + 48 * UNIT);
