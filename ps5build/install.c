@@ -8,8 +8,8 @@
 //   3. pitstop-game.id, pitstop-runtime.json, seq_nodes*.tsv and pitstop-game-dirs.txt (the dump's folder, which
 //      ps5_game_dir searches), then spirv.nup and last eboot.bin renamed into place: a build stopped halfway never
 //      leaves a game eboot.bin without its shaders.
-// A .nup dump is not handled yet: the runtime reads only a package's last title, so a dump with its update would need
-// the runtime to merge them (nup.c here does) before it can be played in place.
+// A .nup dump is read in place too: its ExeFS (~70 MB) is unpacked into the title folder, and pitstop-romfs.txt names
+// the package, whose base game and update the runtime merges (runtime/sdk/fs/nup.c, as nup.c here does).
 #include <dirent.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -17,6 +17,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "build.h"
 #include "nup.h"
@@ -203,10 +204,81 @@ static int find_game(const Version *vers, int nv, const char *dump, char *game, 
     return best < 0 ? (nc ? -2 : -1) : bestv;
 }
 
+// ---- a .nup dump: the base game with its updates over it (nup.c merges them as nup_reader.py does) ----
+
+// The version of a .nup dump by its merged exefs/main's build id: the index in vers, -1 when it is not a package or
+// has no exefs/main, -2 when its version is not one the kit knows.
+static int nup_version(const Version *vers, int nv, const char *path, char *err, size_t errn) {
+    Nup nup;
+    if (nupk_open(&nup, path, err, errn)) return -1;
+    int k = -1;
+    for (size_t i = 0; i < nup.nexefs; i++)
+        if (!strcmp(nup.exefs[i].path, "main")) {
+            size_t n;
+            uint8_t *b = nupk_read(&nup, &nup.exefs[i], &n, err, errn);
+            if (b && n >= 0x48 && !memcmp(b, "NSO0", 4)) {
+                char id[17];
+                for (int j = 0; j < 8; j++) sprintf(id + 2 * j, "%02x", b[0x40 + j]);
+                k = -2;
+                for (int v = 0; v < nv; v++)
+                    if (!strcmp(id, vers[v].id)) k = v;
+            }
+            free(b);
+        }
+    nupk_close(&nup);
+    return k;
+}
+
+// The package's ExeFS written to dir/exefs/ (0777, as the title wants), and the ExeFS files of other versions that
+// an earlier build left there removed (1.0.0 has no subsdk1: one left would be loaded). Returns 0 or -1.
+static int unpack_exefs(const char *path, const char *dir, char *err, size_t errn) {
+    Nup nup;
+    if (nupk_open(&nup, path, err, errn)) return -1;
+    char p[4200];
+    snprintf(p, sizeof p, "%s/exefs", dir);
+    mkdir(p, 0777);
+    chmod(p, 0777);
+    static const char *const known[] = {"main", "main.npdm", "rtld", "sdk", "subsdk0", "subsdk1", "subsdk2", "subsdk3",
+                                        "subsdk4", "subsdk5", "subsdk6", "subsdk7", "subsdk8", "subsdk9"};
+    for (size_t k = 0; k < sizeof known / sizeof *known; k++) {
+        int in = 0;
+        for (size_t i = 0; i < nup.nexefs; i++) in |= !strcmp(nup.exefs[i].path, known[k]);
+        snprintf(p, sizeof p, "%s/exefs/%s", dir, known[k]);
+        if (!in) unlink(p);
+    }
+    int rc = 0;
+    for (size_t i = 0; i < nup.nexefs && !rc; i++) {
+        if (strchr(nup.exefs[i].path, '/')) continue;   // the ExeFS is flat
+        size_t n;
+        uint8_t *b = nupk_read(&nup, &nup.exefs[i], &n, err, errn);
+        if (!b) {
+            rc = -1;
+            break;
+        }
+        snprintf(p, sizeof p, "%s/exefs/%s", dir, nup.exefs[i].path);
+        FILE *f = fopen(p, "wb");
+        int ok = f && fwrite(b, 1, n, f) == n;
+        if (f && fclose(f)) ok = 0;
+        free(b);
+        if (!ok) rc = -1, snprintf(err, errn, "cannot write %s", p);
+        chmod(p, 0777);
+    }
+    if (!rc && !nup.nromfs) rc = -1, snprintf(err, errn, "%s has no romfs/", path);
+    nupk_close(&nup);
+    return rc;
+}
+
 int ps5build_find_game(const char *kit, const char *dump, char *game, size_t cap) {
     Version vers[8];
     int nv = read_versions(kit, vers, 8);
-    if (!nv || is_file(dump)) return 0;
+    if (!nv) return 0;
+    if (is_file(dump)) {   // a .nup dump
+        char err[256];
+        int k = nup_version(vers, nv, dump, err, sizeof err);
+        if (k < 0) return 0;
+        snprintf(game, cap, "%s", dump);
+        return vers[k].number;
+    }
     int k = find_game(vers, nv, dump, game, cap);
     return k < 0 ? 0 : vers[k].number;
 }
@@ -216,22 +288,32 @@ int ps5build_game(const GameOptions *o, char *err, size_t errn) {
     Version vers[8];
     int nv = read_versions(o->kit, vers, 8);
     if (!nv) return snprintf(err, errn, "the kit has no versions.txt"), 1;
-    if (is_file(o->dump)) return snprintf(err, errn, "a .nup dump cannot be played in place yet: use a dump folder"), 1;
     if (o->progress) o->progress(o->log_ctx, "Checking the dump", 0, 0);
+    int from_nup = is_file(o->dump);
 
-    // 1. the game: of the dump's game folders, the newest version the kit knows
-    char game[4200];
-    int bestv = find_game(vers, nv, o->dump, game, sizeof game);
-    if (bestv < 0)
-        return snprintf(err, errn, bestv == -2 ? "no exefs/main of a version this build knows in %s"
-                                               : "no exefs/main and romfs/ or romfs.nup in %s",
-                        o->dump),
-               1;
+    // 1. the game: of the dump's game folders, the newest version the kit knows; or the .nup dump, whose RomFS is read
+    // in place and whose ExeFS goes to the title folder (the game loads its ExeFS from files)
+    char game[4200], exefs[4200], romfs[4200];
+    int bestv;
+    if (from_nup) {
+        bestv = nup_version(vers, nv, o->dump, err, errn);
+        if (bestv == -1) return 1;
+        if (bestv == -2) return snprintf(err, errn, "%s is not a version of the game this build knows", o->dump), 1;
+        snprintf(game, sizeof game, "%s", o->dump);
+        snprintf(romfs, sizeof romfs, "%s", o->dump);
+        snprintf(exefs, sizeof exefs, "%s/exefs", o->title_dir);
+    } else {
+        bestv = find_game(vers, nv, o->dump, game, sizeof game);
+        if (bestv < 0)
+            return snprintf(err, errn, bestv == -2 ? "no exefs/main of a version this build knows in %s"
+                                                   : "no exefs/main and romfs/ or romfs.nup in %s",
+                            o->dump),
+                   1;
+        snprintf(exefs, sizeof exefs, "%s/exefs", game);
+        snprintf(romfs, sizeof romfs, "%s/romfs.nup", game);
+        if (!is_file(romfs)) snprintf(romfs, sizeof romfs, "%s/romfs", game);
+    }
     const Version *v = &vers[bestv];
-    char exefs[4200], romfs[4200];
-    snprintf(exefs, sizeof exefs, "%s/exefs", game);
-    snprintf(romfs, sizeof romfs, "%s/romfs.nup", game);
-    if (!is_file(romfs)) snprintf(romfs, sizeof romfs, "%s/romfs", game);
     say(o->log, o->log_ctx, "game: version %d in %s", v->number, game);
     int nums[16], nn = romfs_numbers(romfs, nums, 16), match = nn <= 0;
     for (int i = 0; i < nn; i++) match |= nums[i] == v->number;
@@ -240,6 +322,15 @@ int ps5build_game(const GameOptions *o, char *err, size_t errn) {
         long need = (long)(v->romfs_files * ROMFS_MARGIN), got = count_files(romfs, need, 0);
         if (got < need) return snprintf(err, errn, "the RomFS has %ld files, version %d has %ld: an incomplete copy", got,
                                         v->number, v->romfs_files), 1;
+    }
+    if (from_nup) {
+        Nup nup;
+        if (nupk_open(&nup, o->dump, err, errn)) return 1;
+        long got = (long)nup.nromfs, need = (long)(v->romfs_files * ROMFS_MARGIN);
+        nupk_close(&nup);
+        if (got < need) return snprintf(err, errn, "the RomFS in %s has %ld files, version %d has %ld: an incomplete dump",
+                                        o->dump, got, v->number, v->romfs_files), 1;
+        if (unpack_exefs(o->dump, o->title_dir, err, errn)) return 1;
     }
 
     // 2. both halves, into *.pitstop.part
@@ -288,14 +379,18 @@ int ps5build_game(const GameOptions *o, char *err, size_t errn) {
             }
         }
     if (d) closedir(d);
-    // the dump stays where it is: ps5_game_dir looks in the folders this names (and their updates/<version>/)
-    snprintf(p, sizeof p, "%s/pitstop-game-dirs.txt", o->title_dir);
+    // the dump stays where it is. A folder: ps5_game_dir looks in the folders pitstop-game-dirs.txt names (and their
+    // updates/<version>/). A .nup: the title folder has the ExeFS, and pitstop-romfs.txt names the package its RomFS is
+    // read from (ps5_game_romfs). Each kind removes the other's file, so an earlier build's choice does not stay.
+    snprintf(p, sizeof p, "%s/%s", o->title_dir, from_nup ? "pitstop-romfs.txt" : "pitstop-game-dirs.txt");
+    snprintf(q, sizeof q, "%s/%s", o->title_dir, from_nup ? "pitstop-game-dirs.txt" : "pitstop-romfs.txt");
     snprintf(meta, sizeof meta, "%s\n", o->dump);
     if (!write_text(p, meta)) return snprintf(err, errn, "cannot write %s", p), 1;
+    unlink(q);
     // 0777 on everything installed, as an FTP upload and the receiver leave files (ps5_recv.c): with the 0666 a title
     // writes, the console refused to start the built eboot.bin (CE-107750-0, 01/12/2026)
     static const char *const installed[] = {"spirv.nup" PART, "eboot.bin" PART, "mkw.sym", "pitstop-game.id",
-                                            "pitstop-runtime.json", "pitstop-game-dirs.txt"};
+                                            "pitstop-runtime.json", "pitstop-game-dirs.txt", "pitstop-romfs.txt"};
     for (size_t i = 0; i < sizeof installed / sizeof *installed; i++) {
         snprintf(p, sizeof p, "%s/%s", o->title_dir, installed[i]);
         chmod(p, 0777);

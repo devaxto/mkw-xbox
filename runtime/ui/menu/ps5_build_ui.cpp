@@ -1,10 +1,9 @@
 // "Build on this PS5" in the Pit Stop placeholder: the player picks their Mario Kart World dump on the console's own
 // storage, and the title builds the game itself (ps5build/install.c: lift, compile, link, shaders, install), with no PC.
 //   picker   the storage roots that exist (/data, USB drives, extended storage), then folders; a folder holding the
-//            game shows its version. .nup files are listed but cannot be used yet (the runtime would have to merge a
-//            dump's update over its base to play it in place).
-//   confirm  version, folder, free space, a warning that a dump on a USB drive must stay connected (it is played in
-//            place, never copied: a title's disk writes are slow)
+//            game shows its version. A .nup dump is chosen with Cross: its version is read when it is picked.
+//   confirm  version, dump, free space, a warning that a dump on a USB drive must stay connected (it is played in
+//            place, never copied: a title's disk writes are slow; of a .nup only the ~70 MB ExeFS is copied)
 //   build    ps5build_game on a thread: the step, its progress, the time so far and the last log lines; back asks
 //            before stopping (the build ends at the next chunk or step)
 //   result   done: leave and start the title again; failed: the reason, and back to the picker
@@ -54,7 +53,7 @@ struct Entry {
 // Where a dump can be: the console's storage roots, those that exist (the player sees the folders, not these paths)
 const char *const ROOTS[] = {"/data", "/mnt/usb0", "/mnt/usb1", "/mnt/usb2", "/mnt/usb3", "/mnt/usb4", "/mnt/usb5",
                              "/mnt/usb6", "/mnt/usb7", "/mnt/ext0", "/mnt/ext1"};
-const uint64_t SPACE_NEEDED = 700ull << 20;   // eboot.bin ~240 MB, spirv.nup ~370 MB, mkw.sym, the .part copies
+const uint64_t SPACE_NEEDED = 800ull << 20;   // eboot.bin ~240 MB, spirv.nup ~370 MB, mkw.sym, a .nup's ExeFS ~70 MB
 
 struct Ui {
     State state = OFF;
@@ -64,7 +63,8 @@ struct Ui {
     std::vector<Entry> entries;
     int sel = 0, moved = 0, hold = 0;
     int here = 0;                  // the version in the current folder
-    std::string game_dir;          // where it is
+    std::string game_dir;          // where it is (the folder for the confirm screen)
+    std::string target;            // what the build reads: the dump folder, or the .nup file
     // the build (shared with its thread)
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     pthread_t thread{};
@@ -208,7 +208,7 @@ void *build_thread(void *) {
 }
 
 void start() {
-    g.dump = g.path;
+    g.dump = g.target;
     g.cancel = 0, g.rc = 0, g.err[0] = 0, g.step[0] = 0, g.done = g.total = 0;
     g.log.clear();
     g.running = 1;
@@ -297,10 +297,8 @@ extern "C" void ps5_build_draw(float scale) {
                 char label[600];
                 if (e.dir && e.version) snprintf(label, sizeof label, "%s/   Mario Kart World %s", e.name.c_str(),
                                                  version_name(e.version).c_str());
-                else snprintf(label, sizeof label, "%s%s", e.name.c_str(), e.dir ? "/" : "   (.nup: not supported yet)");
-                if (!e.dir) ImGui::BeginDisabled();
+                else snprintf(label, sizeof label, "%s%s", e.name.c_str(), e.dir ? "/" : "   (.nup dump)");
                 ImGui::Selectable(label, (int)i == g.sel);
-                if (!e.dir) ImGui::EndDisabled();
                 if ((int)i == g.sel && g.moved) ImGui::SetScrollHereY(0.5f);
             }
         }
@@ -310,7 +308,7 @@ extern "C" void ps5_build_draw(float scale) {
             ImGui::TextColored(good, "Mario Kart World %s found here.", version_name(g.here).c_str());
             hint("Square: build from this folder    Cross: open    Circle: back");
         } else {
-            ImGui::TextColored(soft, "Open the folder that holds exefs/ and romfs/ (or updates/).");
+            ImGui::TextColored(soft, "Open the folder that holds exefs/ and romfs/ (or updates/), or pick a .nup dump.");
             hint("Cross: open    Circle: back    L / R: page");
         }
         break;
@@ -319,10 +317,15 @@ extern "C" void ps5_build_draw(float scale) {
         uint64_t fb = free_bytes(g.root);
         ImGui::TextColored(text, "Build Mario Kart World %s on this PS5?", version_name(g.here).c_str());
         ImGui::Spacing();
+        const bool nup = g.target.size() > 4 && !strcasecmp(g.target.c_str() + g.target.size() - 4, ".nup");
         ImGui::TextColored(soft, "Dump: %s", g.game_dir.c_str());
-        ImGui::TextWrapped("The game is played from this folder as it is: nothing is copied. %s",
-                           g.path.rfind("/mnt/usb", 0) == 0 ? "Keep this USB drive connected whenever you play."
-                                                            : "Leave the folder where it is.");
+        ImGui::TextWrapped("%s %s",
+                           nup ? "The game is played from this .nup file as it is: only its ExeFS (about 70 MB) is "
+                                 "copied into the title."
+                               : "The game is played from this folder as it is: nothing is copied.",
+                           g.target.rfind("/mnt/usb", 0) == 0 ? "Keep this USB drive connected whenever you play."
+                                                              : nup ? "Leave the file where it is."
+                                                                    : "Leave the folder where it is.");
         ImGui::TextWrapped("The build takes about 20 minutes. Keep the console on and this screen open.");
         ImGui::Spacing();
         if (fb < SPACE_NEEDED) {
@@ -419,9 +422,20 @@ extern "C" int ps5_build_input(uint32_t pressed, uint32_t held, int32_t ly, int 
             g.sel = std::max(0, std::min((int)g.entries.size() - 1, g.sel + step));
             g.moved = 1;
         }
-        if ((pressed & ok) && g.sel < (int)g.entries.size() && g.entries[g.sel].dir)
+        if ((pressed & ok) && g.sel < (int)g.entries.size() && g.entries[g.sel].dir) {
             list(g.path.empty() ? g.entries[g.sel].name : g.path + "/" + g.entries[g.sel].name);
-        else if (pressed & back) {
+        } else if ((pressed & ok) && g.sel < (int)g.entries.size() && g.entries[g.sel].nup) {
+            // a .nup dump: its version from its merged exefs/main (the package's table is read, ~24 MiB for the game)
+            std::string file = g.path + "/" + g.entries[g.sel].name, where;
+            int v = game_in(file, &where);
+            if (v) {
+                g.here = v, g.game_dir = where, g.target = file;
+                g.state = CONFIRM;
+            } else {
+                g.entries[g.sel].name += "   (not a dump of a version this build knows)";
+                g.entries[g.sel].nup = false;
+            }
+        } else if (pressed & back) {
             if (g.path.empty()) g.state = OFF;
             else {
                 std::string from = g.path;
@@ -435,6 +449,7 @@ extern "C" int ps5_build_input(uint32_t pressed, uint32_t held, int32_t ly, int 
             // folder's limit rather than the drive's (16.0 GB on the first try, 01/12/2026)
             fprintf(stderr, "ps5_build_ui: free space: %s %.1f GB, /data %.1f GB\n", g.root,
                     free_bytes(g.root) / 1073741824.0, free_bytes("/data") / 1073741824.0);
+            g.target = g.path;
             g.state = CONFIRM;
         }
         return 0;

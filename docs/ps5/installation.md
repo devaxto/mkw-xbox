@@ -38,11 +38,11 @@ Copy the dump folder somewhere the PS5 can read it:
   dump with its `updates/917504/`). This is the fastest to build from and play from.
 - **A USB drive** (exFAT): the same folder anywhere on the drive.
 
-The game is **played from this folder as it is: nothing is copied**, so leave it where it is after the build. A dump on
-a USB drive needs the drive connected whenever you play.
+A **`.nup` dump** works too: copy the `.nup` file itself anywhere on the console or a USB drive, with its update
+inside it if it has one.
 
-A `.nup` dump file can't be used for this yet (the PS5 can't play its update from inside the package). Unpack it
-into a folder first, for example with the PC builder (`nup_reader.py unpack`), or build on a PC (2b).
+The game is **played from the dump as it is: nothing is copied** (of a `.nup`, only the ~70 MB ExeFS is copied into the
+title), so leave it where it is after the build. A dump on a USB drive needs the drive connected whenever you play.
 
 ### Build
 
@@ -53,12 +53,13 @@ into a folder first, for example with the PC builder (`nup_reader.py unpack`), o
    | --- | --- |
    | D-pad or left stick | Move |
    | L / R | Move ten at a time |
-   | Cross | Open the folder |
+   | Cross | Open the folder, or choose the `.nup` dump |
    | Circle | Back to the folder above (from the storage list: leave) |
    | Square | Build from the folder you are in |
 
    A folder that holds the game shows **Mario Kart World 1.8.0** (or 1.0.0) beside its name. Open it: the bottom of
-   the screen then says **Mario Kart World 1.8.0 found here**. Press **Square**.
+   the screen then says **Mario Kart World 1.8.0 found here**. Press **Square**. For a `.nup` dump, select the file and
+   press **Cross**: its version is read from it.
 3. Check the confirmation (the version, the folder, the free space: about 700 MB is needed) and press **Cross**.
 4. The build runs: it lifts and compiles the game's code, links and signs `eboot.bin`, then translates and compiles
    the game's 11,604 shaders. The screen shows the step, a progress bar, the time so far and an estimate of the time
@@ -101,10 +102,11 @@ writes the whole title to `homebrew/PPSA99193` on an exFAT drive.
 | What you see | What to do |
 | --- | --- |
 | No **Triangle** line on the placeholder screen | That placeholder has no builder in it. Use a newer placeholder release, or build on a PC (2b). |
-| The folder list shows no game | Open the folder that holds `exefs/` and `romfs/` (or `updates/`); a `.nup` file is listed but can't be used yet. |
+| The folder list shows no game | Open the folder that holds `exefs/` and `romfs/` (or `updates/`), or select the `.nup` file. |
+| "(not a dump of a version this build knows)" beside a `.nup` | The package is not Mario Kart World 1.0.0 or 1.8.0, or not a decrypted dump. |
 | "the RomFS has N files ... an incomplete copy" | The copy of `romfs/` is missing files: copy it again. |
 | "the RomFS ... is another version's than its exefs/main" | The `exefs/` and `romfs/` come from different versions: copy both from the same dump. |
-| **Game files missing** again after a build | The dump folder was moved, renamed or unplugged: put it back, or build again from its new place. |
+| **Game files missing** again after a build | The dump (folder or `.nup`) was moved, renamed or unplugged: put it back, or build again from its new place. |
 | The PC builder stays on **Waiting for connection** | Check the IP and that the PC and the PS5 are on the same network. |
 
 To report a problem, open an issue at https://github.com/exploitizm/mkw-pit-stop/issues with the console kernel log

@@ -137,21 +137,70 @@ static Nup *parse(const char *path) {
     }
     t = malloc(size);
     if (!t || !read_all(f, t, size, toc)) { err = "table of contents unreadable"; goto bad; }
-    const uint8_t *title = t + 0x30 + (nt - 1) * 0x40;
+    // The titles read, in order: the base game (kind 0 at +0x18), then its updates (kind 1) by version and table
+    // position, each one's files over the earlier ones' of the same name, as tools/ps5/nup_reader.py merges them. A
+    // dump with its 1.8.0 update keeps the update in a title of its own, which holds only the files that changed:
+    // read alone (the last title, as before 01/12/2026) it was not the whole game. A package with no base title
+    // (a one-title package written by nup_writer.py has kind 0 too) is read from its last title alone.
+    uint32_t order[64];
+    int norder = 0, base = -1;
+    for (uint64_t i = 0; i < nt && i < 64; i++)
+        if (t[0x30 + i * 0x40 + 24] == 0 && base < 0) base = (int)i;
+    if (base >= 0) {
+        order[norder++] = (uint32_t)base;
+        for (uint64_t i = 0; i < nt && i < 64; i++) {
+            const uint8_t *ti = t + 0x30 + i * 0x40;
+            if (ti[24] != 1) continue;
+            int k = norder++;   // insertion by (version, index)
+            while (k > 1 && u32(t + 0x30 + order[k - 1] * 0x40 + 20) > u32(ti + 20)) order[k] = order[k - 1], k--;
+            order[k] = (uint32_t)i;
+        }
+    } else {
+        order[norder++] = (uint32_t)(nt - 1);
+    }
+    const uint8_t *title = t + 0x30 + order[norder - 1] * 0x40;   // the newest: the one the log names
     n = calloc(1, sizeof *n);
     if (!n || !(n->path = strdup(path))) { err = "memory"; goto bad; }
     for (int p = 0; p < 2; p++) {
-        Walk w = {t, size, nd, nf, dirs, files, children, pool, pool_size, id.size, NULL, 0, 0, 0, NULL};
-        walk(&w, u32(title + (p ? 16 : 12)), "");
-        if (w.err) {
-            for (size_t i = 0; i < w.n; i++) free(w.out[i].name);
-            free(w.out);
-            err = w.err;
-            goto bad;
+        PackEntry *merged = NULL;
+        size_t nm = 0;
+        for (int k = 0; k < norder; k++) {
+            const uint8_t *tk = t + 0x30 + order[k] * 0x40;
+            uint32_t root = u32(tk + (p ? 16 : 12));
+            if (root == 0xFFFFFFFFu) continue;   // a title without this part
+            Walk w = {t, size, nd, nf, dirs, files, children, pool, pool_size, id.size, NULL, 0, 0, 0, NULL};
+            walk(&w, root, "");
+            if (w.err) {
+                for (size_t i = 0; i < w.n; i++) free(w.out[i].name);
+                free(w.out);
+                for (size_t i = 0; i < nm; i++) free(merged[i].name);
+                free(merged);
+                err = w.err;
+                goto bad;
+            }
+            qsort(w.out, w.n, sizeof *w.out, entry_order);
+            // merge two sorted lists; on the same name the later title's entry wins
+            PackEntry *m = malloc((nm + w.n + 1) * sizeof *m);
+            if (!m) {
+                for (size_t i = 0; i < w.n; i++) free(w.out[i].name);
+                free(w.out);
+                for (size_t i = 0; i < nm; i++) free(merged[i].name);
+                free(merged);
+                err = "memory";
+                goto bad;
+            }
+            size_t a = 0, b = 0, c = 0;
+            while (a < nm || b < w.n) {
+                int cmp = a == nm ? 1 : b == w.n ? -1 : strcmp(merged[a].name, w.out[b].name);
+                if (cmp < 0) m[c++] = merged[a++];
+                else if (cmp > 0) m[c++] = w.out[b++];
+                else free(merged[a++].name), m[c++] = w.out[b++];
+            }
+            free(merged), free(w.out);
+            merged = m, nm = c;
         }
-        qsort(w.out, w.n, sizeof *w.out, entry_order);
-        n->part[p] = w.out;
-        n->count[p] = w.n;
+        n->part[p] = merged;
+        n->count[p] = nm;
     }
     n->f = f;
     n->file_size = id.size;

@@ -950,10 +950,25 @@ static char g_main_sha[65];
 
 void ps5_game_set_main_sha256(const char *hex) { snprintf(g_main_sha, sizeof g_main_sha, "%s", hex ? hex : ""); }
 
-// The RomFS of a game folder: romfs.nup, the whole RomFS as one package the runtime reads in place (the PC builder
-// writes it: one file to send instead of ~206,000), else the loose romfs/ folder. 0 when neither is there.
+// The RomFS of a game folder: the package pitstop-romfs.txt names (Build on this PS5 writes it for a .nup dump, which
+// is then read in place where the player keeps it: the base game with its update, runtime/sdk/fs/nup.c), else
+// romfs.nup, the whole RomFS as one package the runtime reads in place (the PC builder writes it: one file to send
+// instead of ~206,000), else the loose romfs/ folder. 0 when none is there.
 int ps5_game_romfs(const char *dir, char *out, size_t cap) {
     struct stat st;
+    char named[640];
+    snprintf(named, sizeof named, "%s/pitstop-romfs.txt", dir);
+    FILE *nf = fopen(named, "r");
+    if (nf) {
+        char line[600] = "";
+        if (!fgets(line, sizeof line, nf)) line[0] = 0;
+        fclose(nf);
+        line[strcspn(line, "\r\n")] = 0;
+        if (line[0] == '/' && stat(line, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
+            snprintf(out, cap, "%s", line);
+            return 1;
+        }
+    }
     snprintf(out, cap, "%s/romfs.nup", dir);
     if (stat(out, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) return 1;
     snprintf(out, cap, "%s/romfs", dir);

@@ -29,8 +29,9 @@ while its screen is open.
 
 Pit Stop builds the newest version it finds in your dump folder: 1.8.0 before 1.0.0.
 
-1. Add the update to your dump folder. A console dump keeps it in `updates/917504/` (with its own `exefs/` and
-   `romfs/`) beside the base game; that layout is used as it is. A folder with only the updated game works too.
+1. Add the update to your dump. A console dump keeps it in `updates/917504/` (with its own `exefs/` and `romfs/`)
+   beside the base game; that layout is used as it is. A folder with only the updated game works too, and so does a
+   `.nup` dump that holds the base game and its update.
 2. Build again: on the PS5 with **Triangle** (choose the dump folder: it now shows **Mario Kart World 1.8.0**), or on
    the PC with your updated dump.
 
@@ -39,5 +40,6 @@ so keep that copy of the game where the build found it.
 
 ## Moving the dump
 
-The title plays the game from the folder the build used. To move the dump (for example from a USB drive to internal
-storage), move it, then build again from its new place on the PS5. That also points the title at the new folder.
+The title plays the game from the dump the build used (the folder, or the `.nup` file). To move the dump (for example
+from a USB drive to internal storage), move it, then build again from its new place on the PS5. That also points the
+title at its new place.
