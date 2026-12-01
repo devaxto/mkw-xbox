@@ -59,6 +59,8 @@ their timings and written counts.
 | `graph.h` | A function's successor lists, as gen.py's `succ` |
 | `strbuf.c`, `strbuf.h` | A growable string and `str.replace` |
 | `replay.c` | `rlift replay`: reruns flag and register plans recorded from a Python emission and compares every result |
-| `main.c` | The `rlift` command: for now, dump commands per stage (`nso`, `layout`, `seeds`, `discover`, `lift`) `replay` and `jt`; and `gen`, the generator |
-| `build.py` | Builds `build/rlift/rlift` with the host clang (`-Wall -Wextra -Werror`) |
+| `gen.h` | `gen_main` as a library, and `gen_set_sink`: every output file handed to a callback instead of written (the console build compiles the chunks from memory, [ps5build/](../ps5build/README.md)) |
+| `glue.c`, `glue.h` | `module_glue`: `modules.c`, the game tables, as `tools/build/build.py`'s `module_glue` writes it for the PS5 (identical for 1.0.0 and 1.8.0; `rlift glue GENERATED EXEFS VERSION`), with [ps5link/](../ps5link/README.md)'s SHA-256 |
+| `main.c` | The `rlift` command: for now, dump commands per stage (`nso`, `layout`, `seeds`, `discover`, `lift`) `replay` and `jt`; `gen`, the generator; `glue`, `modules.c` |
+| `build.py` | Builds `build/rlift/rlift` with the host clang (`-Wall -Wextra -Werror`), with `ps5link/sha256.c` |
 | `check.py` | Runs each stage in Python and in `rlift` on an ExeFS and reports the first difference (`--stages`, `--modules`); `lift` streams every `.text` word of both; `plans` emits every `--sample`-th function with gen.py's Emitter, records each flags.py/regs.py call (`build/rlift/plans-<module>.txt`) and has `rlift replay` it |

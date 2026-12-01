@@ -420,38 +420,21 @@ def compile_ps5_game(layout: dict, exefs: Path, work: Path, jobs: int) -> list[P
     return [out for _, out, _, _ in tasks]
 
 
-def link_ps5_eboot(layout: dict, rt_obj: Path, extra_objs: list[Path], work: Path, out_dir: Path) -> None:
-    """Link rt_obj + extra_objs into <out_dir>/eboot.bin, mkw.sym, and stage sce_sys/sce_module/notices."""
-    link_dir = work / "link"
-    link_dir.mkdir(parents=True, exist_ok=True)
-    ld = layout["ld_cmd"]
+# The relocatable link of the runtime and the game objects: what the console build (ps5build/kit.py) runs too.
+RELOCATABLE_ARGS = ["-r", "--gc-sections", "-u", "main", "-u", "catchReturnFromMain"]
 
-    if layout["kind"] == "dev":
-        app_crt, agc_stubs = _ensure_dev_crt_and_stubs(layout, link_dir)
-    else:
-        app_crt, agc_stubs = layout["app_crt"], layout["agc_stubs"]
 
+def final_link_args(layout: dict, link_dir: Path, app_crt: Path, agc_stubs: list[Path],
+                    combined: Path) -> tuple[list[str], list[str], bool]:
+    """The final -pie link's flags and inputs around `combined` (the relocatable link's output), and whether the
+    platform layer binds localeconv. Writes link_dir/radv-platform-local.map. ps5build/kit.py calls it for the console
+    build, which must link exactly as this builder does."""
     radv: Path = layout["radv"]
     sdk_lib: Path = layout["sdk_lib"]
     ld_dir: Path = layout["ld_dir"]
     ld_script: Path = layout.get("ld_script") or (ld_dir / "ps5-pie-unwind.ld")
     app_symbols_map: Path = ld_dir / "app-symbols.map"
     platform_a = next(p for p in layout["cxx_libs"] if p.name == "libps5platform.a")
-    native_tool: Path = layout["native_tool"]
-
-    for req in (rt_obj, app_crt, radv, platform_a, ld_script, app_symbols_map, native_tool, *agc_stubs):
-        if not req.is_file():
-            raise Failed(f"missing PS5 link input: {req}")
-
-    combined = link_dir / "combined.o"
-    rsp = link_dir / "objects.rsp"
-    all_objs = [rt_obj, *extra_objs]
-    rsp.write_text("\n".join(f'"{str(o).replace(chr(92), "/")}"' for o in all_objs) + "\n", encoding="utf-8")
-    r = subprocess.run([*ld, "-r", "--gc-sections", "-u", "main", "-u", "catchReturnFromMain",
-                        f"@{rsp}", "-o", str(combined)], capture_output=True, text=True, check=False)
-    if r.returncode:
-        raise Failed(f"PS5 relocatable link failed: {r.stderr.strip()[-400:]}")
-
     platform_syms = read_ar_defined(platform_a)
     has_localeconv = "ps5_localeconv" in platform_syms
 
@@ -495,6 +478,43 @@ def link_ps5_eboot(layout: dict, rt_obj: Path, extra_objs: list[Path], work: Pat
         "--start-group", *(str(p) for p in layout["cxx_libs"] if p.is_file()), "--end-group",
         "--as-needed", *(str(p) for p in sdk_sos),
     ]
+    return flags, inputs, has_localeconv
+
+
+def link_ps5_eboot(layout: dict, rt_obj: Path, extra_objs: list[Path], work: Path, out_dir: Path) -> None:
+    """Link rt_obj + extra_objs into <out_dir>/eboot.bin, mkw.sym, and stage sce_sys/sce_module/notices."""
+    link_dir = work / "link"
+    link_dir.mkdir(parents=True, exist_ok=True)
+    ld = layout["ld_cmd"]
+
+    if layout["kind"] == "dev":
+        app_crt, agc_stubs = _ensure_dev_crt_and_stubs(layout, link_dir)
+    else:
+        app_crt, agc_stubs = layout["app_crt"], layout["agc_stubs"]
+
+    radv: Path = layout["radv"]
+    sdk_lib: Path = layout["sdk_lib"]
+    ld_dir: Path = layout["ld_dir"]
+    ld_script: Path = layout.get("ld_script") or (ld_dir / "ps5-pie-unwind.ld")
+    app_symbols_map: Path = ld_dir / "app-symbols.map"
+    platform_a = next(p for p in layout["cxx_libs"] if p.name == "libps5platform.a")
+    native_tool: Path = layout["native_tool"]
+
+    for req in (rt_obj, app_crt, radv, platform_a, ld_script, app_symbols_map, native_tool, *agc_stubs):
+        if not req.is_file():
+            raise Failed(f"missing PS5 link input: {req}")
+
+    combined = link_dir / "combined.o"
+    rsp = link_dir / "objects.rsp"
+    all_objs = [rt_obj, *extra_objs]
+    rsp.write_text("\n".join(f'"{str(o).replace(chr(92), "/")}"' for o in all_objs) + "\n", encoding="utf-8")
+    r = subprocess.run([*ld, *RELOCATABLE_ARGS, f"@{rsp}", "-o", str(combined)],
+                       capture_output=True, text=True, check=False)
+    if r.returncode:
+        raise Failed(f"PS5 relocatable link failed: {r.stderr.strip()[-400:]}")
+
+    flags, inputs, has_localeconv = final_link_args(layout, link_dir, app_crt, agc_stubs, combined)
+    sdk_sos = sorted(sdk_lib.glob("*.so"))
 
     pie_elf = link_dir / "llvm-pie.elf"
     final_rsp = link_dir / "final-link.rsp"

@@ -10,6 +10,9 @@ How:
     uv run tools/ps5/build_clang_bench.py --jobs-only  only bench/jobs.txt
     uv run tools/ps5/build_clang_bench.py --program rlift   the same title running rlift (tools/ps5/rlift_title.c) on the
                                                         console's ExeFS, args in bench-title/rlift/args.txt
+    uv run tools/ps5/build_clang_bench.py --program ps5build   the same title running the console build
+                                                        (ps5build/build.c via tools/ps5/ps5build_title.c), clang and
+                                                        lld linked in; the kit comes from ps5build/kit.py
     uv run tools/ps5/build_clang_bench.py --program shaderc --list LIST
                                                         the same title compiling GLSL with shaderc
                                                         (tools/ps5/shaderc_check.c, build_shaderc_ps5.py's library); LIST is
@@ -157,9 +160,32 @@ def compile_shaderc(build: Path, glsl_list: Path) -> list[Path]:
     return [*objs, SHADERC / "ps5/libshaderc/libshaderc_combined.a"]
 
 
-def link(build: Path, objs: list[Path], with_clang: bool = True) -> Path:
+# --program ps5build: the whole code half of a build (ps5build/), with clang and lld linked in
+def compile_ps5build(build: Path) -> list[Path]:
+    env = {"PS5_PAYLOAD_SDK": str(SDK), "PATH": "/usr/bin:/bin", "PS5_CLANG": shutil.which("clang") or "clang"}
+    cc = ["sh", str(VULKAN / "tooling/prospero-clang18")]
+    c = [*sorted(p for p in (ROOT / "rlift").glob("*.c") if p.name not in ("main.c", "replay.c")),
+         *sorted(p for p in (ROOT / "ps5link").glob("*.c") if p.name != "main.c"), ROOT / "ps5build/build.c",
+         ROOT / "tools/ps5/ps5build_title.c", ROOT / "tools/ps5/clang_bench_stubs.c"]
+    includes = [CLANG / "src/llvm/include", CLANG / "ps5/include", CLANG / "src/clang/include",
+                CLANG / "ps5/tools/clang/include", CLANG / "src/lld/include"]
+    objs = []
+    for src in c:
+        obj = build / f"ps5build_{src.parent.name}_{src.stem}.o"
+        subprocess.run([*cc, "-std=gnu11", "-O2", "-fPIC", "-c", str(src), "-o", str(obj)], env=env, check=True)
+        objs.append(obj)
+    for src in (ROOT / "ps5build/compile.cpp", ROOT / "ps5build/link.cpp"):
+        obj = build / f"ps5build_{src.stem}.o"
+        subprocess.run([*cc, "-std=c++17", "-O2", "-fno-rtti", "-fno-exceptions", "-fPIC",
+                        *(f"-I{p}" for p in includes), "-c", str(src), "-o", str(obj)], env=env, check=True)
+        objs.append(obj)
+    return objs
+
+
+def link(build: Path, objs: list[Path], with_clang: bool = True, with_lld: bool = False) -> Path:
+    prefixes = ("libclang", "libLLVM", *(("liblld",) if with_lld else ()))
     libs = sorted(str(p) for p in (CLANG / "ps5/lib").glob("lib*.a")
-                  if p.name.startswith(("libclang", "libLLVM"))) if with_clang else []
+                  if p.name.startswith(prefixes)) if with_clang else []
     # The stubs' libc names also exist in the SDK's .so stubs, so lld would export them; ps5-native-tool refuses a
     # title that exports anything.
     names = re.findall(r"^\S[^(]*?\b(\w+)\(", (ROOT / "tools/ps5/clang_bench_stubs.c").read_text(), re.M)
@@ -175,7 +201,7 @@ def link(build: Path, objs: list[Path], with_clang: bool = True) -> Path:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--jobs-only", action="store_true")
-    parser.add_argument("--program", choices=("clang", "rlift", "shaderc"), default="clang",
+    parser.add_argument("--program", choices=("clang", "rlift", "shaderc", "ps5build"), default="clang",
                         help="clang: the compile bench; rlift: the native generator on the console's ExeFS; "
                              "shaderc: GLSL to SPIR-V")
     parser.add_argument("--list", type=Path, help="--program shaderc: the \"STAGE GLSL_PATH\" list to pack")
@@ -184,6 +210,9 @@ def main() -> None:
         build = title_files()
         folder = link(build, compile_rlift(build), with_clang=False)
         print(WORK / "rlift/args.txt")
+    elif args.program == "ps5build":
+        build = title_files()
+        folder = link(build, compile_ps5build(build), with_clang=True, with_lld=True)
     elif args.program == "shaderc":
         if not args.list:
             parser.error("--program shaderc needs --list")

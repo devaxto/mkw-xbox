@@ -4,6 +4,7 @@
 // <mod>/manifest.json (timings differ run to run). Not ported yet: --limit, --chunk-* other than the defaults,
 // --reg-locals, --reg-loop-weight, --no-callee-saved-trust, --all-loop-barriers, --image, mods (stops if a mods
 // folder sits next to the ExeFS), spans in the patch table.
+#include "gen.h"
 #include "discover.h"
 #include "emitter.h"
 #include "jumptables.h"
@@ -31,9 +32,19 @@ static double now(void) {
     return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
 }
 
-// write_if_changed: 1 if written, 0 if the file already had this text, -1 on error.
+static GenSink g_sink;
+static void *g_sink_ctx;
+
+void gen_set_sink(GenSink sink, void *ctx) {
+    g_sink = sink;
+    g_sink_ctx = ctx;
+}
+
+// write_if_changed: 1 if written, 0 if the file already had this text, -1 on error. With a sink set (gen_set_sink),
+// every file goes to it instead: the console build compiles the chunks from memory as they are made.
 static int write_if_changed(const char *path, const char *text) {
     size_t n = strlen(text);
+    if (g_sink) return g_sink(g_sink_ctx, path, text, n) ? -1 : 1;
     FILE *f = fopen(path, "rb");
     if (f) {
         fseek(f, 0, SEEK_END);

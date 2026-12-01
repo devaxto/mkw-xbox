@@ -102,7 +102,7 @@ where it stopped.
 6. **Generic recipes.** Write down what another recomp would provide (`recipe.json`, runtime archive, generators),
    once ours works end to end.
 
-### The code half in one title (plan, 01/12/2026)
+### The code half in one title (01/12/2026, `ps5build/`)
 
 The console does what `tools/ps5/prepare_ps5.py`'s `generate`, `compile` and `link` steps do on the PC, with the
 same inputs, so the two `eboot.bin` files can be compared byte for byte. Everything that is the same for every
@@ -129,6 +129,30 @@ What this has to show: the total time, the peak memory, and an `eboot.bin` ident
 same dump. Memory should fit: the title's heap is direct memory (see *In a title*), a compile takes ~300 MiB, and
 lld 21.1.8 on the PC peaks at 1.47 GB for the `-r` step of 1.8.0 (396 objects, 364 MB, 12.7 s; output identical to
 the builder's `combined.o`) and 1.3 GB for the final link (2.0 s).
+
+**Status (01/12/2026): built and proven on the PC, not yet run on the console.** `ps5build/` does steps 1-5 in one
+process. Run on the PC (WSL, 12 compile threads, 1.8.0) against `ps5build/check.py`'s reference, which is the PC
+builder's own `compile_ps5_game` and `link_ps5_eboot` on the same layout, **the two `eboot.bin` files are identical**
+(245,493,110 bytes):
+
+| Step (1.8.0, PC) | Console build, in memory | PC builder, on disk |
+| --- | --- | --- |
+| Lift (`rlift gen`, 4 threads, overlapped with the compiles) | done at 66 s | — |
+| Compile 395 chunks + `modules.c` | done at 457 s (5,408 compile-seconds) | — |
+| Relocatable link (360 MB out) | 11.1 s | — |
+| Final link (332 MB out), `ps5link`, write `eboot.bin` | 1.4 s | — |
+| Total | 474 s | 449 s |
+
+- Peak memory on the PC: ~5 GB with 12 compile threads (lld alone 1.8 GB). A title's heap is direct memory
+  (see *In a title*), so this should fit; the console run will tell.
+- The test title is built (`tools/ps5/build_clang_bench.py --program ps5build`: clang, lld, rlift and ps5link in
+  one 116 MiB eboot) and waits for its first console run. It needed one more definition, the empty TLS init hook of
+  lld's `llvm::parallel::threadIndex`.
+- Gotchas: the kit and the runtime object must come from the same source tree (a stale `loader-inventory.o`
+  against newer headers left `fnprof_thunk` undefined); the kit's cc1 lines need its absolute path (cc1 resolves
+  relative include paths against `-working-directory`, which is the kit); libc++ names `pthread` as a dependent
+  library, so the kit carries the SDK's `.a` files too; and the PC builder must compile with clang 21.1.8 for the
+  objects to match the console's (a 17/11 builder run had used clang 22).
 
 ## Measurements (01/12/2026, base PS5, `-O1`, the PC builder's lift flags)
 

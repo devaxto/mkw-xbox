@@ -21,7 +21,8 @@
 #include <string.h>
 
 int replay(const char *path);
-int gen_main(int argc, char **argv);
+#include "gen.h"
+#include "glue.h"
 
 static int usage(void) {
     fprintf(stderr, "usage: rlift nso PATH IMAGE_OUT | layout EXEFS PROFILE | seeds|discover|lift|jt EXEFS PROFILE MODULE\n");
@@ -69,6 +70,26 @@ int main(int argc, char **argv) {
     if (argc == 4 && !strcmp(argv[1], "nso")) return cmd_nso(argv[2], argv[3]);
     if (argc == 3 && !strcmp(argv[1], "replay")) return replay(argv[2]);
     if (argc >= 2 && !strcmp(argv[1], "gen")) return gen_main(argc, argv);
+    if (argc == 5 && !strcmp(argv[1], "glue")) {   // rlift glue GENERATED EXEFS VERSION: modules.c on stdout
+        char *names[16], path[4096];
+        int n = 0;
+        snprintf(path, sizeof path, "%s/layout.json", argv[2]);
+        FILE *f = fopen(path, "r");
+        if (!f) return fprintf(stderr, "cannot read %s\n", path), 1;
+        char line[512];
+        while (fgets(line, sizeof line, f) && n < 16) {
+            char *q = strstr(line, "\"name\": \"");
+            if (!q) continue;
+            q += 9;
+            q[strcspn(q, "\"")] = 0;
+            names[n++] = strdup(q);
+        }
+        fclose(f);
+        char *t = module_glue((const char *const *)names, n, argv[3], atoi(argv[4]), err, sizeof err);
+        if (!t) return fprintf(stderr, "%s\n", err), 1;
+        fputs(t, stdout);
+        return 0;
+    }
     if (argc == 4 && !strcmp(argv[1], "layout")) {
         const Placement *p = placement_find(argv[3]);
         if (!p) return fprintf(stderr, "unknown guest layout %s\n", argv[3]), 1;

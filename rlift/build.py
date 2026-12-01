@@ -18,7 +18,8 @@ def build(cc: str | None = None) -> Path:
     cc = cc or shutil.which("clang") or "cc"
     OUT.mkdir(parents=True, exist_ok=True)
     exe = OUT / "rlift"
-    sources = sorted(HERE.glob("*.c"))
+    # ps5link's SHA-256 (glue.c hashes the ExeFS files for modules.c)
+    sources = [*sorted(HERE.glob("*.c")), HERE.parent / "ps5link/sha256.c"]
     newest = max(p.stat().st_mtime for p in [*sources, *HERE.glob("*.h")])
     if exe.is_file() and exe.stat().st_mtime > newest:
         return exe
