@@ -50,7 +50,7 @@ typedef struct {
 int patches_load(PatchTable *t, const char *path, const ModuleSlot *mods, int nmods, char *err, size_t errlen);
 void patches_empty(PatchTable *t);   // patches.Table(): no sets
 int patches_check(const PatchTable *t, const Module *m, char *err, size_t errlen);
-char *patches_header(const PatchTable *t);   // header_text(table, GENERATED_MARKER)
+char *patches_header(const PatchTable *t);   // header_text(table, gen.py's GENERATED_MARKER)
 
 // The module views (absolute addresses), sorted by address for lookup.
 typedef struct {

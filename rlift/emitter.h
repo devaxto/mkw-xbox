@@ -42,4 +42,7 @@ char *chunk_text(Emitter *e, const char *name, int number, const uint64_t *entri
 // table_text(name, addrs)
 char *table_text(const char *name, const uint64_t *addrs, long n);
 
-#define GENERATED_MARKER "MKW_RECOMP_" "GENERATED_FROM_GAME_CODE"
+// gen.py's GENERATED_MARKER, which every generated file carries (the pre-commit hook and release_ps5.py look for it).
+// Printed as "MKW_RECOMP_%s" with this tail, never stored whole: the placeholder eboot links rlift for the on-console
+// build, and the release's game-content check would take a whole marker in it for compiled game code.
+#define GENERATED_MARKER_TAIL "GENERATED_FROM_GAME_CODE"

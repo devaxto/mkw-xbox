@@ -256,8 +256,8 @@ static long remove_stale(const char *dir, const char *name, long nchunks) {
 
 static void manifest(Mod *md, int table_written, long removed, double table_s) {
     Sb b = {0};
-    sb_printf(&b, "{\n \"module\": \"%s\",\n \"marker\": \"%s\",\n \"base\": \"%#llx\",\n \"text\": [\n  \"%#llx\",\n  \"%#llx\"\n ],\n",
-              md->name, GENERATED_MARKER, (unsigned long long)md->base, (unsigned long long)md->m.lo, (unsigned long long)md->m.hi);
+    sb_printf(&b, "{\n \"module\": \"%s\",\n \"marker\": \"MKW_RECOMP_%s\",\n \"base\": \"%#llx\",\n \"text\": [\n  \"%#llx\",\n  \"%#llx\"\n ],\n",
+              md->name, GENERATED_MARKER_TAIL, (unsigned long long)md->base, (unsigned long long)md->m.lo, (unsigned long long)md->m.hi);
     sb_printf(&b, " \"function_count\": %ld,\n \"chunks\": [", md->nstarts);
     for (long i = 0; i < md->nchunks; i++) sb_printf(&b, "%s\n  \"%s_%04ld.c\"", i ? "," : "", md->name, i);
     sb_printf(&b, "%s],\n \"table\": \"%s_table.c\",\n \"chunk_info\": [", md->nchunks ? "\n " : "", md->name);
