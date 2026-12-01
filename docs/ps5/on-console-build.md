@@ -92,8 +92,8 @@ where it stopped.
    spans, non-default options, and building `rlift` for the PS5.
 4. **Native shader translator.** Port `sm86/` to C the same way. Its decoder reads a spec that only NVIDIA's
    `nvdisasm` can produce, which cannot run on the console. Decided 01/12/2026: a hand-written SM86 decoder (our own
-   code, MKW's instruction forms), checked against the spec decoder on the PC; then the translator, then glslang
-   cross-built for the PS5. Also port the small steps: `.nup` reading,
+   code, MKW's instruction forms), checked against the spec decoder on the PC; then the translator. The last step,
+   GLSL to SPIR-V, is done: shaderc runs in a title and matches the PC (01/12/2026, see *shaderc on the console*). Also port the small steps: `.nup` reading,
    `romfs.nup` and `spirv.nup` writing (`nup_reader.py`, `nup_writer.py`), and the link and sign.
 5. **The button.** "Build on this PS5" in the placeholder: pick the dump, then run check, lift, compile, link,
    shaders and install, with progress, cancel and resume (cached by input hash).
@@ -154,6 +154,26 @@ It took 493 s, against 14 s on the PC, and almost all of it was waiting on disk:
 
 **So the build must not write the generated C:** `rlift` hands each chunk to the in-process clang as a memory buffer,
 and only the objects or the final `eboot.bin` reach the disk.
+
+### shaderc on the console (01/12/2026, `build_clang_bench.py --program shaderc`)
+
+`tools/ps5/build_shaderc_ps5.py` builds shaderc from the tags the builder's pinned glslc comes from (conda-forge
+shaderc 2026.4 is built against glslang 16.6.0 and SPIRV-Tools 2026.4, so those, not shaderc's own DEPS commits).
+`tools/ps5/shaderc_check.c` compiles every GLSL program of 1.0.0 (11,587, from `tools/shaders/translate.py`) with
+Vulkan 1.3 and `-O` and hashes the SPIR-V.
+
+| Run (11,587 programs, 456 MiB of GLSL) | Time | Same as the builder's glslc |
+| --- | --- | --- |
+| PC, 1 thread | ~17 min | 11,587 of 11,587 |
+| PC, 8 threads | 235 s | 11,587 of 11,587 |
+| PS5 title, 8 threads | 291 s | 11,587 of 11,587 |
+
+- One shaderc compiler shared by 8 threads gives the same SPIR-V as one thread.
+- The SPIR-V does not depend on the file name handed to shaderc (full PC paths on the PC, bare names on the
+  console).
+- The GLSL goes to the console as one pack file: 456 MiB over FTP took 52 s. The title reads one program at a time
+  from it, since its heap is 1 GiB.
+- The title needed one more libc stub, `pathconf` (libc++ imports it).
 
 ## Toolchain findings
 

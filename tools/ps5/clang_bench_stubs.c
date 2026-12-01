@@ -87,3 +87,5 @@ ssize_t readlink(const char *path, char *buf, size_t size) {
     errno = EINVAL;   // "not a symlink": the console's data partitions have none for us
     return -1;
 }
+// libc++ (linked by shaderc) imports it; no limit to report, which POSIX spells -1 with errno unchanged
+long pathconf(const char *path, int name) { (void)path, (void)name; return -1; }

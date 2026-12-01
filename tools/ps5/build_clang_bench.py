@@ -10,6 +10,10 @@ How:
     uv run tools/ps5/build_clang_bench.py --jobs-only  only bench/jobs.txt
     uv run tools/ps5/build_clang_bench.py --program rlift   the same title running rlift (tools/ps5/rlift_title.c) on the
                                                         console's ExeFS, args in bench-title/rlift/args.txt
+    uv run tools/ps5/build_clang_bench.py --program shaderc --list LIST
+                                                        the same title compiling GLSL with shaderc
+                                                        (tools/ps5/shaderc_check.c, build_shaderc_ps5.py's library); LIST is
+                                                        "STAGE GLSL_PATH" lines, packed into bench-title/shaderc/pack.bin
 Needs build/ps5-stack (build_smoke.py's checkouts), build/ps5-clang (build_clang_ps5.py) and the probe sources in
 build/ps5-clang/probe (docs/ps5/on-console-build.md). The job list holds file names only, never game code.
 """
@@ -127,6 +131,32 @@ def compile_rlift(build: Path) -> list[Path]:
     return objs
 
 
+# --program shaderc: GLSL -> SPIR-V on the console through build_shaderc_ps5.py's libshaderc (tools/ps5/shaderc_check.c)
+SHADERC = ROOT / "build/ps5-shaderc"
+
+
+def compile_shaderc(build: Path, glsl_list: Path) -> list[Path]:
+    env = {"PS5_PAYLOAD_SDK": str(SDK), "PATH": "/usr/bin:/bin", "PS5_CLANG": shutil.which("clang") or "clang"}
+    objs = []
+    for src in (ROOT / "tools/ps5/shaderc_check.c", ROOT / "tools/ps5/clang_bench_stubs.c"):
+        obj = build / f"shaderc_{src.stem}.o"
+        subprocess.run(["sh", str(VULKAN / "tooling/prospero-clang18"), "-std=gnu11", "-O2", "-fPIC",
+                        "-DSHADERC_CHECK_TITLE", f"-I{SHADERC / 'src/libshaderc/include'}", "-c", str(src),
+                        "-o", str(obj)], env=env, check=True)
+        objs.append(obj)
+    # One file to send: FTP pays per file, and 1.0.0 has 11,587 programs.
+    pack = WORK / "shaderc/pack.bin"
+    pack.parent.mkdir(parents=True, exist_ok=True)
+    with pack.open("wb") as out:
+        out.write(b"shaderc-pack\n")
+        for line in glsl_list.read_text().splitlines():
+            stage, path = line.split(" ", 1)
+            data = Path(path).read_bytes()
+            out.write(f"{stage} {Path(path).name} {len(data)}\n".encode() + data)
+    print(f"{pack}: {pack.stat().st_size / 2**20:.1f} MiB")
+    return [*objs, SHADERC / "ps5/libshaderc/libshaderc_combined.a"]
+
+
 def link(build: Path, objs: list[Path], with_clang: bool = True) -> Path:
     libs = sorted(str(p) for p in (CLANG / "ps5/lib").glob("lib*.a")
                   if p.name.startswith(("libclang", "libLLVM"))) if with_clang else []
@@ -145,13 +175,20 @@ def link(build: Path, objs: list[Path], with_clang: bool = True) -> Path:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--jobs-only", action="store_true")
-    parser.add_argument("--program", choices=("clang", "rlift"), default="clang",
-                        help="clang: the compile bench; rlift: the native generator on the console's ExeFS")
+    parser.add_argument("--program", choices=("clang", "rlift", "shaderc"), default="clang",
+                        help="clang: the compile bench; rlift: the native generator on the console's ExeFS; "
+                             "shaderc: GLSL to SPIR-V")
+    parser.add_argument("--list", type=Path, help="--program shaderc: the \"STAGE GLSL_PATH\" list to pack")
     args = parser.parse_args()
     if args.program == "rlift":
         build = title_files()
         folder = link(build, compile_rlift(build), with_clang=False)
         print(WORK / "rlift/args.txt")
+    elif args.program == "shaderc":
+        if not args.list:
+            parser.error("--program shaderc needs --list")
+        build = title_files()
+        folder = link(build, compile_shaderc(build, args.list), with_clang=False)
     else:
         print(write_jobs())
         if args.jobs_only:
