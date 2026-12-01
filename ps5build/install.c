@@ -292,6 +292,22 @@ int ps5build_game(const GameOptions *o, char *err, size_t errn) {
     snprintf(p, sizeof p, "%s/pitstop-game-dirs.txt", o->title_dir);
     snprintf(meta, sizeof meta, "%s\n", o->dump);
     if (!write_text(p, meta)) return snprintf(err, errn, "cannot write %s", p), 1;
+    // 0777 on everything installed, as an FTP upload and the receiver leave files (ps5_recv.c): with the 0666 a title
+    // writes, the console refused to start the built eboot.bin (CE-107750-0, 01/12/2026)
+    static const char *const installed[] = {"spirv.nup" PART, "eboot.bin" PART, "mkw.sym", "pitstop-game.id",
+                                            "pitstop-runtime.json", "pitstop-game-dirs.txt"};
+    for (size_t i = 0; i < sizeof installed / sizeof *installed; i++) {
+        snprintf(p, sizeof p, "%s/%s", o->title_dir, installed[i]);
+        chmod(p, 0777);
+    }
+    snprintf(p, sizeof p, "%s/title", o->kit);   // the seq_nodes tables copied above
+    DIR *sd = opendir(p);
+    while (sd && (e = readdir(sd)))
+        if (!strncmp(e->d_name, "seq_nodes", 9)) {
+            snprintf(q, sizeof q, "%s/%s", o->title_dir, e->d_name);
+            chmod(q, 0777);
+        }
+    if (sd) closedir(sd);
     snprintf(q, sizeof q, "%s/spirv.nup", o->title_dir);
     if (rename(spirv_part, q)) return snprintf(err, errn, "cannot rename %s", spirv_part), 1;
     snprintf(p, sizeof p, "%s/eboot.bin" PART, o->title_dir);
