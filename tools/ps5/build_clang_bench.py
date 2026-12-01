@@ -8,6 +8,8 @@ the timings to /data/clangprobe/bench/result.txt. The game's own title id is not
 How:
     uv run tools/ps5/build_clang_bench.py              title in build/ps5-clang/bench-title/dist/PPSA99194
     uv run tools/ps5/build_clang_bench.py --jobs-only  only bench/jobs.txt
+    uv run tools/ps5/build_clang_bench.py --program rlift   the same title running rlift (tools/ps5/rlift_title.c) on the
+                                                        console's ExeFS, args in bench-title/rlift/args.txt
 Needs build/ps5-stack (build_smoke.py's checkouts), build/ps5-clang (build_clang_ps5.py) and the probe sources in
 build/ps5-clang/probe (docs/ps5/on-console-build.md). The job list holds file names only, never game code.
 """
@@ -104,16 +106,38 @@ def compile_bench(build: Path) -> list[Path]:
     return [obj, stubs]
 
 
-def link(build: Path, objs: list[Path]) -> Path:
+# --program rlift: the native generator (rlift/) on the console's own ExeFS, the same test title (tools/ps5/rlift_title.c)
+RLIFT_ARGS = ["--exefs", "/data/homebrew/PPSA99193/exefs", "--out", "/data/clangprobe/rlift/out", "--guest-layout",
+              "ps5-high144", "--patches", "/data/clangprobe/rlift/patches.txt", "--jobs", "12", "--stack-mb", "16"]
+
+
+def compile_rlift(build: Path) -> list[Path]:
+    env = {"PS5_PAYLOAD_SDK": str(SDK), "PATH": "/usr/bin:/bin", "PS5_CLANG": shutil.which("clang") or "clang"}
+    sources = [p for p in sorted((ROOT / "rlift").glob("*.c")) if p.name not in ("main.c", "replay.c")]
+    sources += [ROOT / "tools/ps5/rlift_title.c", ROOT / "tools/ps5/clang_bench_stubs.c"]
+    objs = []
+    for src in sources:
+        obj = build / f"rlift_{src.stem}.o"
+        subprocess.run(["sh", str(VULKAN / "tooling/prospero-clang18"), "-std=gnu11", "-O2", "-fPIC",
+                        f"-I{ROOT / 'rlift'}", "-c", str(src), "-o", str(obj)], env=env, check=True)
+        objs.append(obj)
+    args = WORK / "rlift/args.txt"
+    args.parent.mkdir(parents=True, exist_ok=True)
+    args.write_text("\n".join(RLIFT_ARGS) + "\n")
+    return objs
+
+
+def link(build: Path, objs: list[Path], with_clang: bool = True) -> Path:
     libs = sorted(str(p) for p in (CLANG / "ps5/lib").glob("lib*.a")
-                  if p.name.startswith(("libclang", "libLLVM")))
+                  if p.name.startswith(("libclang", "libLLVM"))) if with_clang else []
     # The stubs' libc names also exist in the SDK's .so stubs, so lld would export them; ps5-native-tool refuses a
     # title that exports anything.
     names = re.findall(r"^\S[^(]*?\b(\w+)\(", (ROOT / "tools/ps5/clang_bench_stubs.c").read_text(), re.M)
     local = build / "stubs-local.map"
     local.write_text("{\n    local:\n" + "".join(f"        {n};\n" for n in names) + "};\n")
     subprocess.run(["bash", str(WORK / "ps5/tools/link-title.sh"), str(build), str(VULKAN), str(SDK),
-                    *map(str, objs), "--version-script", str(local), "--start-group", *libs, "--end-group"],
+                    *map(str, objs), "--version-script", str(local),
+                    *(["--start-group", *libs, "--end-group"] if libs else [])],
                    check=True)
     return WORK / "dist" / TITLE_ID
 
@@ -121,12 +145,19 @@ def link(build: Path, objs: list[Path]) -> Path:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--jobs-only", action="store_true")
+    parser.add_argument("--program", choices=("clang", "rlift"), default="clang",
+                        help="clang: the compile bench; rlift: the native generator on the console's ExeFS")
     args = parser.parse_args()
-    print(write_jobs())
-    if args.jobs_only:
-        return
-    build = title_files()
-    folder = link(build, compile_bench(build))
+    if args.program == "rlift":
+        build = title_files()
+        folder = link(build, compile_rlift(build), with_clang=False)
+        print(WORK / "rlift/args.txt")
+    else:
+        print(write_jobs())
+        if args.jobs_only:
+            return
+        build = title_files()
+        folder = link(build, compile_bench(build))
     eboot = folder / "eboot.bin"
     print(f"{eboot}: {eboot.stat().st_size / 2**20:.1f} MiB")
 

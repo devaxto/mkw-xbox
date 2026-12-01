@@ -1,5 +1,5 @@
 // `rlift gen`: C port of recomp/gen.py's main()/generate(): the whole output tree, emitted on worker threads.
-//   rlift gen --exefs DIR --out DIR [--guest-layout P] [--patches FILE] [--jobs N] [--modules a,b]
+//   rlift gen --exefs DIR --out DIR [--guest-layout P] [--patches FILE] [--jobs N] [--modules a,b] [--stack-mb N]
 // Writes what gen.py writes: layout.h/json, placement.json, patches.h, <mod>/<mod>_NNNN.c, <mod>/<mod>_table.c and
 // <mod>/manifest.json (timings differ run to run). Not ported yet: --limit, --chunk-* other than the defaults,
 // --reg-locals, --reg-loop-weight, --no-callee-saved-trust, --all-loop-barriers, --image, mods (stops if a mods
@@ -291,7 +291,7 @@ static void manifest(Mod *md, int table_written, long removed, double table_s) {
 
 int gen_main(int argc, char **argv) {
     const char *exefs = NULL, *out = NULL, *profile = "desktop", *patch_path = NULL, *only = NULL;
-    int jobs = (int)sysconf(_SC_NPROCESSORS_ONLN);
+    int jobs = (int)sysconf(_SC_NPROCESSORS_ONLN), stack_mb = 64;
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "--exefs") && i + 1 < argc) exefs = argv[++i];
         else if (!strcmp(argv[i], "--out") && i + 1 < argc) out = argv[++i];
@@ -299,6 +299,7 @@ int gen_main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--patches") && i + 1 < argc) patch_path = argv[++i];
         else if (!strcmp(argv[i], "--jobs") && i + 1 < argc) jobs = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--modules") && i + 1 < argc) only = argv[++i];
+        else if (!strcmp(argv[i], "--stack-mb") && i + 1 < argc) stack_mb = atoi(argv[++i]);
         else return fprintf(stderr, "rlift gen: unknown or unsupported argument %s\n", argv[i]), 2;
     }
     if (!exefs || !out) return fprintf(stderr, "rlift gen --exefs DIR --out DIR [--guest-layout P] [--patches F] [--jobs N]\n"), 2;
@@ -394,7 +395,8 @@ int gen_main(int argc, char **argv) {
     for (int i = 0; i < jobs; i++) {
         pthread_attr_t at;
         pthread_attr_init(&at);
-        pthread_attr_setstacksize(&at, 64u << 20);   // the jump-table and loop analyses recurse on big functions
+        // the jump-table and loop analyses recurse on big functions; 64 MiB by default, less in a PS5 title
+        pthread_attr_setstacksize(&at, (size_t)(stack_mb > 0 ? stack_mb : 64) << 20);
         pthread_create(&th[i], &at, worker, &pool);
         pthread_attr_destroy(&at);
     }

@@ -144,6 +144,17 @@ clang's frontend is linked into a game-free title and runs each compile in-proce
   `tools/ps5/clang_bench_stubs.c`, kept local by a version script because `ps5-native-tool` refuses a title
   that exports symbols.
 
+### rlift on the console (01/12/2026, `build_clang_bench.py --program rlift`)
+
+`rlift gen` ran in the test title on the console's own 1.8.0 ExeFS (12 threads). Every file it wrote is
+byte-identical to the PC's `recomp/gen.py` output (399 files; the four manifests differ only in their timings).
+It took 493 s, against 14 s on the PC, and almost all of it was waiting on disk:
+- the title wrote at about 1.5 MiB/s from the start, the per-process write limit
+- 12 workers spent 4,674 s for 490 s of wall time
+
+**So the build must not write the generated C:** `rlift` hands each chunk to the in-process clang as a memory buffer,
+and only the objects or the final `eboot.bin` reach the disk.
+
 ## Toolchain findings
 
 What it took to get clang and lld 21.1.8 running as PS5 payloads, and the traps along the way. Dates are when each

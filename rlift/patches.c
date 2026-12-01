@@ -35,10 +35,9 @@ int patches_load(PatchTable *t, const char *path, const ModuleSlot *mods, int nm
     memset(t, 0, sizeof *t);
     FILE *f = fopen(path, "r");
     if (!f) return snprintf(err, errlen, "%s: cannot open", path), -1;
-    char *line = NULL;
-    size_t cap = 0;
+    char line[8192];   // fgets, not getline: the PS5 title's libc headers do not declare getline
     int no = 0;
-    while (getline(&line, &cap, f) >= 0) {
+    while (fgets(line, sizeof line, f)) {
         no++;
         char *hash = strchr(line, '#');
         if (hash) *hash = 0;
@@ -129,7 +128,6 @@ int patches_load(PatchTable *t, const char *path, const ModuleSlot *mods, int nm
             return snprintf(err, errlen, "%s: cannot parse", where), -1;
         }
     }
-    free(line);
     fclose(f);
     const ModuleSlot *main_ = find_mod(mods, nmods, "main");
     if (!main_) return snprintf(err, errlen, "no main module"), -1;
