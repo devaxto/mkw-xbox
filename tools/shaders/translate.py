@@ -54,14 +54,21 @@ def init(spec: Path = SPEC, glslc: str = GLSLC, validate: bool = True) -> None:
 
 
 def translator_hash(spec: Path = SPEC) -> str:
-    """What a program's result depends on besides the program: the translator, the decoder and its specification.
+    """What a program's result depends on besides the program: the translator and selected decoder (including the specification for the oracle).
     A pass with the same hash and an unchanged program reuses <key>.done without decoding or translating (decoding
     was 33 ms a program, ~1 min a pass over 11 561 programs, 31/10/2026)."""
     h = hashlib.sha256()
     files = sorted((ROOT / "sm86/translate").rglob("*.py")) + sorted((ROOT / "sm86/decode").rglob("*.py"))
     for f in [*files, ROOT / "tools/shaders/extract.py", ROOT / "tools/shaders/translate.py"]:
         h.update(f.read_bytes())
-    h.update(f"{spec.stat().st_size} {spec.stat().st_mtime_ns}".encode())
+    backend = os.environ.get("SM86_DECODER", "hand")
+    h.update(backend.encode())
+    if backend == "spec":
+        h.update(f"{spec.stat().st_size} {spec.stat().st_mtime_ns}".encode())
+    else:
+        for f in sorted((ROOT / "sm86/native").glob("*")):
+            if f.suffix in (".c", ".h", ".py"):
+                h.update(f.read_bytes())
     h.update(str(os.environ.get("SM86_SPEC", "0") == "1").encode())  # glsl/core.py SPEC_ON
     return h.hexdigest()
 
@@ -203,7 +210,9 @@ def main() -> None:
     ap.add_argument("--dumped-only", action="store_true", help="with --dumped: only those programs")
     ap.add_argument("--full", action="store_true", help="compile every program, also those whose GLSL is unchanged")
     ap.add_argument("--dumped", type=Path, help="also the <key>.{ctl,code} a run dumped (MKW_SPIRV_DUMP)")
-    ap.add_argument("--spec", type=Path, default=SPEC, help="the SM86 spec (sm86/spec/spec.py)")
+    ap.add_argument("--decoder", choices=("hand", "spec"), default=os.environ.get("SM86_DECODER", "hand"),
+                    help="hand-written C decoder or local specification oracle")
+    ap.add_argument("--spec", type=Path, default=SPEC, help="local oracle specification (only with --decoder spec)")
     ap.add_argument("--glslc", default=GLSLC, help="the glslc to run (the player's setup ships its own)")
     ap.add_argument("--no-validate", action="store_true", help="no spirv-val: the player's setup ships none")
     ap.add_argument("--progress", action="store_true", help="a line 'progress <done> <total>' every 100 programs")
@@ -211,6 +220,7 @@ def main() -> None:
     # the specialization constants (5.4 s); one per processor ended in the job's OOM at 6.7 GB (01/11/2026).
     ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) // 2), help="parallel translations")
     args = ap.parse_args()
+    os.environ["SM86_DECODER"] = args.decoder
     args.out.mkdir(parents=True, exist_ok=True)
     with (args.shaders / "index.csv").open() as f:
         rows = [r for r in csv.DictReader(f) if not args.stage or r["stage"] == args.stage]
