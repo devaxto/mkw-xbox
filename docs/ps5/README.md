@@ -5,6 +5,8 @@ the Pit Stop overlay).
 
 | File | What it is |
 |---|---|
+| [installation.md](installation.md) | Installing Pit Stop on a PS5: the placeholder title, then building the game on the console (Build on this PS5) or on a PC |
+| [updating.md](updating.md) | Updating: a new Pit Stop release, a newer version of the game dump, moving the dump |
 | [ps5.md](ps5.md) | Mario Kart World: Pit Stop (PS5 port): architecture, memory, frame rate, profiling and release flow |
 | [on-console-build.md](on-console-build.md) | Building on the PS5 itself, for players without a PC: clang and lld running on the console, what broke and how it was fixed (the PlayStation ABI's empty-base alignment), and the plan for a builder app other recomps can reuse |
 | [multiplayer.md](multiplayer.md) | Split screen, local wireless over the LAN and over the internet (lobby, invite codes, relay): what the game does, the protocol, security, limits, settings, tests, what a lobby costs |
