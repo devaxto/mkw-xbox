@@ -90,13 +90,15 @@ where it stopped.
 3. **Native lifter.** Done for the builder's path (01/12/2026): `recomp/native`'s `rlift gen` writes output
    byte-identical to `recomp/gen.py`'s for 1.0.0 and 1.8.0, in 11-14 s instead of 56-66 s on the PC. Left: mods,
    spans, non-default options, and building `rlift` for the PS5.
-4. **Native shader translator.** The hand-written C decoder is in `sm86/native/`, with a ctypes adapter for the
-   Python translator. It reads no NVIDIA specification and can be compiled into the console's native translator.
-   `SM86_DECODER=spec` keeps the old local oracle for comparisons; `hand_decode_check.py` checks every distinct
-   instruction and program boundary, and `glsl_hash.py --decoder hand|spec --shaders DIR` checks GLSL and reflection
-   for each game version. The Python adapter builds its host library with `CC` under `build/sm86-native/`.
-   Next: port the translator itself, then cross-build glslang for the PS5. Also port the small steps: `.nup` reading,
-   `romfs.nup` and `spirv.nup` writing (`nup_reader.py`, `nup_writer.py`), and the link and sign.
+4. **Native shader translator.** The C11 library in `sm86/native/` now directly links the hand-written decoder
+   and translates code/control/optional `.c1` buffers to GLSL and reflection in memory. It has per-call state,
+   a pthread folder CLI and an explicit ahead-of-time build; no Python, NVIDIA files or compiler at run time.
+   Program/flow and instruction-area checks, then both core and driver output checks, match the Python reference
+   on all 11,561 programs from 1.0.0 and 11,604 from 1.8.0. `glsl_hash.py --native` compares final hashes;
+   `translate.py --native` sends C output through the existing shaderc path. All C files compile with the PS5
+   wrapper on the PC; title linking, heap measurements with shaderc, and execution belong to the next session.
+   The Python reference and its existing decoder adapter remain available. Small steps still needed: `.nup`
+   reading, `romfs.nup` and `spirv.nup` writing (`nup_reader.py`, `nup_writer.py`), and title wiring/link/sign.
 5. **The button.** "Build on this PS5" in the placeholder: pick the dump, then run check, lift, compile, link,
    shaders and install, with progress, cancel and resume (cached by input hash).
 6. **Generic recipes.** Write down what another recomp would provide (`recipe.json`, runtime archive, generators),
