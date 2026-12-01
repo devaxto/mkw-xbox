@@ -548,6 +548,7 @@ void vk_mem_relieve(uint64_t bytes, const char *what) {
     __atomic_add_fetch(&relieve_n, 1, __ATOMIC_RELAXED);
     vk_mem_governor(1);
     vk_texture_trim(bytes);
+    vk_texture_rt_recycle_drain();   // (MKW_RT_RECYCLE's kept targets)
     plat_once(&cmd_once, cmd_init, NULL);
     binds_before_flush();   // the flush below runs under cmd_lock, where it cannot issue them
     cmd_take();

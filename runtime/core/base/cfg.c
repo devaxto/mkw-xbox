@@ -443,6 +443,7 @@ static const CfgRow rows[] = {
     K("ROMFS_PATCHES"),
     K("RTSIG"),
     K("RTSTATS"),
+    K("RT_RECYCLE"),
     K("RUMBLE"),
     K("SCRATCH_RESERVE"),
     K("SCREEN_RAW"),
@@ -814,9 +815,12 @@ static const struct { const char *key, *value; } PS5[] = {
     // rt_pool), made up front, so their churn stays inside it: the Knockout Tour that ran out (ko-bo2, 01/12/2026) made
     // 1,885 render targets of 3072x3072x3 (fmt 0x32, 55.7 MiB each, one live) and 289-499 at each of four dynamic
     // resolutions of 0x25 / 0x35 / 0x3f (1862x1048 to 2560x1440, at most one live each), about 200 MiB live in all, and
-    // its first failures were three such targets (2560x1440 fmt 0x25). 320 MiB: the live set and one churner's overlap;
-    // upstream's sixteenth of the heap would be 504 MiB of the PS5's 8 GiB.
-    {"VK_RT_RESERVE", "320"},
+    // its first failures were three such targets (2560x1440 fmt 0x25); upstream's sixteenth of the heap is 504 MiB here.
+    {"VK_RT_RESERVE", "512"},
+    // A destroyed GPU-pool render target's image and memory kept for the next of its shape (vk_tex_image.c
+    // MKW_RT_RECYCLE): the same tour made each of its targets hundreds of times at dynamic resolutions (EglantinePS5's
+    // idea). The census of ko-memh (01/12/2026) counted 61-76 such targets of 305-524 MiB live, hence 512 for the reserve.
+    {"RT_RECYCLE", "1"},
     // The console's own controller: PlayStation icons rather than auto, which guesses from the pad's labels (Xbox when
     // it reports none), and the DualSense's vibration at 100 % (the table's 130 % suits PC pads; asked for by the user,
     // 24/11/2026). Both stay in Pit Stop > Controls.

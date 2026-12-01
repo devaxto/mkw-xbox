@@ -576,6 +576,7 @@ static VmaPool tex_pool;              // set once its blocks exist (tex_pool_mai
 static uint32_t tex_pool_type;
 static PlatThread *tex_pool_thread;
 static void rt_reserve_stop(void);   // below vma_image's reserve
+static void rt_recycle_stop(void);   // below: MKW_RT_RECYCLE's kept targets go, and none are kept after
 
 static void tex_pool_main(void *arg) {
     plat_thread_background();   // off the frame's fast cores (MKW_FAST_CORES)
@@ -638,6 +639,7 @@ void vk_tex_pool_stop(void) {
     }
     VmaPool pool = __atomic_exchange_n(&tex_pool, NULL, __ATOMIC_ACQ_REL);
     if (pool) vmaDestroyPool(vk_ctx()->vma, pool);
+    rt_recycle_stop();   // (before the reserve's pools: kept targets may live in them)
     rt_reserve_stop();
 }
 
@@ -733,6 +735,122 @@ static VkDeviceSize image_bytes(VkCtx *c, const VkImageCreateInfo *ci) {
 
 // RADV's GFX9 addrlib (Vega/Renoir and the rest of the pre-RDNA chips) raises SIGTRAP inside vkCreateImage when this
 // image carries COLOR_ATTACHMENT: the decision, free of Vulkan, is vk_tex_gfx9.c's.
+// MKW_RT_RECYCLE (default 0; 1 in the PS5 profile once measured): a GPU-only pool's render target in own memory, when
+// destroyed, keeps its image and memory for the next target of the same shape (RtShape, the whole VkImageCreateInfo)
+// instead of giving them back: they come to RR (vk_defer_call) once the GPU is done with them, as the destroy would have
+// freed them then. 1.8.0 changes its render resolution as it goes, making and dropping its targets at each size: a
+// Knockout Tour on the PS5 made 1,885 3072x3072x3 targets with one live, and 289-499 at each of four resolutions of
+// three formats, 61-76 such targets of 305-524 MiB live at a time (ko-bo2, ko-memh, 01/12/2026), each a new
+// allocation and a free of 10-56 MiB in memory that fragmented until a 4 MiB allocation found no room. The idea is
+// EglantinePS5's (GPL, ideas only): reuse the targets' memory across resolution changes. RR_MAX_BYTES at most; one
+// unused for RR_IDLE_MS goes, and all go when memory is short (vk_mem_relieve).
+#define RR_MAX 48
+#define RR_MAX_BYTES (256ull << 20)
+#define RR_IDLE_MS 5000
+typedef struct { RtShape s; VkImage img; VmaAllocation alloc; uint64_t bytes, at_ms; } RtRec;
+static struct {
+    PlatMutex lock;
+    RtRec r[RR_MAX];
+    int n;
+    uint64_t bytes, hits, misses, kept, dropped;
+} RR = {.lock = PLAT_MUTEX_INIT};
+
+int tex_rt_recycle_on(void) {
+    static int k = -1;
+    if (k < 0) {
+        k = rt_knob("RT_RECYCLE", "0");
+        if (k) rt_log("vk: render targets' images kept for the next of their shape (MKW_RT_RECYCLE%s)",
+                      k == 2 ? ", in the B blocks" : "");
+    }
+    return RT_KNOB_ON(k);
+}
+
+static void rt_shape_of(const VkImageCreateInfo *ci, RtShape *s) {
+    memset(s, 0, sizeof *s);
+    s->format = ci->format, s->type = ci->imageType, s->w = ci->extent.width, s->h = ci->extent.height;
+    s->d = ci->extent.depth, s->levels = ci->mipLevels, s->layers = ci->arrayLayers, s->usage = ci->usage;
+    s->flags = ci->flags, s->samples = ci->samples, s->tiling = ci->tiling;
+    for (const VkBaseInStructure *p = ci->pNext; p; p = p->pNext)
+        if (p->sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO) {
+            const VkImageFormatListCreateInfo *fl = (const VkImageFormatListCreateInfo *)p;
+            s->list2 = fl->viewFormatCount > 1 ? fl->pViewFormats[1] : VK_FORMAT_UNDEFINED;
+        }
+}
+
+static volatile int rr_stopped;
+// (vk_defer_call, cmd_lock held: the GPU is done with the image) into the list, or freed when it is full
+static void rt_recycle_put(void *arg) {
+    RtRec *x = arg;
+    VkCtx *c = vk_ctx();
+    plat_mutex_lock(&RR.lock);
+    int keep = c && !rr_stopped && RR.n < RR_MAX && RR.bytes + x->bytes <= RR_MAX_BYTES;
+    if (keep) x->at_ms = plat_now_ms(), RR.r[RR.n++] = *x, RR.bytes += x->bytes, RR.kept++;
+    plat_mutex_unlock(&RR.lock);
+    if (!keep && c) vmaDestroyImage(c->vma, x->img, x->alloc), RR.dropped++;
+    free(x);
+}
+
+void tex_rt_recycle_defer(Tex *e) {
+    RtRec *x = malloc(sizeof *x);
+    VkCtx *c = vk_ctx();
+    if (!x || !c) {
+        free(x);
+        vk_defer_image(e->pub.image, e->alloc);
+        return;
+    }
+    VmaAllocationInfo vi = {0};
+    vmaGetAllocationInfo(c->vma, e->alloc, &vi);
+    *x = (RtRec){e->rt_shape, e->pub.image, e->alloc, vi.size, 0};
+    vk_defer_call(rt_recycle_put, x);
+}
+
+// The kept ones RR_IDLE_MS old (all with all set) go; their bytes
+static uint64_t rt_recycle_sweep(int all) {
+    VkCtx *c = vk_ctx();
+    if (!c) return 0;
+    RtRec gone[RR_MAX];
+    int ng = 0;
+    uint64_t now = plat_now_ms(), freed = 0;
+    plat_mutex_lock(&RR.lock);
+    for (int i = 0; i < RR.n;)
+        if (all || now - RR.r[i].at_ms >= RR_IDLE_MS) gone[ng++] = RR.r[i], RR.bytes -= RR.r[i].bytes, RR.r[i] = RR.r[--RR.n];
+        else i++;
+    plat_mutex_unlock(&RR.lock);
+    for (int i = 0; i < ng; i++) vmaDestroyImage(c->vma, gone[i].img, gone[i].alloc), freed += gone[i].bytes;
+    return freed;
+}
+uint64_t tex_rt_recycle_drain(void) { return rt_recycle_sweep(1); }
+static void rt_recycle_stop(void) {
+    __atomic_store_n(&rr_stopped, 1, __ATOMIC_RELEASE);
+    rt_recycle_sweep(1);
+}
+uint64_t vk_texture_rt_recycle_drain(void) { return rt_recycle_sweep(1); }
+
+// One of shape s: its image (bound to its memory) and allocation; 0 none
+static int rt_recycle_take(const RtShape *s, VkImage *img, VmaAllocation *alloc) {
+    static uint64_t sweep_at, log_at;
+    uint64_t now = plat_now_ms();
+    if (now - sweep_at >= 1000) sweep_at = now, rt_recycle_sweep(0);
+    int got = 0;
+    plat_mutex_lock(&RR.lock);
+    for (int i = 0; i < RR.n; i++)
+        if (!memcmp(&RR.r[i].s, s, sizeof *s)) {
+            *img = RR.r[i].img, *alloc = RR.r[i].alloc, RR.bytes -= RR.r[i].bytes, RR.r[i] = RR.r[--RR.n], got = 1;
+            break;
+        }
+    if (got) RR.hits++;
+    else RR.misses++;
+    if ((rt_trace & RT_TRACE_PERF) && now - log_at >= 10000) {
+        log_at = now;
+        rt_log("perf: render target recycling: %llu made from kept ones, %llu made new, %llu kept, %llu freed (list "
+               "full), %d kept now %.0f MiB (MKW_RT_RECYCLE)", (unsigned long long)RR.hits,
+               (unsigned long long)RR.misses, (unsigned long long)RR.kept, (unsigned long long)RR.dropped, RR.n,
+               RR.bytes / 1048576.0);
+    }
+    plat_mutex_unlock(&RR.lock);
+    return got;
+}
+
 static int gfx9_no_block_ca(const VkImageCreateInfo *bc, uint32_t bw, uint32_t bh) {
     VkCtx *c = vk_ctx();
     return vk_tex_gfx9_skip_block_ca(vk_caps.driver_id == VK_DRIVER_ID_MESA_RADV, c->props.vendorID,
@@ -938,7 +1056,10 @@ Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
         VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
         tl_rt = nvn_gpu_only(k->addr) &&
                 (ci.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT));
-        VkResult r = vma_image(c, &ci, &ai, &img, &e->alloc);
+        int rec = tl_rt && !tex_pf_thread && tex_rt_recycle_on();
+        if (rec) rt_shape_of(&ci, &e->rt_shape), e->rt_rec = 1;
+        VkResult r = rec && rt_recycle_take(&e->rt_shape, &img, &e->alloc) ? VK_SUCCESS
+                                                                        : vma_image(c, &ci, &ai, &img, &e->alloc);
         uint64_t vram_used = 0, vram_budget = 0;
         int vram_exact = 0;
         // the probe image only when its size is used, out of memory (MKW_TEX_MAKE_FAST; before, every new texture made

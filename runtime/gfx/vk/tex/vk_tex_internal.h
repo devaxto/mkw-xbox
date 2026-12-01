@@ -17,6 +17,17 @@ typedef struct {
     uint8_t has_layout, layout[8], pad[7];
 } TexKey;
 
+// MKW_RT_RECYCLE (vk_tex_image.c): what makes two images interchangeable, from their VkImageCreateInfo
+typedef struct {
+    VkFormat format, list2;   // list2: the second view format of a VkImageFormatListCreateInfo in pNext, 0 none
+    VkImageType type;
+    uint32_t w, h, d, levels, layers;
+    VkImageUsageFlags usage;
+    VkImageCreateFlags flags;
+    VkSampleCountFlagBits samples;
+    VkImageTiling tiling;
+} RtShape;
+
 typedef struct Tex {
     VkTexImage pub;               // first: vk_texture_get hands out &pub
     TexKey key;
@@ -60,6 +71,8 @@ typedef struct Tex {
     uint16_t pin;                 // held by a caller inside an upload or texel copy (tex_pin): eviction and the release
                                   // sweeps skip it, since staging that runs short trims textures on this same thread
                                   // (the lock is recursive) and the caller goes on using the entry afterwards
+    uint8_t rt_rec;               // MKW_RT_RECYCLE: a GPU-only pool's render target in own memory; rt_shape made it
+    RtShape rt_shape;
     uint8_t arm_pending;          // MKW_ARM_DEFER: uploaded with its pages not armed yet; checked by hash meanwhile
     uint8_t cpu_newer;            // GPU-owned and mirrored: a WriteTexels reached the storage but not the image (no
                                   // staging), so the storage is the newer content (make_fresh takes it back)
@@ -245,6 +258,11 @@ void make_fresh(Tex *e);
 // MKW_ASTC_BC1_ALPHA: ASTC bytes going into a BC1 image checked for alpha below 1 (vk_tex_image.c)
 void vk_astc_bc1_alpha_note(uint64_t addr, const uint8_t *src, size_t size, uint32_t bw, uint32_t bh, const char *path);
 void make_fresh_snap(Tex *e);
+// MKW_RT_RECYCLE (vk_tex_image.c): a destroyed render target's image and memory, kept once the GPU is done with them
+// (destroy_tex), for the next one of the same shape
+int tex_rt_recycle_on(void);
+void tex_rt_recycle_defer(Tex *e);
+uint64_t tex_rt_recycle_drain(void);   // memory short: the kept ones go; their bytes
 // The storage hash the ASTC alpha check (MKW_ALPHA_CACHE) just took on this thread, handed to the first upload's
 // MKW_ARM_DEFER hash of the same bytes (one XXH3 pass a new texture less): tex_hash_note stores it, tex_hash_take
 // returns it once when (p, n) match and hashes otherwise. (vk_tex_image.c)
