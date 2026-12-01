@@ -174,6 +174,10 @@ Vulkan 1.3 and `-O` and hashes the SPIR-V.
 - The GLSL goes to the console as one pack file: 456 MiB over FTP took 52 s. The title reads one program at a time
   from it, since its heap is 1 GiB.
 - The title needed one more libc stub, `pathconf` (libc++ imports it).
+- One early PC run of the check died once with glibc's "free(): invalid next size" after ~2 minutes. It never came
+  back: every later run was clean, including one of shaderc built with AddressSanitizer (all 11,587 programs, 12
+  threads on one compiler, no report, same SPIR-V). That early run used a first version of the check program, which
+  is the likelier culprit than shaderc.
 
 ## Toolchain findings
 
