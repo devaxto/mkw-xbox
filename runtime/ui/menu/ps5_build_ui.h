@@ -19,7 +19,7 @@ void ps5_build_open(void);
 // Draws the builder's screens inside the placeholder's card (ImGui, width of the card's content).
 void ps5_build_draw(float scale);
 // One frame of input: pressed = buttons newly down (1 << PAD_*), held = buttons down, confirm/back the face buttons
-// of this layout. Returns 1 when the player asked to leave the title (after a finished build).
+// (east_confirm is ignored: the DualSense labels decide). Returns 1 when the player asked to leave the title (after a finished build).
 int ps5_build_input(uint32_t pressed, uint32_t held, int32_t ly, int east_confirm);
 
 #ifdef __cplusplus

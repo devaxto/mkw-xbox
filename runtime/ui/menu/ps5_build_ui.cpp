@@ -14,6 +14,7 @@
 #include "ui/menu/ps5_build_ui.h"
 
 #include <dirent.h>
+#include <errno.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -116,6 +117,7 @@ void list(const std::string &path) {
         return;
     }
     DIR *d = opendir(path.c_str());
+    if (!d) fprintf(stderr, "ps5_build_ui: cannot open %s: %s\n", path.c_str(), strerror(errno));
     if (d) {
         struct dirent *de;
         while ((de = readdir(d))) {
@@ -336,7 +338,10 @@ extern "C" void ps5_build_draw(float scale) {
 }
 
 extern "C" int ps5_build_input(uint32_t pressed, uint32_t held, int32_t ly, int east_confirm) {
-    const uint32_t ok = 1u << (east_confirm ? PAD_EAST : PAD_SOUTH), back = 1u << (east_confirm ? PAD_SOUTH : PAD_EAST);
+    // By the DualSense's labels, Cross confirms and Circle goes back, as the screens say: the runtime's layout follows
+    // the Switch game's (A east on a Nintendo layout), which put "open" on Circle (01/12/2026, first try on the console)
+    (void)east_confirm;
+    const uint32_t ok = 1u << PAD_SOUTH, back = 1u << PAD_EAST;
     switch (g.state) {
     case OFF:
         return 0;
@@ -368,8 +373,13 @@ extern "C" int ps5_build_input(uint32_t pressed, uint32_t held, int32_t ly, int 
                     if (from == (g.path.empty() ? g.entries[i].name : g.path + "/" + g.entries[i].name))
                         g.sel = (int)i, g.moved = 1;
             }
-        } else if ((pressed & (1u << PAD_WEST)) && g.here)
+        } else if ((pressed & (1u << PAD_WEST)) && g.here) {
+            // what statvfs says where the files go (the title folder) and on /data behind it: a title may see its own
+            // folder's limit rather than the drive's (16.0 GB on the first try, 01/12/2026)
+            fprintf(stderr, "ps5_build_ui: free space: %s %.1f GB, /data %.1f GB\n", g.root,
+                    free_bytes(g.root) / 1073741824.0, free_bytes("/data") / 1073741824.0);
             g.state = CONFIRM;
+        }
         return 0;
     }
     case CONFIRM:
