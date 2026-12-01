@@ -221,7 +221,8 @@ static void *compiler(void *arg) {
         long done = b->compiled, total = b->closed ? b->nc : b->planned ? b->planned : -1;
         pthread_mutex_unlock(&b->lock);
         if (b->progress) b->progress(b->log_ctx, "Compiling the game code", done, total);
-        if (o && done % 25 == 0) say(b->log, b->log_ctx, "compiled %ld chunks, %.0f s", done, now() - b->t0);
+        // the count as a line only without a progress display (the PC command): a screen shows it in its bar
+        if (o && done % 25 == 0 && !b->progress) say(b->log, b->log_ctx, "compiled %ld chunks, %.0f s", done, now() - b->t0);
         free(diag);
         free(path);
     }

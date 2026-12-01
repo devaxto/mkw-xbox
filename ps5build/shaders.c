@@ -138,7 +138,8 @@ static void *worker(void *arg) {
         w->failed += !spv;
         size_t done = w->done;
         pthread_mutex_unlock(&w->lock);
-        if (done % 1000 == 0) say(w->log, w->log_ctx, "shaders: %zu of %zu, %.0f s", done, w->set->n, now() - w->t0);
+        if (done % 1000 == 0 && !w->progress)   // a screen shows the count in its bar
+            say(w->log, w->log_ctx, "shaders: %zu of %zu, %.0f s", done, w->set->n, now() - w->t0);
         if (w->progress && done % 25 == 0) w->progress(w->log_ctx, "Translating the shaders", (long)done, (long)w->set->n);
     }
 }
