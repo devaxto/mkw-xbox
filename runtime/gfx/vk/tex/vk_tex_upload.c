@@ -535,6 +535,7 @@ static int upload_bands(Tex *e, uint32_t partial_since, int bw, int bh, int bpb,
         }
     }
     n_reuploads++, perf_count(PERF_CNT_TEX_REUP);
+    perf_ledger(PERF_LG_UPLOAD, dt);
     ru_n++, ru_bytes += up_bytes, ru_ns += dt;
     uint64_t full_raw = (uint64_t)rb * rows;
     if (full_raw > up_bytes) ru_skip_sub += nb - nd, ru_skip_bytes += full_raw - up_bytes;
@@ -559,8 +560,8 @@ static int upload(Tex *e, uint32_t partial_since) {
     int bw, bh, bpb = nvn_fmt_bpb(d->format, &bw, &bh);
     if (!bpb || !t->mem) return 1;
     uint64_t p0 = perf_begin(), u0 = kern_now_ns();
-    uint64_t ph[UPH_N] = {0}, pt = u0;   // phase times (MKW_TRACE=perf)
-#define UP_PHASE(i) do { uint64_t now_ = kern_now_ns(); ph[i] += now_ - pt; pt = now_; } while (0)
+    uint64_t ph[UPH_N] = {0}, ph_t = u0;   // phase times (MKW_TRACE=perf)
+#define UP_PHASE(i) do { uint64_t now_ = kern_now_ns(); ph[i] += now_ - ph_t; ph_t = now_; } while (0)
     int linear = nvn_tex_is_linear(d), is3d = d->target == NVN_TEXTURE_TARGET_3D, one_d = e->pub.type == VK_IMAGE_TYPE_1D;
     uint32_t levels = linear ? 1 : e->pub.levels, layers = linear ? 1 : e->pub.layers;
     int astc = e->f.astc_bw != 0, rgb = e->f.expand_rgb;
@@ -712,11 +713,13 @@ static int upload(Tex *e, uint32_t partial_since) {
     }
     uint8_t *rmap = acheck ? vk_staging(decoded, &rbuf, &ralloc) : NULL;
     uint32_t nc = 0, bi = 0;
+    uint64_t raw_all = 0;
     for (uint32_t i = 0; i < nd; i++) {
         uint32_t lv = rg[i].imageSubresource.mipLevel, ly = rg[i].imageSubresource.baseArrayLayer;
         uint32_t w = rg[i].imageExtent.width, h = rg[i].imageExtent.height, sl = rg[i].imageExtent.depth;
         uint32_t rb = (w + bw - 1) / bw * (uint32_t)bpb, rows = (h + bh - 1) / bh;
         size_t raw = (size_t)rb * rows * sl;
+        raw_all += raw;
         uint8_t *dst = stg + rg[i].bufferOffset;
         if (agpu && ar[i].bl_size) {
             uint64_t base = (uint64_t)ly * t->L.layer_size + nvn_tex_level_offset(d, lv + drop);
@@ -763,6 +766,11 @@ static int upload(Tex *e, uint32_t partial_since) {
             nc++;
         }
         free(tmp);
+    }
+    if (vk_pool_diag_on()) {   // MKW_MEM_POOL_LABELS: read from a CPU_NO_ACCESS pool's game pages?
+        const pool_t *p = nvn_pool_find(e->pub.addr, 1);
+        if (p) vk_pool_diag_note(p->flags, 1, raw_all);
+        if (p && astc) vk_pool_diag_note(p->flags, 3, raw_all);
     }
     UP_PHASE(UPH_DESWIZZLE);
     uint8_t *raw_copy = acheck || bcheck ? malloc(total) : NULL;
@@ -814,6 +822,7 @@ static int upload(Tex *e, uint32_t partial_since) {
 counted:;
 #undef UP_PHASE
     uint64_t dt = kern_now_ns() - u0;
+    perf_ledger(PERF_LG_UPLOAD, dt);
     if (rt_trace & RT_TRACE_PERF) {
         up_ph_n++;
         for (int i = 0; i < UPH_N; i++) up_ph_ns[i] += ph[i];
@@ -1334,11 +1343,68 @@ static int watch_span(const Tex *e, uint64_t *lo, uint64_t *hi) {
 }
 
 // vk_mem_changed over the watch pages wholly inside e's storage (all of its pages when it fills none): a neighbour that
-// shares the first or last page does not count as a write to e.
+// shares the first or last page does not count as a write to e. Storage that fills no page is judged by its bytes
+// instead (rewritten_since_gpu).
 int storage_rewritten(const Tex *e, uint32_t since, uint32_t *now) {
     uint64_t lo, hi;
     if (!watch_span(e, &lo, &hi)) lo = e->pub.addr, hi = e->pub.addr + e->t.L.size;
     return vk_mem_changed(lo, hi - lo, since, now);
+}
+
+// Storage that fills no whole page (1.8.0: a 16x1 R16F pitch target, 128 bytes, two of them rendered on alternate
+// frames) shares its page with other data, and the page's write watch cannot tell a write to the texture from a write
+// to its neighbours: any CPU write on that page counted as a rewrite of the storage, and the GPU's texels were never
+// written back. In three Grand Prix races (drop2, RX 6700 XT, 21/11/2026) the page alone dropped 36 864 renders of two
+// such textures, ~0.6 a frame, and in every one the texture's own bytes were still those of the GPU write. For such
+// storage the bytes are kept at the GPU write and compared instead.
+// The page is the write watch's (watch_span), not 4 KiB: on the PS5 it is 16 KiB, and the booth Yoshi's bone keys on
+// Mario Bros. Circuit (1.8.0, a 10x184 RGBA16F pitch texture, 0x5c00 bytes from 4 KiB into a 16 KiB page, rendered once
+// at the course's load and read by the CPU pose sampler main+0x42bea0 ever after) fill no 16 KiB page. The game's writes
+// to its neighbours on those pages dropped the render in about 6 races of 7: the sampler then read the bytes the
+// memory's previous pool left, and the Yoshi's palette exploded (cyan, white and black flashes, giant triangles; texdiag
+// wwv1 skipped, wwv2 written back, 27/11/2026). Up to two watch pages are kept: 8 KiB with 4 KiB pages, as before, and
+// 32 KiB on the PS5, copied once per GPU write of such a texture.
+static int fills_no_page(const Tex *e) {
+    uint64_t lo, hi;
+    return !watch_span(e, &lo, &hi) && e->t.L.size <= 2 * (uint64_t)plat_mem_watch_page();
+}
+
+// MKW_TEX_WB_BYTES (default 1; 0: the page decides, as before 21/11/2026; --probe-vkexec's pitch page part fails then)
+static int wb_bytes(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *c = cfg_get("MKW_TEX_WB_BYTES");
+        on = !c || !*c || atoi(c) != 0;
+    }
+    return on;
+}
+
+void gpu_base_note(Tex *e) {
+    if (!fills_no_page(e)) return;   // (L.size is fixed for the entry: the buffer is sized once)
+    if (!e->gpu_base && !(e->gpu_base = malloc(e->t.L.size))) rt_fatal("vk: out of memory for a texture's storage copy");
+    mem_copy_out(e->gpu_base, e->pub.addr, e->t.L.size);
+}
+
+int gpu_base_kept(const Tex *e) {
+    if (!fills_no_page(e) || !e->gpu_base) return -1;
+    uint8_t now[0x1000];
+    for (uint64_t at = 0; at < e->t.L.size; at += sizeof now) {
+        size_t n = e->t.L.size - at < sizeof now ? (size_t)(e->t.L.size - at) : sizeof now;
+        mem_copy_out(now, e->pub.addr + at, n);
+        if (memcmp(now, (const uint8_t *)e->gpu_base + at, n)) return 0;
+    }
+    return 1;
+}
+
+int rewritten_since_gpu(const Tex *e) {
+    uint32_t now;
+    if (storage_rewritten(e, e->gpu_gen, &now) != 1) return 0;
+    if (!wb_bytes() || gpu_base_kept(e) != 1) return 1;
+    static volatile int32_t n_kept;
+    log_limited(&n_kept, "texture %#llx %ux%u format %#x (%llu bytes, its page shared): a neighbour was written, its own "
+                "bytes were not, so the GPU render goes back (MKW_TEX_WB_BYTES)", (unsigned long long)e->pub.addr,
+                e->t.d.width, e->t.d.height, e->t.d.format, (unsigned long long)e->t.L.size);
+    return 0;
 }
 
 // Without a write watch (vk_mem_changed -1: a kernel without userfaultfd, as the Odin 2's SteamOS ARM 7.2) every check
@@ -1388,7 +1454,8 @@ int tex_has_gpu_content(const Tex *e) {
     if (!e->pub.gpu_owned) return 0;
     if (!e->pub.mirrored) return 1;
     uint32_t now;
-    return e->gpu_dirty && !storage_rewritten(e, e->gpu_gen, &now);
+    (void)now;
+    return e->gpu_dirty && !rewritten_since_gpu(e);   // a neighbour on a shared page is not a rewrite (#740)
 }
 
 void gpu_baseline(Tex *e) {
@@ -1427,6 +1494,94 @@ static int cpu_took_back(Tex *e) {
     return 1;
 }
 
+// MKW_REUP_SAME (default 0; "ab": in the B blocks): a written texture (write-watch generation newer than its last
+// upload) whose bytes hash as they did just before its last upload is not uploaded again: the image already holds
+// them. A 1.8.0 race re-uploads ~195 textures (~36 MiB, ~11 ms of the replay's time) per 60 frames, the uploads' share
+// of the replay thread that makes the game's fence wait late (hitch1, 25/11/2026). Only for a write-watched change:
+// not a deferred upload (the image is older), a take-back from the GPU (the image holds the GPU's render) or an image
+// the last hash does not belong to (rhash_nup). The hash is taken before the upload, so a write made during it leaves
+// the hash older than the image and the next check uploads again.
+// MKW_REUP_CENSUS=1 (diagnosis): every 1,800 frames, the re-uploaded textures by bytes, and how many had the bytes of
+// their last upload.
+static int reup_mode = -1, reup_census;
+static uint64_t reup_skipped, reup_skipped_bytes;   // tex_lock
+
+typedef struct { uint64_t addr, bytes, same_bytes; uint32_t w, h, fmt, n, same, written, untracked, pending, took, unknown; } RuCen;
+enum { RUC_N = 2048 };
+static RuCen ruc[RUC_N];
+static uint64_t ruc_frame;
+
+static int ruc_cmp(const void *a, const void *b) {
+    uint64_t x = ((const RuCen *)a)->bytes, y = ((const RuCen *)b)->bytes;
+    return x < y ? 1 : x > y ? -1 : 0;
+}
+
+static void ruc_log(uint64_t fr) {
+    uint64_t n = 0, same = 0, bytes = 0, sbytes = 0;
+    int k = 0;
+    for (int i = 0; i < RUC_N; i++)
+        if (ruc[i].n) n += ruc[i].n, same += ruc[i].same, bytes += ruc[i].bytes, sbytes += ruc[i].same_bytes, ruc[k++] = ruc[i];
+    qsort(ruc, (size_t)k, sizeof *ruc, ruc_cmp);
+    rt_log("vk: re-upload census frames %llu-%llu: %llu re-uploads of %d textures, %.1f MiB; %llu (%.1f MiB) had the bytes "
+           "of their last upload; skipped %llu (%.1f MiB) (MKW_REUP_SAME)", (unsigned long long)ruc_frame,
+           (unsigned long long)fr, (unsigned long long)n, k, bytes / 1048576.0, (unsigned long long)same,
+           sbytes / 1048576.0, (unsigned long long)reup_skipped, reup_skipped_bytes / 1048576.0);
+    for (int i = 0; i < k && i < 16; i++)
+        rt_log("vk:   %#llx %ux%u fmt %#x: %u re-uploads %.1f MiB, same bytes %u; by write %u, untracked %u, deferred %u, "
+               "taken back %u, hash unknown %u", (unsigned long long)ruc[i].addr, ruc[i].w, ruc[i].h, ruc[i].fmt, ruc[i].n,
+               ruc[i].bytes / 1048576.0, ruc[i].same, ruc[i].written, ruc[i].untracked, ruc[i].pending, ruc[i].took,
+               ruc[i].unknown);
+    memset(ruc, 0, sizeof ruc);
+    ruc_frame = fr, reup_skipped = reup_skipped_bytes = 0;
+}
+
+static void ruc_note(const Tex *e, int ch, int took, int valid, int same) {
+    uint64_t fr = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+    if (!ruc_frame) ruc_frame = fr;
+    if (fr >= ruc_frame + 1800) ruc_log(fr);
+    uint64_t a = e->pub.addr;
+    uint32_t i = (uint32_t)((a >> 8) * 0x9E3779B97F4A7C15ull >> 53) & (RUC_N - 1);
+    for (int p = 0; p < RUC_N && ruc[i].n && ruc[i].addr != a; p++) i = (i + 1) & (RUC_N - 1);
+    RuCen *r = &ruc[i];
+    if (r->n && r->addr != a) return;   // full
+    r->addr = a, r->w = e->t.d.width, r->h = e->t.d.height, r->fmt = (uint32_t)e->t.d.format;
+    r->n++, r->bytes += e->t.L.size;
+    if (same) r->same++, r->same_bytes += e->t.L.size;
+    if (e->up_pending) r->pending++;
+    else if (took) r->took++;
+    else if (ch < 0) r->untracked++;
+    else r->written++;
+    if (!valid) r->unknown++;
+}
+
+// Before an upload of e (uploaded or not): 1 when it can be left out (MKW_REUP_SAME). *h gets the storage's hash when
+// one was taken (*hv), for reup_after.
+static int reup_skip(Tex *e, int ch, int took, uint64_t *h, int *hv) {
+    if (reup_mode < 0) {
+        reup_mode = rt_knob("REUP_SAME", "0");
+        reup_census = rt_knob("REUP_CENSUS", "0") != 0;
+        if (reup_mode || reup_census)
+            rt_log("vk: re-uploads of unchanged bytes %s%s (MKW_REUP_SAME, MKW_REUP_CENSUS)",
+                   reup_mode == 2 ? "left out in the B blocks" : reup_mode ? "left out" : "counted",
+                   reup_census ? ", census every 1800 frames" : "");
+    }
+    *hv = 0;
+    int on = RT_KNOB_ON(reup_mode);
+    if ((!on && !reup_census) || !e->t.mem || !e->t.L.size) return 0;
+    *h = vk_texpre_hash(e->t.mem, e->t.L.size), *hv = 1;
+    if (!e->uploaded) return 0;
+    int valid = e->n_up && e->rhash_nup == e->n_up;
+    int same = valid && *h == e->rhash;
+    if (reup_census) ruc_note(e, ch, took, valid, same);
+    if (!on || !same || ch != 1 || e->up_pending || took) return 0;
+    reup_skipped++, reup_skipped_bytes += e->t.L.size;
+    return 1;
+}
+
+static void reup_after(Tex *e, uint32_t nup_before, uint64_t h, int hv) {
+    if (hv && e->n_up != nup_before) e->rhash = h, e->rhash_nup = e->n_up;
+}
+
 // A mirrored texture is uploaded on first use and again when its storage pages carry a newer write generation.
 // seen first: staging that runs short trims textures idle by it on this same thread (vk_texture_trim, recursive
 // lock), and the caller goes on using e; the pin keeps it for the rest of the upload.
@@ -1437,10 +1592,15 @@ void make_fresh(Tex *e) {
     if (e->pub.gpu_owned) return;
     tex_pin(e);
     uint64_t size = e->t.L.size;
+    uint64_t h = 0;
+    int hv = 0;
+    uint32_t nup = e->n_up;
     if (!e->uploaded) {
         vk_mem_changed(e->pub.addr, size, 0, &e->wgen);   // resets the write bits before the storage is read
         note_storage(e);
+        reup_skip(e, 0, 0, &h, &hv);   // (the hash only)
         upload(e, 0);
+        reup_after(e, nup, h, hv);
     } else {
         uint32_t now, prev_wgen = e->wgen;
         int ch = vk_mem_changed(e->pub.addr, size, prev_wgen, &now);
@@ -1449,8 +1609,9 @@ void make_fresh(Tex *e) {
         // 1 written, -1 not tracked (the storage's hash decides, unless the CPU just took it back): upload again; a
         // deferred one too
         if (ch < 0 && e->t.mem && !e->up_pending && !took && same_storage(e)) {
-        } else if (ch || e->up_pending || took) {
+        } else if ((ch || e->up_pending || took) && !reup_skip(e, ch, took, &h, &hv)) {
             upload(e, ch == 1 && !e->up_pending && !took ? prev_wgen : 0);
+            reup_after(e, nup, h, hv);
         }
     }
     tex_unpin(e);
@@ -1462,6 +1623,18 @@ void make_fresh(Tex *e) {
 // MKW_TRACE=perf: what the checks spend (vk_exec_par.c precheck's split): the snapshot answer, and the uploads.
 uint64_t vk_pc_snap_ns, vk_pc_up_n, vk_pc_up_ns;
 
+// MKW_SNAP_SCOPED (vk_mem_gen.c vk_mem_changed_scoped; default 0, 1 in the PS5 profile; "ab"): on now.
+int tex_snap_scoped(void) {
+    static int scoped = -1;
+    if (scoped < 0) {
+        int m = rt_knob("SNAP_SCOPED", "0");
+        if (m) rt_log("vk: texture checks peek their own span, no 2 MiB snapshot%s (MKW_SNAP_SCOPED)",
+                      m == 2 ? " in the B blocks" : "");
+        scoped = m;
+    }
+    return scoped && RT_KNOB_ON(scoped);
+}
+
 void make_fresh_snap(Tex *e) {
     e->seen = submit_epoch;   // as make_fresh
     if (!e->pub.mirrored) return;
@@ -1471,21 +1644,31 @@ void make_fresh_snap(Tex *e) {
     n_checks++;
     int perf = (rt_trace & RT_TRACE_PERF) != 0;
     uint64_t t0 = perf ? kern_now_ns() : 0;
-    int ch = vk_mem_changed_snap(e->pub.addr, e->t.L.size, prev_wgen, submit_epoch, &now);
+    int ch = tex_snap_scoped() ? vk_mem_changed_scoped(e->pub.addr, e->t.L.size, prev_wgen, &now)
+                               : vk_mem_changed_snap(e->pub.addr, e->t.L.size, prev_wgen, submit_epoch, &now);
     uint64_t t1 = perf ? kern_now_ns() : 0;
     if (perf) __atomic_add_fetch(&vk_pc_snap_ns, t1 - t0, __ATOMIC_RELAXED);
     e->wgen = now;
+    if (e->uploaded && !ch && !e->up_pending && !took) {
+        e->last_ch = 0;
+        return;   // clean fast path: skip tex_pin/unpin
+    }
     tex_pin(e);
-    int up = 0;
+    int up = 0, hv = 0;
+    uint64_t h = 0;
+    uint32_t nup = e->n_up;
     if (!e->uploaded) {
         note_storage(e);
+        reup_skip(e, 0, 0, &h, &hv);   // (the hash only)
         upload(e, 0), up = 1;
+        reup_after(e, nup, h, hv);
     } else {
         e->last_ch = ch;
         // not tracked (-1): the storage's hash decides, unless the CPU just took the texture back from the GPU
         if (ch < 0 && e->t.mem && !e->up_pending && !took && same_storage(e)) {
-        } else if (ch || e->up_pending || took) {
+        } else if ((ch || e->up_pending || took) && !reup_skip(e, ch, took, &h, &hv)) {
             upload(e, ch == 1 && !e->up_pending && !took ? prev_wgen : 0), up = 1;
+            reup_after(e, nup, h, hv);
         }
     }
     if (perf && up)

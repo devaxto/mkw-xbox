@@ -103,8 +103,30 @@ static Tex *slot_resolve(TexSlot *s, view_t *view, int *has_view) {
     return e;
 }
 
-void vk_texture_lock(void) { lock(); }
+void vk_texture_lock(void) {
+    lock();
+    if (rt_trace & RT_TRACE_PERF) tl_site((uint64_t)(uintptr_t)__builtin_return_address(0));
+}
 void vk_texture_unlock(void) { unlock(); }
+// A long holder's pause (vk_exec_par.c precheck, MKW_PRECHECK_YIELD_TIME): the lock goes to a waiter, if there is one,
+// before this thread takes it again. A plain unlock and lock keeps it: a sleeping waiter wakes in ~15-20 us (PS5,
+// 20/11/2026) and the lock is not fair, so the holder takes it back first. Here the holder waits up to 200 us for the
+// count of waiters to drop (a waiter leaves the count once it holds the lock), then queues for it like any thread.
+// Returns 1 when a waiter took it meanwhile. The caller holds the lock once (it is recursive).
+int vk_texture_yield(void) {
+    int w = __atomic_load_n(&tex_waiters, __ATOMIC_ACQUIRE);
+    unlock();
+    int handed = 0;
+    if (w > 0) {
+        uint64_t t0 = plat_now_ns();
+        do {
+            for (int i = 0; i < 16; i++) plat_pause();
+            if (__atomic_load_n(&tex_waiters, __ATOMIC_ACQUIRE) < w) { handed = 1; break; }
+        } while (plat_now_ns() - t0 < 200000ull);
+    }
+    vk_texture_lock();
+    return handed;
+}
 uint32_t vk_texture_slots_gen(void) { return slots_gen; }
 
 uint64_t vk_texture_slot_token(int id) {
@@ -169,6 +191,14 @@ static void late_note(int id, const TexSlot *s) {
 
 static const VkTexImage *by_id(int id, view_t *view, int *has_view, int sampled);
 
+// MKW_TRACE=perf: slots resolved again under tex_lock, and of them those that made a new entry (entry_of), read and
+// reset by vk_texture_resolve_stats (vk_exec_par.c precheck's slow-pass line)
+static uint64_t rs_n, rs_ns, rs_new, rs_new_ns;
+void vk_texture_resolve_stats(uint64_t *n, uint64_t *ns, uint64_t *made, uint64_t *made_ns) {
+    *n = rs_n, *ns = rs_ns, *made = rs_new, *made_ns = rs_new_ns;
+    rs_n = rs_ns = rs_new = rs_new_ns = 0;
+}
+
 const VkTexImage *vk_texture_by_id_locked(int id, view_t *view, int *has_view) { return by_id(id, view, has_view, 1); }
 const VkTexImage *vk_texture_storage_by_id_locked(int id, view_t *view, int *has_view) {
     return by_id(id, view, has_view, 0);
@@ -182,7 +212,13 @@ static const VkTexImage *by_id(int id, view_t *view, int *has_view, int sampled)
     if (!s->ce || s->cgen != g) {   // resolved again: an entry at its address was created, dropped or released, or the
         view_t v;                   // slot registered (s->ce cleared); an empty result is not kept: image creation may
         int hv;                     // succeed later
+        uint64_t r0 = (rt_trace & RT_TRACE_PERF) ? kern_now_ns() : 0, nb = r0 ? n_entries_made : 0;
         s->ce = slot_resolve(s, &v, &hv);   // entry_of may create an entry and bump g: g read before it
+        if (r0) {
+            uint64_t d = kern_now_ns() - r0;
+            rs_n++, rs_ns += d;
+            if (n_entries_made != nb) rs_new += n_entries_made - nb, rs_new_ns += d;
+        }
         s->cview = v, s->chas_view = (uint8_t)hv;
         s->cgen = g;
         s->cepoch = 0;
@@ -235,6 +271,64 @@ int vk_texture_checked(int id, uint32_t ep) {
     return (uint32_t)v == __atomic_load_n(&agen[si & 0xffff], __ATOMIC_ACQUIRE);
 }
 
+// MKW_PRECHECK_PAR (vk_exec_par.c precheck): the clean checks of a submission's slots in parallel. The slots whose entry
+// by_id would take as it is (resolved, same agen, not registered late) and check with make_fresh_snap's clean path
+// (uploaded, mirrored, not GPU-owned, nothing pending, MKW_SNAP_SCOPED) have their write-watch peek on the ASTC pool
+// and the caller (vk_mem_changed_peek, read-only); those that peeked clean are then marked checked here as by_id would
+// (seen, wgen, checked, cepoch, schk). Every other slot, and a peek that saw a write or would re-arm the watch, is left
+// to the caller's serial vk_texture_by_id_locked. The caller holds tex_lock throughout: nothing else changes the
+// entries meanwhile. Rsplit bench (28/11/2026): the precheck was 1.5 ms of a normal frame's replay and 4-6.7 ms in the
+// frames over 20 ms, done on the replay thread while the chunk threads waited for the walk.
+typedef struct { TexSlot *s; Tex *e; int id; uint32_t prev, now; int res; } PeekItem;
+static PeekItem *pk_items;
+static uint32_t pk_cap;
+
+static void peek_range(void *arg, uint32_t i0, uint32_t i1) {
+    PeekItem *it = arg;
+    for (uint32_t i = i0; i < i1; i++)
+        it[i].res = vk_mem_changed_peek(it[i].e->pub.addr, it[i].e->t.L.size, it[i].prev, &it[i].now);
+}
+
+int vk_texture_precheck_par(const uint32_t *ids, int n, uint32_t ep) {
+    if (n < 64 || !tex_snap_scoped() || vk_tex_reg_limit) return 0;
+    if ((uint32_t)n > pk_cap) {
+        uint32_t c = pk_cap ? pk_cap : 4096;
+        while (c < (uint32_t)n) c *= 2;
+        PeekItem *p = realloc(pk_items, sizeof *p * c);
+        if (!p) return 0;
+        pk_items = p, pk_cap = c;
+    }
+    uint32_t m = 0;
+    for (int i = 0; i < n; i++) {
+        int id = (int)ids[i];
+        if (id < 0 || id >= ntslots || !tslots[id].used) continue;
+        TexSlot *s = &tslots[id];
+        Tex *e = s->ce;
+        if (!e || s->cgen != agen[sinfo[id] & 0xffff] || s->cepoch == ep || e->checked == ep || !e->uploaded ||
+            !e->pub.mirrored || e->pub.gpu_owned || e->up_pending)
+            continue;
+        pk_items[m++] = (PeekItem){.s = s, .e = e, .id = id, .prev = e->wgen};
+    }
+    if (m < 64 || !astc_mt_for(peek_range, pk_items, m, 64)) return 0;   // (pool busy: the serial path does all)
+    int done = 0;
+    for (uint32_t i = 0; i < m; i++) {
+        PeekItem *it = &pk_items[i];
+        Tex *e = it->e;
+        if (it->res != 0 || it->s->cepoch == ep) continue;
+        if (e->checked != ep) {   // (two slots of one entry: the first marks it)
+            if (e->sparse && e->seen != ep) vk_sparse_touch(e->pub.image);
+            e->seen = ep, e->wgen = it->now, e->last_ch = 0, e->checked = ep;
+            n_checks++;
+        } else {
+            e->seen = ep;
+        }
+        it->s->cepoch = ep;
+        __atomic_store_n(&schk[it->id], (uint64_t)ep << 32 | it->s->cgen, __ATOMIC_RELEASE);
+        done++;
+    }
+    return done;
+}
+
 // vk_dump: the swizzle selectors of the descriptor registered in slot id; 0 when the slot is empty.
 int vk_texture_slot_swz(int id, uint8_t swz[4]) {
     lock();
@@ -253,6 +347,7 @@ uint32_t vk_texture_epoch(void) { return __atomic_load_n(&submit_epoch, __ATOMIC
 void vk_texture_new_submit(void) {
     lock();
     if (!++submit_epoch) submit_epoch = 1;
+    tex_pressure();
     static uint64_t log_at;
     uint64_t f = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) / 60;
     if ((rt_trace & RT_TRACE_PERF) && f != log_at && tex_alias > 0) {

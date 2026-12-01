@@ -82,13 +82,11 @@ _Thread_local uint64_t plat_fault_pc, plat_fault_ret;
 static struct sigaction prev_sigsegv, prev_sigbus, prev_sigill, prev_sigfpe;
 static pthread_once_t fault_once = PTHREAD_ONCE_INIT;
 
-static inline void unit_lock(Ps5MixedBlock *u) {
-    while (__atomic_test_and_set(&u->lock, __ATOMIC_ACQUIRE)) {}
-}
+// Held across the unit's backing (direct-memory calls, an unpack): a waiter sleeps once a wait runs long, so a holder
+// off its CPU gets one back (ps5_spin_lock, ps5_memory.h).
+static inline void unit_lock(Ps5MixedBlock *u) { ps5_spin_lock(&u->lock); }
 
-static inline void unit_unlock(Ps5MixedBlock *u) {
-    __atomic_clear(&u->lock, __ATOMIC_RELEASE);
-}
+static inline void unit_unlock(Ps5MixedBlock *u) { ps5_spin_unlock(&u->lock); }
 
 static bool sdk_ok(const char *operation, uint64_t address, uint64_t bytes, int result) {
     if (result)
@@ -152,13 +150,19 @@ static void pk_backed_note(char *out, size_t cap);   // MKW_PACK, below
 // areas by asking again on each side of every one found, the widest range first; at most DMEM_SCAN_CALLS calls, so the
 // total is a lower bound when *cut is set. For the log only (a few lines a run): nothing decides on it yet.
 #define DMEM_SCAN_CALLS 1024
-static uint64_t dmem_free_scan(int64_t dmem_total, int *areas, int *cut) {
-    static struct { int64_t lo, hi; } todo[DMEM_SCAN_CALLS + 2];
-    static int busy;
+typedef struct {
+    struct { int64_t lo, hi; } todo[DMEM_SCAN_CALLS + 2];
+    int busy;
+} DmemScan;
+// scan_bench: plat_mem_pressure's own (MKW_BENCH's 1 Hz sampler), so a sample never finds the governor's scan busy
+// and the governor never finds the sampler's busy (it would read that as no answer and act on the largest area alone).
+static DmemScan scan_main, scan_bench;
+static uint64_t dmem_free_scan_with(DmemScan *sc, int64_t dmem_total, int *areas, int *cut) {
     int n = 1, calls = 0;
     uint64_t total = 0;
     *areas = 0, *cut = 1;
-    if (__atomic_exchange_n(&busy, 1, __ATOMIC_ACQUIRE)) return 0;
+    if (__atomic_exchange_n(&sc->busy, 1, __ATOMIC_ACQUIRE)) return 0;
+    __typeof__(sc->todo[0]) *todo = sc->todo;
     todo[0].lo = 0, todo[0].hi = dmem_total;
     *cut = 0;
     while (n) {
@@ -175,8 +179,12 @@ static uint64_t dmem_free_scan(int64_t dmem_total, int *areas, int *cut) {
         if (phys - lo >= (int64_t)PS5_MEM_UNIT) todo[n].lo = lo, todo[n++].hi = phys;
         if (hi - phys - (int64_t)size >= (int64_t)PS5_MEM_UNIT) todo[n].lo = phys + (int64_t)size, todo[n++].hi = hi;
     }
-    __atomic_store_n(&busy, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&sc->busy, 0, __ATOMIC_RELEASE);
     return total;
+}
+
+static uint64_t dmem_free_scan(int64_t dmem_total, int *areas, int *cut) {
+    return dmem_free_scan_with(&scan_main, dmem_total, areas, cut);
 }
 
 void plat_mem_backed_summary(char *out, size_t cap) {
@@ -212,14 +220,38 @@ uint64_t plat_mem_dmem_free_total(void) {
     if (dmem_total <= 0) return UINT64_MAX;
     int areas, cut;
     uint64_t total = dmem_free_scan(dmem_total, &areas, &cut);
-    return cut && !areas ? UINT64_MAX : total;   // (no area and cut: another thread's scan was running)
+    return cut && !areas ? UINT64_MAX : total + ps5_mem_zero_pool_bytes();   // (no area and cut: another thread's
+                                                                              // scan was running; the pool: dmem_avail)
+}
+
+// MKW_BENCH's memory report (core/diag/bench_mem.c), once a second on its own thread: free direct memory (all areas,
+// on scan_bench, and the largest), the guest's backed memory, free flexible memory (the C heap's) and the page-table
+// pools (the CPU pool of 16,384 units ran out on sparse address space before: docs/ps5).
+void plat_mem_pressure(PlatMemPressure *p) {
+    *p = (PlatMemPressure){-1, -1, -1, -1, -1, -1, -1, -1};
+    int64_t dmem_total = sceKernelGetDirectMemorySize(), phys = 0;
+    size_t largest = 0, flex = 0;
+    if (dmem_total > 0) {
+        int areas, cut;
+        uint64_t t = dmem_free_scan_with(&scan_bench, dmem_total, &areas, &cut);
+        if (areas) p->dmem_free = (int64_t)t;
+    }
+    if (sceKernelAvailableDirectMemorySize(0, INT64_MAX, PS5_MEM_UNIT, &phys, &largest) == 0) p->dmem_largest = (int64_t)largest;
+    size_t units = 0;
+    for (int i = 0; i < 3; i++) units += __atomic_load_n(&backed_units[i], __ATOMIC_RELAXED);
+    p->guest_backed = (int64_t)(units * PS5_MEM_UNIT);
+    if (sceKernelAvailableFlexibleMemorySize(&flex) == 0) p->flex_free = (int64_t)flex;
+    int ct = 0, cf = 0, gt = 0, gf = 0;
+    if (sceKernelGetPageTableStats(&ct, &cf, &gt, &gf) == 0) p->pt_cpu_free = cf, p->pt_cpu_total = ct, p->pt_gpu_free = gf, p->pt_gpu_total = gt;
 }
 
 uint64_t plat_mem_dmem_avail(void) {
     int64_t phys = 0;
     size_t avail = 0;
+    // MKW_ZERO_POOL's units count as free: the guest's next commits take them first, and the pool gives them back
+    // when direct memory runs low, so the governor packs and trims no more than without it.
     if (sceKernelAvailableDirectMemorySize(0, INT64_MAX, PS5_MEM_UNIT, &phys, &avail) == 0)
-        return (uint64_t)avail;
+        return (uint64_t)avail + ps5_mem_zero_pool_bytes();
     return UINT64_MAX;
 }
 
@@ -242,13 +274,82 @@ typedef struct PackBlob {
     uint8_t data[];
 } PackBlob;
 
-enum { PK_DCTX = 4, PK_THREADS = 16, PK_MAX_PCT = 75, PK_FLEX_FLOOR_MIB = 128 };
+enum { PK_DCTX = 4, PK_THREADS = 16, PK_MAX_PCT = 75 };
+// A unit the game reads again after its pack waits twice as long, cold, before the next one, up to 2^PK_BOUNCE_MAX
+// times MKW_PACK_COLD_S. A race read ~2,300-3,300 packed units back every 30 s at ~260 us each (max 1.5 ms), on the
+// game's threads and ~40 % on the replay's, while ~5,000 were packed: memory a lap reads once, colder than 30 s and
+// not cold for good (ab-capreuse, 25/11/2026). MKW_PACK_BACKOFF=0: the same cold time every pack, as before.
+enum { PK_BOUNCE_MAX = 3 };
+
+// The store: blobs and verify copies in direct memory, not the C heap. The C heap is the payload's flexible memory,
+// 640 MiB that the rest of the runtime fills (24 MiB free all through a 1.8.0 Grand Prix, cold-census-20261124), and
+// the census found ~1.3 GiB to give back by packing (~3.4 GiB unwritten for 30 s, ~45 % of it as stored bytes), so the
+// store takes its own memory from the pool it frees. 1 MiB slabs mapped at 1 MiB, one size class per 4 KiB; the slab's
+// first slot holds its header, so a slot finds its slab by rounding its address down. The governor's thread only: blobs
+// are made by plat_mem_pack and freed by plat_mem_pack_collect (the fault handler and decommits hand them over by
+// pk_drop).
+enum { PKS_SLAB = 1 << 20, PKS_STEP = 4096, PKS_CLASSES = 2 * PS5_MEM_UNIT / PKS_STEP + 1 };
+typedef struct PksSlab {
+    struct PksSlab *next, *prev;   // slabs of the class with a free slot
+    int64_t physical;
+    uint32_t cls, used, cap, bump;   // slot size cls * PKS_STEP; slots 1..cap; bump: the next never used
+    void *free;                      // freed slots, linked through their first word
+} PksSlab;
+_Static_assert(sizeof(PksSlab) <= PKS_STEP, "a slab's header fits its first slot");
+static PksSlab *pks_open[PKS_CLASSES];
+static uint64_t pks_slabs, pks_slot_bytes;   // slabs mapped; bytes of the slots in use (the store's size)
+
+static void pks_unlink(PksSlab *sl) {
+    if (sl->prev) sl->prev->next = sl->next;
+    else pks_open[sl->cls] = sl->next;
+    if (sl->next) sl->next->prev = sl->prev;
+    sl->next = sl->prev = NULL;
+}
+
+static void pks_link(PksSlab *sl) {
+    sl->prev = NULL, sl->next = pks_open[sl->cls];
+    if (sl->next) sl->next->prev = sl;
+    pks_open[sl->cls] = sl;
+}
+
+static void *pks_alloc(size_t bytes, uint32_t *slot_bytes) {
+    uint32_t cls = (uint32_t)((bytes + PKS_STEP - 1) / PKS_STEP);
+    if (!cls || cls >= PKS_CLASSES) return NULL;
+    PksSlab *sl = pks_open[cls];
+    if (!sl) {
+        int64_t phys = 0;
+        sl = ps5_mem_map_host(PKS_SLAB, PKS_SLAB, &phys);
+        if (!sl) return NULL;
+        *sl = (PksSlab){.physical = phys, .cls = cls, .cap = PKS_SLAB / (cls * PKS_STEP) - 1, .bump = 1};
+        pks_link(sl);
+        pks_slabs++;
+    }
+    void *p = sl->free;
+    if (p) sl->free = *(void **)p;
+    else p = (uint8_t *)sl + (size_t)sl->bump++ * cls * PKS_STEP;
+    if (++sl->used == sl->cap) pks_unlink(sl);
+    *slot_bytes = cls * PKS_STEP;
+    pks_slot_bytes += *slot_bytes;
+    return p;
+}
+
+static void pks_free(void *p) {
+    if (!p) return;
+    PksSlab *sl = (PksSlab *)((uintptr_t)p & ~(uintptr_t)(PKS_SLAB - 1));
+    pks_slot_bytes -= sl->cls * PKS_STEP;
+    if (sl->used-- == sl->cap) pks_link(sl);   // it was full: open again
+    *(void **)p = sl->free, sl->free = p;
+    if (sl->used) return;
+    pks_unlink(sl);
+    if (ps5_mem_unmap_host(sl, PKS_SLAB, sl->physical) == 0) pks_slabs--;
+}
 static struct { volatile int lock; ZSTD_DCtx *d; } pk_dctx[PK_DCTX];   // shared by the fault handlers, made up front
 static PackBlob *volatile pk_free;                                     // unpacked blobs, freed by plat_mem_pack_collect
 static size_t packed_units[3];
 static uint64_t pk_packed_bytes, pk_store_bytes, pk_ever;
 // Since the last plat_mem_pack_summary (exchanged there).
 static uint64_t pk_unpacks, pk_unpack_ns, pk_unpack_max_ns, pk_unpack_cause[PLAT_BACK_N];
+static uint64_t pk_unpack_total_ns;   // never reset: plat_mem_cost_ns
 static uint64_t pk_verify_checked, pk_verify_bad, pk_verify_addr, pk_fill_bad;
 static struct { uint32_t tid; uint64_t n; char name[24]; } pk_thr[PK_THREADS];   // unpacks by thread
 static uint32_t (*g_frozen_ms_hook)(uint64_t addr);
@@ -257,13 +358,17 @@ static uint32_t (*g_frozen_ms_hook)(uint64_t addr);
 static int unpack_fill(void *ctx, void *dst) {
     PackBlob *b = ctx;
     size_t got = 0;
-    for (int done = 0; !done;)
+    Ps5SpinWait w = {0};
+    for (int done = 0; !done;) {
         for (int i = 0; i < PK_DCTX && !done; i++) {
             if (__atomic_test_and_set(&pk_dctx[i].lock, __ATOMIC_ACQUIRE)) continue;
             got = ZSTD_decompressDCtx(pk_dctx[i].d, dst, PS5_MEM_UNIT, b->data, b->csize);
             __atomic_clear(&pk_dctx[i].lock, __ATOMIC_RELEASE);
             done = 1;
         }
+        if (!done) ps5_spin_wait(&w);   // all four busy: as ps5_spin_lock, sleeps once the wait runs long
+    }
+    ps5_spin_done(&w);
     int bad = ZSTD_isError(got) || got != PS5_MEM_UNIT;
     if (bad) __atomic_add_fetch(&pk_fill_bad, 1, __ATOMIC_RELAXED);
     if (b->raw) {   // MKW_PACK_VERIFY: the kept bytes win, and a difference is counted
@@ -294,6 +399,7 @@ static void pk_unpacked(PackBlob *b, RangeKind kind, int cause, uint64_t ns) {
     __atomic_sub_fetch(&pk_packed_bytes, b->csize, __ATOMIC_RELAXED);
     __atomic_add_fetch(&pk_unpacks, 1, __ATOMIC_RELAXED);
     __atomic_add_fetch(&pk_unpack_ns, ns, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&pk_unpack_total_ns, ns, __ATOMIC_RELAXED);
     uint64_t m = __atomic_load_n(&pk_unpack_max_ns, __ATOMIC_RELAXED);
     while (ns > m && !__atomic_compare_exchange_n(&pk_unpack_max_ns, &m, ns, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
     if ((unsigned)cause < PLAT_BACK_N) __atomic_add_fetch(&pk_unpack_cause[cause], 1, __ATOMIC_RELAXED);
@@ -317,12 +423,46 @@ static void pk_unpacked(PackBlob *b, RangeKind kind, int cause, uint64_t ns) {
     pk_drop(b);
 }
 
+// Whether the guest may write some page of the native page at off in unit (ps5_mixed_back_fill maps it read-write).
+static bool native_rw(const Ps5MixedBlock *unit, uint64_t off) {
+    for (size_t i = off / PAGE; i < (off + PS5_MEM_PAGE) / PAGE; ++i)
+        if (unit->pages[i] == PS5_GUEST_RW) return true;
+    return false;
+}
+
+// MKW_UNPACK_BATCH (perf.c, "ab"): a unit's backing makes its page protections in one batch (ps5_mem_batch_*), one
+// sceKernelMprotect per run of equal mode, not one per 16 KiB page in ps5_mixed_back_fill and again per armed page
+// below: up to 8 calls of 70-100 us per unpacked unit, outside every counter. Backing split of 28/11/2026 (backsplit):
+// in the frames over 40 ms the unpacks took 19.5 ms against 10.4 for their commits' steps (allocation, maps, fill),
+// in the 94 ms frame 84 against 28.
+static volatile int back_batch_on;
+static uint64_t back_total_ns;   // every backing's whole time (plat_mem_cost_ns)
+int plat_mem_zero_pool_mode(int on) { return ps5_mem_zero_pool(on); }
+int plat_mem_fill_window_mode(int on) { return ps5_mem_fill_window(on); }
+int plat_mem_map_probe(char *out, size_t cap) {
+    ps5_mem_map_probe(out, cap);
+    return 1;
+}
+void plat_mem_zero_pool_stats(uint64_t out[7]) { ps5_mem_zero_pool_stats(out); }
+int plat_mem_unpack_batch_mode(int on) {
+    __atomic_store_n(&back_batch_on, on ? 1 : 0, __ATOMIC_RELEASE);
+    return 0;
+}
+
 static bool back_unit_locked(Ps5MixedBlock *unit, RangeKind kind, int in_signal, int cause) {
     if (unit->backing.committed) return true;
     PackBlob *pk = unit->pack;
-    uint64_t t0 = pk ? plat_now_ns() : 0;
+    uint64_t bt0 = plat_now_ns();
+    uint64_t t0 = pk ? bt0 : 0;
     Ps5MemCommitReport rep = {0};
+    Ps5ProtBatch ub, *outer = NULL;
+    int batched = __atomic_load_n(&back_batch_on, __ATOMIC_ACQUIRE);
+    if (batched) outer = ps5_mem_batch_swap(NULL), ps5_mem_batch_begin(&ub);
     int rc = pk ? ps5_mixed_back_fill(unit, &rep, unpack_fill, pk) : ps5_mixed_back_report(unit, &rep);
+    if (rc && batched) ps5_mem_batch_end(), ps5_mem_batch_swap(outer);
+    // The guest modes' protections land before the early-read pages' own calls below, as without the batch: flushed
+    // after them, a page's mode would undo its early-read protection. The armed pages' then go in the batch again.
+    if (!rc && batched && ps5_mem_batch_flush()) prot_watch_mark_written(unit->backing.address, PS5_MEM_UNIT);
     if (rc) {
         if (pk && !rep.allocation_status && !rep.private_status && !rep.private_unmap_status && !rep.mapping_status)
             fprintf(stderr, "PS5 memory unpack %#llx failed: its packed bytes do not decompress (%u bytes)\n",
@@ -343,6 +483,7 @@ static bool back_unit_locked(Ps5MixedBlock *unit, RangeKind kind, int in_signal,
     if (pk) {   // the same bytes again, not growth: counted as an unpack, not by cause
         unit->pack = NULL;
         unit->pk_unpack_ms = (uint32_t)plat_now_ms() | 1;
+        if (unit->pk_bounces < PK_BOUNCE_MAX) unit->pk_bounces++;
         pk_unpacked(pk, kind, cause, plat_now_ns() - t0);
     } else if ((unsigned)cause < PLAT_BACK_N)
         __atomic_add_fetch(&backed_by_cause[cause], 1, __ATOMIC_RELAXED);
@@ -353,9 +494,22 @@ static bool back_unit_locked(Ps5MixedBlock *unit, RangeKind kind, int in_signal,
                            ? (PS5_KERNEL_PROT_GPU_READ | PS5_KERNEL_PROT_GPU_WRITE)
                            : 0;
             sceKernelMprotect((void *)(uintptr_t)p, PS5_MEM_PAGE, prot);
+        } else if (prot_watch_is_armed(p) && native_rw(unit, off)) {
+            // A unit given back and backed again (MKW_PACK's unpack, a zero unit's release) is mapped by the guest's
+            // modes alone, read-write where the guest may write. A page the write watch armed before the release still
+            // reads armed, so the game's writes to it would not fault and the textures there would never see them
+            // (issue 11, 0.3.0: glyphs drawn into the font cache after a Grand Prix showed the ones they replaced).
+            // Read-only again, as the watch expects; if that fails, counted as written instead.
+            if (ps5_mem_protect_native(&unit->backing, off, PS5_MEM_PAGE, PS5_MEM_READ))
+                prot_watch_mark_written(p, PS5_MEM_PAGE);
         }
     }
-    prot_watch_touch(unit->backing.address, PS5_MEM_UNIT);
+    if (batched) {   // the unit's protections now; a failed one: the whole unit counts as written
+        if (ps5_mem_batch_end()) prot_watch_mark_written(unit->backing.address, PS5_MEM_UNIT);
+        ps5_mem_batch_swap(outer);
+    }
+    __atomic_add_fetch(&back_total_ns, plat_now_ns() - bt0, __ATOMIC_RELAXED);
+    prot_watch_touch(unit->backing.address, PS5_MEM_UNIT);   // the pages not armed: written
     size_t total = __atomic_load_n(&backed_units[RANGE_HEAP], __ATOMIC_RELAXED) +
                    __atomic_load_n(&backed_units[RANGE_ALIAS], __ATOMIC_RELAXED) +
                    __atomic_load_n(&backed_units[RANGE_OTHER], __ATOMIC_RELAXED);
@@ -398,8 +552,11 @@ static Ps5MixedBlock *find_unit_lockfree(const VmRange *range, uint64_t address)
 // perf.c logs the table every 600 frames (plat_mem_protect_stats).
 #define PSTAT_N 64
 static struct { uintptr_t ra; uint64_t n, ns; } pstat[PSTAT_N];
+static uint64_t pstat_kind_ns[PLAT_MEM_COST_N];   // never reset: plat_mem_cost_ns (by PLAT_MEM_COST_PROT_* kind)
 
-static void pstat_add(uintptr_t ra, uint64_t ns) {
+static void pstat_add(uintptr_t ra, uint64_t ns, int kind) {
+    __atomic_add_fetch(&pstat_kind_ns[kind], ns, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&pstat_kind_ns[PLAT_MEM_COST_PROT_CALLS], 1, __ATOMIC_RELAXED);
     for (uint32_t i = (uint32_t)((ra >> 4) * 0x9e3779b1u) % PSTAT_N, k = 0; k < PSTAT_N; k++, i = (i + 1) % PSTAT_N) {
         uintptr_t cur = __atomic_load_n(&pstat[i].ra, __ATOMIC_ACQUIRE);
         if (!cur) {
@@ -413,6 +570,18 @@ static void pstat_add(uintptr_t ra, uint64_t ns) {
             return;
         }
     }
+}
+
+void plat_mem_cost_ns(uint64_t out[PLAT_MEM_COST_N]) {
+    for (int i = 0; i < PLAT_MEM_COST_N; i++) out[i] = __atomic_load_n(&pstat_kind_ns[i], __ATOMIC_RELAXED);
+    out[PLAT_MEM_COST_UNPACK] = __atomic_load_n(&pk_unpack_total_ns, __ATOMIC_RELAXED);
+    uint64_t ct[PS5_COMMIT_N];
+    ps5_mem_commit_times(ct);
+    out[PLAT_MEM_COST_BACK_ALLOC] = ct[PS5_COMMIT_ALLOC], out[PLAT_MEM_COST_BACK_PRIVMAP] = ct[PS5_COMMIT_PRIVMAP];
+    out[PLAT_MEM_COST_BACK_FILL] = ct[PS5_COMMIT_FILL], out[PLAT_MEM_COST_BACK_FIXED] = ct[PS5_COMMIT_FIXED];
+    out[PLAT_MEM_COST_BACK_FRESH] = ct[PS5_COMMIT_FRESH_NS], out[PLAT_MEM_COST_BACK_FRESH_N] = ct[PS5_COMMIT_FRESH_N];
+    out[PLAT_MEM_COST_BACK_TOTAL] = __atomic_load_n(&back_total_ns, __ATOMIC_RELAXED);
+    out[PLAT_MEM_COST_SPIN_WAIT] = ct[PS5_COMMIT_SPIN_NS], out[PLAT_MEM_COST_SPIN_SLEEPS] = ct[PS5_COMMIT_SPIN_SLEEPS];
 }
 
 void plat_mem_protect_stats(void (*emit)(uintptr_t ra, uint64_t n, uint64_t ns, void *ctx), void *ctx) {
@@ -430,7 +599,8 @@ static int ps5_pw_protect(uint64_t addr, size_t size, int rw) {
     if (prot_watch_has_gpu(addr, size)) prot |= PS5_KERNEL_PROT_GPU_READ | PS5_KERNEL_PROT_GPU_WRITE;
     uint64_t t0 = plat_now_ns();
     int ok = sceKernelMprotect((void *)(uintptr_t)addr, size, prot) == 0;
-    pstat_add(rw == 3 ? 3 : rw ? 1 : 2, plat_now_ns() - t0);   // 3: a hold's unprotect (prot_watch_hold)
+    pstat_add(rw == 3 ? 3 : rw ? 1 : 2, plat_now_ns() - t0,   // 3: a hold's unprotect (prot_watch_hold)
+              rw == 3 ? PLAT_MEM_COST_PROT_HOLD : rw ? PLAT_MEM_COST_PROT_FAULT : PLAT_MEM_COST_PROT_ARM);
     return ok;
 }
 
@@ -456,6 +626,84 @@ static struct sigaction *prev_action_for(int sig) {
     case SIGFPE:  return &prev_sigfpe;
     default:      return NULL;
     }
+}
+
+// Fault storms (MKW_TRACE=perf, perf.c): per frame, the 2 MiB regions the game's writes faulted in, write-watch
+// unprotects (w) and unit backings (b: a packed unit's unpack, or a unit's first commit), how many hit the page right
+// after the region's previous one (seq), and the instructions that wrote. The protsplit bench (28/11/2026) found the
+// 1 % low's protection frames to be 130-374 fault unprotects in one frame (~20 normally) at the usual cost each, with
+// unpacks in the same frames: whether they are sequential runs and the same regions every lap decides the fix.
+// Lock-free and async-signal-safe (claimed slots, relaxed counts); plat_mem_storm_take clears the tables while other
+// threads may still add (a diagnostic: a few counts can land in the wrong frame).
+enum { STORM_REGS = 64, STORM_PCS = 32 };
+static struct { uint64_t key; uint32_t n[2], seq; uint64_t last; } storm_reg[STORM_REGS];
+static struct { uint64_t key; uint32_t n; } storm_pc[STORM_PCS];
+static uint32_t storm_total;
+
+static void storm_note(uint64_t addr, uint64_t pc, int kind) {
+    uint64_t key = (addr >> 21) + 1, page = addr & ~(uint64_t)(PS5_MEM_PAGE - 1);
+    __atomic_add_fetch(&storm_total, 1, __ATOMIC_RELAXED);
+    for (uint32_t i = (uint32_t)(key * 0x9e3779b1u) % STORM_REGS, k = 0; k < STORM_REGS; k++, i = (i + 1) % STORM_REGS) {
+        uint64_t cur = __atomic_load_n(&storm_reg[i].key, __ATOMIC_ACQUIRE), z = 0;
+        if (!cur && __atomic_compare_exchange_n(&storm_reg[i].key, &z, key, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            cur = key;
+        else if (!cur)
+            cur = z;
+        if (cur != key) continue;
+        __atomic_add_fetch(&storm_reg[i].n[kind], 1, __ATOMIC_RELAXED);
+        if (__atomic_exchange_n(&storm_reg[i].last, page, __ATOMIC_RELAXED) + PS5_MEM_PAGE == page)
+            __atomic_add_fetch(&storm_reg[i].seq, 1, __ATOMIC_RELAXED);
+        break;
+    }
+    if (!pc) return;
+    for (uint32_t i = (uint32_t)((pc >> 2) * 0x9e3779b1u) % STORM_PCS, k = 0; k < STORM_PCS; k++, i = (i + 1) % STORM_PCS) {
+        uint64_t cur = __atomic_load_n(&storm_pc[i].key, __ATOMIC_ACQUIRE), z = 0;
+        if (!cur && __atomic_compare_exchange_n(&storm_pc[i].key, &z, pc, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            cur = pc;
+        else if (!cur)
+            cur = z;
+        if (cur != pc) continue;
+        __atomic_add_fetch(&storm_pc[i].n, 1, __ATOMIC_RELAXED);
+        break;
+    }
+}
+
+int plat_mem_storm_take(char *out, size_t cap, uint32_t min_faults) {
+    uint32_t total = __atomic_exchange_n(&storm_total, 0, __ATOMIC_RELAXED);
+    int want = total >= min_faults && cap;
+    size_t o = 0;
+    if (want) o += (size_t)snprintf(out, cap, "%u faults;", total);
+    // the 6 busiest regions, then the 4 busiest writers, each emptied as it is read
+    for (int r = 0; r < 6; r++) {
+        int best = -1;
+        uint32_t bn = 0;
+        for (int i = 0; i < STORM_REGS; i++) {
+            uint32_t n = storm_reg[i].n[0] + storm_reg[i].n[1];
+            if (storm_reg[i].key && n > bn) best = i, bn = n;
+        }
+        if (best < 0) break;
+        if (want && o < cap)
+            o += (size_t)snprintf(out + o, cap - o, " %#llx w %u b %u seq %u;",
+                                  (unsigned long long)((storm_reg[best].key - 1) << 21), storm_reg[best].n[0],
+                                  storm_reg[best].n[1], storm_reg[best].seq);
+        storm_reg[best].n[0] = storm_reg[best].n[1] = 0;
+    }
+    if (want && o < cap) o += (size_t)snprintf(out + o, cap - o, " writers:");
+    uintptr_t base = plat_exe_base();
+    for (int r = 0; r < 4; r++) {
+        int best = -1;
+        uint32_t bn = 0;
+        for (int i = 0; i < STORM_PCS; i++)
+            if (storm_pc[i].key && storm_pc[i].n > bn) best = i, bn = storm_pc[i].n;
+        if (best < 0) break;
+        if (want && o < cap)
+            o += (size_t)snprintf(out + o, cap - o, " exe+%#llx %u", (unsigned long long)(storm_pc[best].key - base), bn);
+        storm_pc[best].n = 0;
+    }
+    for (int i = 0; i < STORM_REGS; i++) storm_reg[i].key = 0, storm_reg[i].n[0] = storm_reg[i].n[1] = 0, storm_reg[i].seq = 0, storm_reg[i].last = 0;
+    for (int i = 0; i < STORM_PCS; i++) storm_pc[i].key = 0, storm_pc[i].n = 0;
+    if (o >= cap && cap) out[cap - 1] = 0;
+    return want;
 }
 
 static void fault_handler(int sig, siginfo_t *si, void *uc) {
@@ -489,7 +737,11 @@ static void fault_handler(int sig, siginfo_t *si, void *uc) {
             bool perm_ok = is_write ? (st == PS5_GUEST_RW) : (st >= PS5_GUEST_READ);
             if (committed && perm_ok && !unit->backing.committed) {
                 bool backed = back_unit_locked(unit, r->kind, 1, is_write ? PLAT_BACK_WRITE_FAULT : PLAT_BACK_READ_FAULT);
-                if (backed && is_write) prot_watch_mark_written(addr & ~(uint64_t)(PS5_MEM_PAGE - 1), PS5_MEM_PAGE);
+                storm_note(addr, rip, 1);
+                // An armed page is read-only again (back_unit_locked): the retry faults once more and prot_watch_fault
+                // takes it as any watched write. Marked here, it would stay read-only with nothing to unprotect it.
+                uint64_t pg = addr & ~(uint64_t)(PS5_MEM_PAGE - 1);
+                if (backed && is_write && !prot_watch_is_armed(pg)) prot_watch_mark_written(pg, PS5_MEM_PAGE);
                 unit_unlock(unit);
                 if (backed) { ps5_mem_batch_swap(batch); return; } // Retry the faulting access now that the unit is backed.
                 // Backing a committed guest unit failed (OOM / VM map limit). Never fall through to
@@ -500,6 +752,7 @@ static void fault_handler(int sig, siginfo_t *si, void *uc) {
                     unit_unlock(unit);
                 } else if (is_write && prot_watch_fault(addr)) {
                     unit_unlock(unit);
+                    storm_note(addr, rip, 0);
                     ps5_mem_batch_swap(batch);
                     return;
                 } else {
@@ -722,6 +975,60 @@ static Ps5MixedBlock *find_unit(VmRange *range, uint64_t address, bool create) {
     return &chunk[uidx];
 }
 
+// MKW_DECOMMIT_RUN (perf.c, 1 in the PS5 profile): a decommit releases whole units with backing up to 32 in a row
+// with one unmap (ps5_mem_decommit_run) instead of one unmap per unit after a protection change per native page. Each unmap costs
+// ~42 us on the console where one of 2 MiB costs 14.5 (MKW_MAP_PROBE, 28/11/2026): the deferred release of the game's
+// 21 MiB pools held frz_lock ~47 ms, and the write-back thaws and the game's next MapPhysicalMemory waited behind it
+// (the race's 60-95 ms frames). 0 none, -1 the decommit failed.
+static volatile int dc_run_on;
+int plat_mem_decommit_run_mode(int on) {
+    __atomic_store_n(&dc_run_on, on ? 1 : 0, __ATOMIC_RELEASE);
+    return 0;
+}
+static int64_t decommit_units(VmRange *range, uint64_t at, uint64_t end) {
+    enum { RUN = 32 };
+    if (!__atomic_load_n(&dc_run_on, __ATOMIC_ACQUIRE)) return 0;
+    Ps5MixedBlock *u[RUN];
+    Ps5MemBlock *b[RUN];
+    int n = 0;
+    for (uint64_t a = at; n < RUN && a + PS5_MEM_UNIT <= end; a += PS5_MEM_UNIT) {
+        Ps5MixedBlock *x = find_unit(range, a, false);
+        if (!x) break;
+        unit_lock(x);
+        if (!x->backing.committed || x->backing.relocated || x->backing.address != a) {
+            unit_unlock(x);
+            break;
+        }
+        u[n] = x, b[n] = &x->backing, n++;
+    }
+    if (!n) return 0;
+    int result = ps5_mem_decommit_run(b, n);
+    if (result == PS5_MEM_BAD_REQUEST || (result && b[0]->committed)) {   // nothing changed: page by page instead
+        for (int i = 0; i < n; i++) unit_unlock(u[i]);
+        return 0;
+    }
+    for (int i = 0; i < n; i++) {
+        Ps5MixedBlock *x = u[i];
+        memset(x->pages, PS5_GUEST_RESERVED, sizeof x->pages);
+        x->live_pages = 0;
+        prot_watch_mark_written(x->backing.address, PS5_MEM_UNIT);   // as the page path marks each native page
+        __atomic_sub_fetch(&backed_units[range->kind], 1, __ATOMIC_RELAXED);
+        if (x->pack) {   // a unit with no page left has nothing to unpack
+            PackBlob *pb = x->pack;
+            x->pack = NULL;
+            __atomic_sub_fetch(&packed_units[range->kind], 1, __ATOMIC_RELAXED);
+            __atomic_sub_fetch(&pk_packed_bytes, pb->csize, __ATOMIC_RELAXED);
+            pk_drop(pb);
+        }
+        unit_unlock(x);
+    }
+    if (result) {
+        sdk_ok("decommit", at, (uint64_t)n * PS5_MEM_UNIT, result);
+        return -1;
+    }
+    return (int64_t)n * PS5_MEM_UNIT;
+}
+
 typedef enum { COMMIT, DECOMMIT, PROTECT } Change;
 static bool change(uint64_t address, uint64_t bytes, Change action, int protection) {
     if (!bytes || (address | bytes) % PAGE || bytes > UINT64_MAX - address) return false;
@@ -780,6 +1087,14 @@ static bool change(uint64_t address, uint64_t bytes, Change action, int protecti
     } while (0)
     bool ok_all = true;
     for (uint64_t at = address; at < end; at += PAGE) {
+        if (action == DECOMMIT && !(at % PS5_MEM_UNIT)) {
+            int64_t done = decommit_units(range, at, end);
+            if (done < 0) return false;
+            if (done) {
+                at += (uint64_t)done - PAGE;
+                continue;
+            }
+        }
         Ps5MixedBlock *unit = find_unit(range, at, action == COMMIT);
         if (!unit) {
             if (action == DECOMMIT) continue;
@@ -851,7 +1166,7 @@ __attribute__((noinline)) int plat_mem_protect(uint64_t address, uint64_t bytes,
     uint64_t t0 = plat_now_ns();
     int ok = protection >= PLAT_PROT_NONE && protection <= PLAT_PROT_RW &&
              change_locked(address, bytes, PROTECT, protection);
-    pstat_add((uintptr_t)__builtin_return_address(0), plat_now_ns() - t0);
+    pstat_add((uintptr_t)__builtin_return_address(0), plat_now_ns() - t0, PLAT_MEM_COST_PROT_CHANGE);
     return ok;
 }
 
@@ -1005,7 +1320,7 @@ __attribute__((noinline)) PlatEarlyResult plat_mem_early_protect(uint64_t addr, 
     if (count > EARLY_GEN_N) first = 0, count = EARLY_GEN_N;
     for (uint64_t i = 0; i < count; i++)
         __atomic_add_fetch(&early_gen[(first + i) % EARLY_GEN_N], 1, __ATOMIC_RELEASE);
-    pstat_add((uintptr_t)__builtin_return_address(0), plat_now_ns() - t0);
+    pstat_add((uintptr_t)__builtin_return_address(0), plat_now_ns() - t0, PLAT_MEM_COST_PROT_EARLY);
     return r;
 }
 
@@ -1022,7 +1337,7 @@ __attribute__((noinline)) int plat_mem_early_open_read(uint64_t addr, size_t n) 
         ok = sceKernelMprotect((void *)(uintptr_t)addr, n, prot) == 0;
     }
     unit_unlock(u);
-    pstat_add((uintptr_t)__builtin_return_address(0), plat_now_ns() - t0);
+    pstat_add((uintptr_t)__builtin_return_address(0), plat_now_ns() - t0, PLAT_MEM_COST_PROT_EARLY);
     return ok;
 }
 
@@ -1206,6 +1521,8 @@ uint64_t plat_mem_written(uint64_t address, uint64_t bytes, uint64_t *pages, uin
     return got;
 }
 
+// MKW_SNAP_SCOPED (memory.c mem_written_any): a peek of the write watch, nothing protected (prot_watch_dirty).
+int plat_mem_written_any(uint64_t address, uint64_t bytes) { return prot_watch_dirty(address, bytes); }
 uint64_t plat_mem_write_watch_faults(int reset) { return prot_watch_faults(reset); }
 uint64_t plat_mem_write_watch_repeats(int reset) { return prot_watch_repeat_faults(reset); }
 uint64_t plat_mem_write_watch_hot_skips(int reset) { return prot_watch_hot_skips(reset); }
@@ -1362,8 +1679,13 @@ static int pk_unit(Ps5MixedBlock *u, RangeKind kind, const PlatPackParams *pp, i
     if (prot_watch_has_gpu(a, PS5_MEM_UNIT)) return pk_skip(SK_GPU), 0;
     // Signed: a time made odd (| 1) may be 1 ms ahead of now_ms.
     uint32_t since = since_fn(a), up = __atomic_load_n(&u->pk_unpack_ms, __ATOMIC_RELAXED);
-    if (!since || (int32_t)(now_ms - since) < (int32_t)pp->cold_ms ||
-        (up && (int32_t)(now_ms - up) < (int32_t)pp->cold_ms))
+    // MKW_PACK_BACKOFF=2: a unit read back once stays unpacked. Moving the pack's work to other threads or into
+    // slices changed nothing (28/11/2026: PACK_SLICE and an unpack-ahead thread, in-race A/Bs), so the lever left is
+    // fewer pack and unpack cycles: memory a lap reads again is not cold, whatever its cold time.
+    uint32_t bounces = __atomic_load_n(&u->pk_bounces, __ATOMIC_RELAXED);
+    if (pp->backoff == 2 && bounces) return pk_skip(SK_YOUNG), 0;
+    uint32_t cold = pp->cold_ms << (pp->backoff ? bounces : 0);
+    if (!since || (int32_t)(now_ms - since) < (int32_t)cold || (up && (int32_t)(now_ms - up) < (int32_t)cold))
         return pk_skip(SK_YOUNG), 0;
     uint64_t need = sizeof(PackBlob) + pk_cbound + (pp->verify ? PS5_MEM_UNIT : 0);
     if (__atomic_load_n(&pk_store_bytes, __ATOMIC_RELAXED) + need > pp->store_cap) return pk_skip(SK_STORE), 1;
@@ -1387,14 +1709,14 @@ static int pk_unit(Ps5MixedBlock *u, RangeKind kind, const PlatPackParams *pp, i
             __atomic_store_n(&u->pk_fail_freeze, fz, __ATOMIC_RELAXED);
             return pk_skip(SK_RATIO), 0;
         }
-        b = malloc(sizeof *b + c);
-        uint8_t *raw = pp->verify ? malloc(PS5_MEM_UNIT) : NULL;
+        uint32_t bslot = 0, rslot = 0;
+        b = pks_alloc(sizeof *b + c, &bslot);
+        uint8_t *raw = pp->verify && b ? pks_alloc(PS5_MEM_UNIT, &rslot) : NULL;
         if (!b || (pp->verify && !raw)) {
-            free(b), free(raw);
+            pks_free(b), pks_free(raw);
             return pk_skip(SK_STORE), 1;
         }
-        *b = (PackBlob){.raw = raw, .csize = (uint32_t)c,
-                        .bytes = (uint32_t)(sizeof *b + c + (raw ? PS5_MEM_UNIT : 0))};
+        *b = (PackBlob){.raw = raw, .csize = (uint32_t)c, .bytes = bslot + rslot};
         memcpy(b->data, pk_cbuf, c);
         if (raw) memcpy(raw, pk_copy, PS5_MEM_UNIT);
     }
@@ -1418,10 +1740,11 @@ static int pk_unit(Ps5MixedBlock *u, RangeKind kind, const PlatPackParams *pp, i
     }
     unit_unlock(u);
     if (!done) {
-        if (b) free(b->raw), free(b);
+        if (b) pks_free(b->raw), pks_free(b);
         return pk_skip(why >= 0 ? why : SK_OTHER), 0;
     }
-    *freed += PS5_MEM_UNIT;
+    // What the pool got back: the unit less the store's slots for it (with MKW_PACK_VERIFY's copy, nothing).
+    *freed += !b ? PS5_MEM_UNIT : b->bytes < PS5_MEM_UNIT ? PS5_MEM_UNIT - b->bytes : 0;
     if (b) {
         __atomic_add_fetch(&pk_packs, 1, __ATOMIC_RELAXED);
         __atomic_add_fetch(&pk_raw_in, PS5_MEM_UNIT, __ATOMIC_RELAXED);
@@ -1470,19 +1793,28 @@ uint64_t plat_mem_pack(const PlatPackParams *pp) {
     memset(pk_pass_skip, 0, sizeof pk_pass_skip);
     pk_pass_frozen = 0;
     uint64_t freed = 0, t0 = plat_now_ns(), deadline = pp->budget_us ? t0 + pp->budget_us * 1000ull : UINT64_MAX;
-    // The store is the C heap, the payload's flexible memory: a floor kept for everything else that allocates there.
-    size_t flex = 0;
-    if (sceKernelAvailableFlexibleMemorySize(&flex) == 0 && flex < ((size_t)PK_FLEX_FLOOR_MIB << 20)) {
-        pk_pass_skip[SK_STORE]++;
-    } else {
-        uint64_t start = pk_cursor;
-        if (!pk_walk(start, UINT64_MAX, pp, frozen_fn, since_fn, deadline, &freed) &&
-            !pk_walk(0, start, pp, frozen_fn, since_fn, deadline, &freed))
-            pk_cursor = 0;
-    }
+    // The store is direct memory (pks_alloc), so no floor of flexible memory holds the pass back any more.
+    uint64_t start = pk_cursor;
+    if (!pk_walk(start, UINT64_MAX, pp, frozen_fn, since_fn, deadline, &freed) &&
+        !pk_walk(0, start, pp, frozen_fn, since_fn, deadline, &freed))
+        pk_cursor = 0;
     for (int i = 0; i < PK_SKIPS; i++) __atomic_store_n(&pk_last_skip[i], pk_pass_skip[i], __ATOMIC_RELAXED);
     __atomic_store_n(&pk_last_frozen, pk_pass_frozen, __ATOMIC_RELAXED);
     __atomic_add_fetch(&pk_passes, 1, __ATOMIC_RELAXED);
+    return freed;
+}
+
+// MKW_PACK_TEXFREE (vk_mem_upload.c pack_step): one pass over [lo, hi) only, the main pass's cursor left where it is.
+// The caller freezes the regions first; the units' own checks (frozen, GPU, early-read, ratio, store) hold as in
+// plat_mem_pack.
+uint64_t plat_mem_pack_range(uint64_t lo, uint64_t hi, const PlatPackParams *pp) {
+    int (*frozen_fn)(uint64_t) = __atomic_load_n(&g_frozen_hook, __ATOMIC_ACQUIRE);
+    uint32_t (*since_fn)(uint64_t) = __atomic_load_n(&g_frozen_ms_hook, __ATOMIC_ACQUIRE);
+    if (!pp || !pp->target_bytes || lo >= hi || !frozen_fn || !since_fn || !pk_init()) return 0;
+    uint64_t freed = 0, cursor = pk_cursor;
+    uint64_t deadline = pp->budget_us ? plat_now_ns() + pp->budget_us * 1000ull : UINT64_MAX;
+    pk_walk(lo, hi, pp, frozen_fn, since_fn, deadline, &freed);
+    pk_cursor = cursor;
     return freed;
 }
 
@@ -1490,8 +1822,8 @@ void plat_mem_pack_collect(void) {
     for (PackBlob *b = __atomic_exchange_n(&pk_free, NULL, __ATOMIC_ACQUIRE), *next; b; b = next) {
         next = b->next;
         __atomic_sub_fetch(&pk_store_bytes, b->bytes, __ATOMIC_RELAXED);
-        free(b->raw);
-        free(b);
+        pks_free(b->raw);
+        pks_free(b);
     }
 }
 
@@ -1502,9 +1834,11 @@ static void pk_backed_note(char *out, size_t cap) {
     size_t units = 0, flex = 0;
     for (int i = 0; i < 3; i++) units += __atomic_load_n(&packed_units[i], __ATOMIC_RELAXED);
     int frc = sceKernelAvailableFlexibleMemorySize(&flex);
-    snprintf(out, cap, ", packed %zu MiB in %.1f MiB (store %.1f MiB; flex free %zu MiB)", (units * PS5_MEM_UNIT) >> 20,
-             __atomic_load_n(&pk_packed_bytes, __ATOMIC_RELAXED) / 1048576.0,
-             __atomic_load_n(&pk_store_bytes, __ATOMIC_RELAXED) / 1048576.0, frc == 0 ? flex >> 20 : 0);
+    snprintf(out, cap,
+             ", packed %zu MiB in %.1f MiB (store %.1f MiB in %llu direct-memory slabs of 1 MiB; flex free %zu MiB)",
+             (units * PS5_MEM_UNIT) >> 20, __atomic_load_n(&pk_packed_bytes, __ATOMIC_RELAXED) / 1048576.0,
+             __atomic_load_n(&pk_store_bytes, __ATOMIC_RELAXED) / 1048576.0,
+             (unsigned long long)__atomic_load_n(&pks_slabs, __ATOMIC_RELAXED), frc == 0 ? flex >> 20 : 0);
 }
 
 void plat_mem_pack_summary(char *out, size_t cap) {
@@ -1545,6 +1879,176 @@ void plat_mem_pack_summary(char *out, size_t cap) {
     }
 #undef X
 #undef L
+}
+
+// ---- MKW_COLD_CENSUS: how much of the game's memory sits unwritten, by 64 KiB unit (count only, nothing changes)
+// MKW_PACK packs only units of a frozen 2 MiB region (mem_frozen), and freeze candidates come only from the regions the
+// replay checks for live textures and buffers (vk_mem_gen.c snap_regions): in four 1.8.0 Grand Prix runs (24/11/2026)
+// it never found a frozen unit, while ~1.2 GiB of one pool is earlier courses' data (memgrow2, 16/11/2026). This
+// measures what a unit-level cold tracker could pack before one is written: each committed unit of the heap and alias
+// ranges is hashed in turn on the governor's thread (no page protection, so neither the game nor the write watch sees
+// it), and a unit whose hash did not change for N seconds counts as cold for N. A sample of the cold ones is compressed
+// as plat_mem_pack would (ZSTD level 1, PK_MAX_PCT) to estimate what packing them would give back. Reads are not seen:
+// a cold unit the game still reads would unpack on its first read.
+enum { CC_BUCKETS = 5, CC_SAMPLE_EVERY = 16, CC_FEED_PER_STEP = 32 };   // regions frozen a tick at most
+static const uint32_t cc_bucket_s[CC_BUCKETS] = {0, 30, 60, 120, 300};   // age at least this many seconds
+static uint64_t cc_cursor;
+static uint64_t cc_cycle_t0;
+static uint64_t cc_units[3][CC_BUCKETS], cc_new[3], cc_zero[3], cc_skip[3], cc_packed[3];
+static uint64_t cc_s_units, cc_s_raw, cc_s_comp, cc_s_fit, cc_ns, cc_cycles;
+
+static uint64_t cc_hash(const uint64_t *q) {   // four independent lanes: ~1 byte a cycle less than a serial chain
+    uint64_t a = 0x9e3779b97f4a7c15ull, b = 0xc2b2ae3d27d4eb4full, c = 0x165667b19e3779f9ull, d = 0x27d4eb2f165667c5ull;
+    for (size_t k = 0; k < PS5_MEM_UNIT / sizeof *q; k += 4) {
+        a = (a ^ q[k]) * 0x100000001b3ull, b = (b ^ q[k + 1]) * 0x100000001b3ull;
+        c = (c ^ q[k + 2]) * 0x100000001b3ull, d = (d ^ q[k + 3]) * 0x100000001b3ull;
+    }
+    return a ^ (b >> 1) ^ (c << 3) ^ (d >> 5);
+}
+
+// One unit, its lock held: 1 when it was read (*h its hash, *zero), 0 when it cannot be read without a fault or a thaw.
+static int cc_read_locked(Ps5MixedBlock *u, uint64_t a, uint64_t *h, bool *zero, bool sample) {
+    if (!u->backing.committed || !u->live_pages || prot_watch_has_gpu(a, PS5_MEM_UNIT)) return 0;
+    for (size_t p = 0; p < PS5_MEM_UNIT / PAGE; ++p)
+        if (u->pages[p] < PS5_GUEST_READ || prot_watch_is_early(a + p * PAGE)) return 0;
+    const uint64_t *q = (const uint64_t *)(uintptr_t)u->backing.address;
+    *zero = true;
+    for (size_t k = 0; k < PS5_MEM_UNIT / sizeof *q && *zero; ++k) *zero = !q[k];
+    *h = *zero ? 0 : cc_hash(q);
+    if (sample && !*zero) memcpy(pk_copy, q, PS5_MEM_UNIT);
+    return 1;
+}
+
+// What cc_unit found: the cold feed freezes a 2 MiB region only when none of its units is CC_HOT or CC_SKIP.
+enum { CC_NONE, CC_PACKED, CC_SKIP, CC_ZERO, CC_HOT, CC_COLD };
+
+// One unit; cold for the feed when unchanged for at least freeze_s seconds. want_sample: run ZSTD ratio sampling
+// for MKW_COLD_CENSUS diagnostics (skipped when only feeding MKW_PACK, avoiding extra CPU/L3 work mid-race).
+static int cc_unit(Ps5MixedBlock *u, RangeKind kind, uint64_t a, uint32_t now_ms, uint32_t freeze_s, bool want_sample) {
+    if (__atomic_load_n(&u->pack, __ATOMIC_ACQUIRE)) return cc_packed[kind]++, CC_PACKED;
+    if (!__atomic_load_n(&u->backing.committed, __ATOMIC_ACQUIRE)) return CC_NONE;
+    int32_t d = u->cc_changed_ms ? (int32_t)(now_ms - u->cc_changed_ms) : 0;   // signed: a stored | 1 can be 1 ms ahead
+    uint32_t age_s = d > 0 ? (uint32_t)d / 1000u : 0;
+    bool sample = want_sample && u->cc_changed_ms && age_s >= cc_bucket_s[1] && !((a / PS5_MEM_UNIT) % CC_SAMPLE_EVERY);
+    uint64_t h = 0;
+    bool zero = false;
+    unit_lock(u);
+    int ok = cc_read_locked(u, a, &h, &zero, sample);
+    unit_unlock(u);
+    if (!ok) return cc_skip[kind]++, CC_SKIP;
+    if (zero) return cc_zero[kind]++, CC_ZERO;
+    uint32_t h32 = (uint32_t)(h ^ h >> 32) | 1;
+    if (!u->cc_changed_ms || u->cc_hash != h32) {   // first sight, or written since the last
+        if (!u->cc_changed_ms) cc_new[kind]++;
+        else cc_units[kind][0]++;
+        u->cc_hash = h32, u->cc_changed_ms = now_ms | 1;
+        return CC_HOT;
+    }
+    int b = CC_BUCKETS - 1;
+    while (b > 0 && age_s < cc_bucket_s[b]) b--;
+    cc_units[kind][b]++;
+    if (sample) {
+        size_t c = ZSTD_compressCCtx(pk_cctx, pk_cbuf, pk_cbound, pk_copy, PS5_MEM_UNIT, 1);
+        if (!ZSTD_isError(c)) {
+            cc_s_units++, cc_s_raw += PS5_MEM_UNIT, cc_s_comp += c;
+            if (c * 100 <= (size_t)PS5_MEM_UNIT * PK_MAX_PCT) cc_s_fit++;
+        }
+    }
+    return age_s >= freeze_s ? CC_COLD : CC_HOT;
+}
+
+// The cold feed (MKW_PACK): the 2 MiB region the walk is in, judged once the walk leaves it.
+static uint64_t cc_reg = UINT64_MAX;
+static int cc_reg_cold, cc_reg_bad;
+static uint64_t cc_feed_frozen, cc_feed_refused, cc_feed_capped;
+
+static void cc_region_end(int (*freeze_fn)(uint64_t), unsigned *budget) {
+    if (cc_reg != UINT64_MAX && freeze_fn && cc_reg_cold && !cc_reg_bad) {
+        int (*frozen_fn)(uint64_t) = __atomic_load_n(&g_frozen_hook, __ATOMIC_ACQUIRE);
+        int already = frozen_fn && frozen_fn(cc_reg);
+        if (!already && !*budget) cc_feed_capped++;   // the next walk offers it again
+        else if (!already) {
+            (*budget)--;
+            if (freeze_fn(cc_reg)) cc_feed_frozen++;
+            else cc_feed_refused++;
+        }
+    }
+    cc_reg = UINT64_MAX, cc_reg_cold = cc_reg_bad = 0;
+}
+
+static void cc_summary(char *out, size_t cap, uint64_t cycle_ns) {
+    const double M = (double)PS5_MEM_UNIT / 1048576.0;
+    uint64_t cold[CC_BUCKETS] = {0}, all = 0;
+    for (int k = 1; k < 3; k++)
+        for (int b = 0; b < CC_BUCKETS; b++) cold[b] += cc_units[k][b], all += cc_units[k][b];
+    // MiB unchanged for at least 30 s; what packing those would free at the sample's ratio, units that fit counted only
+    double c30 = 0;
+    for (int b = 1; b < CC_BUCKETS; b++) c30 += (double)cold[b] * M;
+    double fit = cc_s_units ? (double)cc_s_fit / (double)cc_s_units : 0.0;
+    double ratio = cc_s_raw ? (double)cc_s_comp / (double)cc_s_raw : 0.0;
+    uint64_t heap30 = 0, alias30 = 0;
+    for (int b = 1; b < CC_BUCKETS; b++) heap30 += cc_units[RANGE_HEAP][b], alias30 += cc_units[RANGE_ALIAS][b];
+    snprintf(out, cap,
+             "cycle %llu in %.1f s (%.1f ms of hashing); heap+alias units by time unchanged: <30 s %.1f MiB, "
+             "30-60 s %.1f, 60-120 s %.1f, 120-300 s %.1f, >=300 s %.1f MiB (heap %.1f / alias %.1f MiB >=30 s); "
+             "new %.1f, all zero %.1f, unreadable %.1f, packed %.1f MiB; cold sample %llu units: %.0f%% compress to "
+             "<=%d%%, ratio %.2f -> packing the >=30 s ones would free ~%.1f MiB; cold feed: %llu regions frozen, %llu "
+             "refused, %llu left for the next walk",
+             (unsigned long long)cc_cycles, cycle_ns / 1e9, cc_ns / 1e6, cold[0] * M, cold[1] * M, cold[2] * M,
+             cold[3] * M, cold[4] * M, heap30 * M, alias30 * M, (cc_new[1] + cc_new[2]) * M,
+             (cc_zero[1] + cc_zero[2]) * M, (cc_skip[1] + cc_skip[2]) * M, (cc_packed[1] + cc_packed[2]) * M,
+             (unsigned long long)cc_s_units, fit * 100.0, PK_MAX_PCT, ratio, c30 * fit * (1.0 - ratio),
+             (unsigned long long)cc_feed_frozen, (unsigned long long)cc_feed_refused,
+             (unsigned long long)cc_feed_capped);
+    cc_feed_frozen = cc_feed_refused = cc_feed_capped = 0;
+    (void)all;
+    memset(cc_units, 0, sizeof cc_units), memset(cc_new, 0, sizeof cc_new), memset(cc_zero, 0, sizeof cc_zero);
+    memset(cc_skip, 0, sizeof cc_skip), memset(cc_packed, 0, sizeof cc_packed);
+    cc_s_units = cc_s_raw = cc_s_comp = cc_s_fit = cc_ns = 0;
+}
+
+int plat_mem_cold_census_step(uint32_t budget_us, uint32_t freeze_s, int (*freeze_fn)(uint64_t), char *out,
+                              size_t cap) {
+    if (!pk_init()) return 0;
+    uint64_t t0 = plat_now_ns(), deadline = t0 + (uint64_t)budget_us * 1000ull;
+    if (!cc_cycle_t0) cc_cycle_t0 = t0;
+    uint32_t now_ms = (uint32_t)plat_now_ms();
+    unsigned n = 0, feed = CC_FEED_PER_STEP;
+    int done = 1;   // the walk reached the end: a cycle is complete
+    for (VmRange *r = __atomic_load_n(&ranges, __ATOMIC_ACQUIRE); r && done;
+         r = __atomic_load_n(&r->next, __ATOMIC_ACQUIRE)) {
+        if (r->end <= cc_cursor || r->host || !r->chunks || (r->kind != RANGE_HEAP && r->kind != RANGE_ALIAS)) continue;
+        for (size_t c = 0; c < r->chunk_count && done; ++c) {
+            uint64_t cbase = r->base + ((uint64_t)c << CHUNK_SHIFT);
+            if (cbase + CHUNK_SIZE <= cc_cursor) continue;
+            Ps5MixedBlock *chunk = __atomic_load_n(&r->chunks[c], __ATOMIC_ACQUIRE);
+            if (!chunk) continue;
+            for (size_t i = 0; i < CHUNK_UNITS; ++i) {
+                uint64_t a = cbase + (uint64_t)i * PS5_MEM_UNIT;
+                if (a < cc_cursor) continue;
+                if (a >= r->end) break;
+                if (!(++n & 15) && plat_now_ns() > deadline) { cc_cursor = a, done = 0; break; }
+                if (a >> 21 != cc_reg >> 21) cc_region_end(freeze_fn, &feed), cc_reg = a & ~((1ull << 21) - 1);
+                int k = cc_unit(&chunk[i], r->kind, a, now_ms, freeze_s, out != NULL && cap > 0);
+                if (k == CC_COLD) cc_reg_cold++;
+                else if (k == CC_HOT || k == CC_SKIP) cc_reg_bad = 1;
+            }
+        }
+    }
+    cc_ns += plat_now_ns() - t0;
+    if (!done) return 0;
+    cc_region_end(freeze_fn, &feed);
+    uint64_t now = plat_now_ns();
+    cc_cycles++;
+    if (out && cap) cc_summary(out, cap, now - cc_cycle_t0);
+    else {
+        cc_feed_frozen = cc_feed_refused = cc_feed_capped = 0;
+        memset(cc_units, 0, sizeof cc_units), memset(cc_new, 0, sizeof cc_new), memset(cc_zero, 0, sizeof cc_zero);
+        memset(cc_skip, 0, sizeof cc_skip), memset(cc_packed, 0, sizeof cc_packed);
+        cc_s_units = cc_s_raw = cc_s_comp = cc_s_fit = cc_ns = 0;
+    }
+    cc_cursor = 0, cc_cycle_t0 = now;
+    return out && cap ? 1 : 0;
 }
 
 uint64_t plat_mem_backed_bytes(uint64_t addr, uint64_t size) {

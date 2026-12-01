@@ -17,6 +17,10 @@
 void rec_begin(VkCommandBuffer cb);   // the submitting thread, sub_lock held
 void rec_end(void);                   // waits for the recorder; no-op when rec_begin did not start it
 void rec_drain(void);                 // waits until the recorder made every call queued so far
+// The submitting thread records directly for a section whose extension or driver calls must stay on this thread.
+// suspend drains the part first and returns the state resume must restore; it does not end the replay part.
+int rec_suspend(void);
+void rec_resume(int saved);
 void rec_stats_log(void);             // MKW_TRACE=perf: packets, bytes, drains and waits since the last call
 
 // Extension commands called through device function pointers.
@@ -41,6 +45,13 @@ void rec_blend_equation(PFN_vkCmdSetColorBlendEquationEXT fn, VkCommandBuffer cb
                         const VkColorBlendEquationEXT *v);
 void rec_write_mask(PFN_vkCmdSetColorWriteMaskEXT fn, VkCommandBuffer cb, uint32_t first, uint32_t n,
                     const VkColorComponentFlags *v);
+#ifdef VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME
+void rec_bind_desc_bufs(PFN_vkCmdBindDescriptorBuffersEXT fn, VkCommandBuffer cb, uint32_t n,
+                        const VkDescriptorBufferBindingInfoEXT *infos);
+void rec_set_desc_buf_offsets(PFN_vkCmdSetDescriptorBufferOffsetsEXT fn, VkCommandBuffer cb, VkPipelineBindPoint bp,
+                              VkPipelineLayout layout, uint32_t first, uint32_t n, const uint32_t *idx,
+                              const VkDeviceSize *offs);
+#endif
 
 #define REC_CMDS(X)                                                                                                       \
     X(BeginQuery, (VkCommandBuffer cb, VkQueryPool p, uint32_t q, VkQueryControlFlags f), (cb, p, q, f))                  \

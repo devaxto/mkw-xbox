@@ -7,9 +7,11 @@
 // Objects are stored in place in the NVN object memory the game provides (nvn_obj.h); every argument is read from the
 // AAPCS64 registers (host.h arg_x / arg_p) and every result returned with ret_x.
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include "bench.h"
 #include "cfg.h"
 #include "gfx.h"
 #include "host.h"
@@ -58,10 +60,29 @@ void nvn_guest_written(uint64_t addr, uint64_t size) {
 // memcpy of pool storage the GPU rendered into must copy what the GPU wrote: TotK moves its generated grass maps
 // between pools with memcpy. Copies below 1 KiB skip the check; the copy itself is memmove, as overlapping
 // arguments are undefined for memcpy anyway.
+// MKW_MEMCPY_HOLD (default 0, 1 in the PS5 profile: cfg.c has the A/B; "ab" to compare): a copy or fill of MEMCPY_HOLD_MIN bytes or more holds
+// its destination first (plat_mem_back_hold_as: the units it needs backed, a packed one unpacked, in one pass, and the
+// write watch's armed pages made writable with one protection call per run of adjacent pages), instead of a fault on
+// every 64 KiB the stores reach (prot_watch_fault, batched 4 pages at most: more overshot the write and re-uploaded
+// textures for nothing). Fault storms of 28/11/2026 (storm bench, 1.8.0 GP): 60-95 % of the faults of every frame with
+// 64 or more came from libc's copy behind this override, sequential runs over 4-5 2 MiB regions (8-10 MiB) about every
+// 4 frames, 130-374 faults in the frames of the 1 % low at 40-90 us each, with the packed units' unpacks in the same
+// frames. The pages end up written as the faults would leave them; the range is exact, so nothing more is marked.
+#define MEMCPY_HOLD_MIN (64u << 10)
+static int guest_write_hold(uint64_t dst, uint64_t n) {
+    static int mode = -1;
+    if (n < MEMCPY_HOLD_MIN) return 0;
+    int m = __atomic_load_n(&mode, __ATOMIC_RELAXED);
+    if (m < 0) __atomic_store_n(&mode, m = rt_knob("MEMCPY_HOLD", "0"), __ATOMIC_RELAXED);
+    return RT_KNOB_ON(m) && plat_mem_back_hold_as(dst, (size_t)n, PLAT_BACK_WRITE_FAULT);
+}
+
 static void ov_memcpy(Cpu *c) {
     uint64_t dst = arg_x(c, 0), src = arg_x(c, 1), n = arg_x(c, 2);
     if (n >= 1024) gfx_backend()->guest_read(src, n);
+    int held = guest_write_hold(dst, n);
     memmove((void *)(uintptr_t)dst, (const void *)(uintptr_t)src, n);
+    if (held) plat_mem_back_release(dst, (size_t)n);
     ret_x(c, dst);
 }
 HOST_OVERRIDE("memcpy", ov_memcpy);
@@ -74,8 +95,10 @@ HOST_OVERRIDE("memcpy", ov_memcpy);
 // unit for any faulting rip; Linux: userfaultfd write protection; Windows: MEM_WRITE_WATCH). memset reads no guest
 // bytes, so there is no guest_read as in memcpy. Called through every module's PLT (main, sdk, subsdk0).
 void ov_memset_host(Cpu *c) {
-    uint64_t dst = arg_x(c, 0);
-    memset((void *)(uintptr_t)dst, (int)(uint8_t)arg_x(c, 1), (size_t)arg_x(c, 2));
+    uint64_t dst = arg_x(c, 0), n = arg_x(c, 2);
+    int held = guest_write_hold(dst, n);   // (MKW_MEMCPY_HOLD, above)
+    memset((void *)(uintptr_t)dst, (int)(uint8_t)arg_x(c, 1), (size_t)n);
+    if (held) plat_mem_back_release(dst, (size_t)n);
     ret_x(c, dst);
 }
 // MKW_HOST_MEMSET (default 1; "ab" to compare in one run; 0: the game's own through rt_original): an observer rather
@@ -303,7 +326,8 @@ static void *own_storage_take(uint64_t size) {
             own_storage[i].used = 1, m = own_storage[i].mem;
     for (int i = 0; i < 4 && !m; i++)
         if (!own_storage[i].mem && (m = plat_mem_alloc((size_t)size)))
-            own_storage[i].mem = m, own_storage[i].size = size, own_storage[i].used = 1;
+            own_storage[i].mem = m, own_storage[i].size = size, own_storage[i].used = 1,
+            plat_mem_name(m, (size_t)size, "mkw nvn own storage");
     plat_mutex_unlock(&pool_lock);
     return m;
 }
@@ -313,6 +337,79 @@ static void own_storage_give_back(const void *mem) {
     for (int i = 0; i < 4; i++)
         if (own_storage[i].mem == mem) own_storage[i].used = 0;
     plat_mutex_unlock(&pool_lock);
+}
+
+// MKW_MEM_POOL_LABELS=1 (diagnosis): the game's storage of each pool is labelled with its flags ("[anon:mkw pool
+// 0x24]") while the pool lives, so tools/run/memwatch.py tells how much of the game's resident memory each kind of
+// pool holds (CPU_NO_ACCESS storage the game never touches, data the GPU already has a copy of). A CPU_NO_ACCESS
+// pool's storage in RAM is logged when it is set up and when it goes: in RAM at setup, the game had used that memory
+// before; gained in between, something touched it while the pool lived. Off by default: a label takes the process's
+// map lock, thousands of times while a course loads.
+static void pool_label(const pool_t *o, int live) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = cfg_get("MKW_MEM_POOL_LABELS");
+        on = e && *e && *e != '0';
+    }
+    if (!on || !o->game_mem || ((uintptr_t)o->game_mem & 0xfff)) return;
+    char name[40];
+    snprintf(name, sizeof name, live ? "mkw pool %#x" : "mkw guest pool freed", o->flags);
+    plat_mem_name(o->game_mem, (size_t)o->size, name);
+    if (!(o->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS)) return;
+    // At setup, how many of those pages hold only zeros: dropping those loses nothing.
+    static const uint8_t zero[4096];
+    int64_t zeros = 0;
+    for (uint64_t off = 0; live && off + 4096 <= o->size; off += 4096)
+        if (plat_mem_resident(o->game_mem + off, 4096) == 4096 && !memcmp(o->game_mem + off, zero, 4096)) zeros += 4;
+    rt_log("mem: pool %p+%#llx flags %#x %s: %lld KiB of its storage in RAM, %lld KiB of it zeros", (void *)o->game_mem,
+           (unsigned long long)o->size, o->flags, live ? "set up" : "finalized",
+           (long long)plat_mem_resident(o->game_mem, (size_t)o->size) / 1024, (long long)zeros);
+}
+
+// MKW_POOL_LOG (on in a MKW_BENCH run, vk_memory.c): who makes each pool of POOL_CHAIN_MIN or more, as the guest's
+// frame chain (x30, then the x29 records, as main.c guest_frames reads them for a fatal stop). The Knockout Tour's
+// guest growth is one 2,372 MiB CPU-only pool made at boot inside the game's ModuleSystem heap (heap census, koCEN
+// 27/11/2026), run by an allocator of the game's own: the chain names the code that owns it.
+#define POOL_CHAIN_MIN (64ull << 20)
+
+// agl::TextureDataMgr's texture pool (1.8.0): the pool its heap setup main+0xb2d8c0 makes through the pool wrapper
+// main+0xa91980, whose call returns to main+0xb2d9c8 (koOWN, 27/11/2026: 2,372 MiB, flags 0x24). heap_census.c walks
+// the compactible heap that manages it, whose control object lies right after the storage.
+uint64_t nvn_agl_tex_pool_base, nvn_agl_tex_pool_size;
+static void agl_tex_pool_note(const Cpu *c, const pool_t *o) {
+    if (o->size < (1ull << 30) || rt_version()->number != 180) return;
+    uint64_t want = rt_main_addr(0xb2d9c8), fp = c->x[29];
+    for (int k = 0; k < 3 && fp && !(fp & 7) && plat_mem_readable(fp, 16); k++) {
+        uint64_t next = *(const uint64_t *)(uintptr_t)fp, lr = *(const uint64_t *)(uintptr_t)(fp + 8);
+        if (lr == want) {
+            __atomic_store_n(&nvn_agl_tex_pool_size, o->size, __ATOMIC_RELAXED);
+            __atomic_store_n(&nvn_agl_tex_pool_base, (uint64_t)(uintptr_t)o->game_mem, __ATOMIC_RELEASE);
+            rt_log("nvn: agl::TextureDataMgr's texture pool %p, %.1f MiB", (void *)o->game_mem, o->size / 1048576.0);
+            return;
+        }
+        if (next <= fp) break;
+        fp = next;
+    }
+}
+
+static void pool_chain_log(const Cpu *c, const pool_t *o) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = cfg_get("MKW_POOL_LOG");
+        on = e && *e ? atoi(e) != 0 : bench_on();
+    }
+    if (!on || o->size < POOL_CHAIN_MIN) return;
+    char line[1024], d[128];
+    int n = snprintf(line, sizeof line, "nvn: pool %p %.1f MiB flags %#x made from %s", (void *)o->game_mem,
+                     o->size / 1048576.0, o->flags, ldr_describe(c->x[30], d, sizeof d));
+    uint64_t fp = c->x[29];
+    for (int k = 0; k < 12 && fp && !(fp & 7) && plat_mem_readable(fp, 16) && n < (int)sizeof line; k++) {
+        uint64_t next = *(const uint64_t *)(uintptr_t)fp, lr = *(const uint64_t *)(uintptr_t)(fp + 8);
+        n += snprintf(line + n, sizeof line - n, " < %s", ldr_describe(lr, d, sizeof d));
+        if (next <= fp || next - fp > (64u << 20)) break;
+        fp = next;
+    }
+    rt_log("%s", line);
 }
 
 // NVNboolean nvnMemoryPoolInitialize(NVNmemoryPool *p, const NVNmemoryPoolBuilder *b)
@@ -344,6 +441,8 @@ NVN_API(nvnMemoryPoolInitialize) {
         ok = 0;
     }
     if (ok && pool_gpu_visible(o)) index_add(o);
+    if (ok) pool_label(o, 1);
+    if (ok) pool_chain_log(c, o), agl_tex_pool_note(c, o);
     if (!ok) {
         if (nvn_gpu_only((uintptr_t)o->mem)) gva_free((uintptr_t)o->mem);
         o->magic = 0;
@@ -358,6 +457,7 @@ NVN_API(nvnMemoryPoolFinalize) {
     pool_t *o = arg_p(c, 0);
     if (o->magic != NVN_POOL_MAGIC) return;
     if (pool_gpu_visible(o)) index_del(o);
+    pool_label(o, 0);
     gfx_backend()->pool_fini(o);
     if (nvn_gpu_only((uintptr_t)o->mem)) gva_free((uintptr_t)o->mem);
     if (!o->game_mem) own_storage_give_back(o->mem);
@@ -558,6 +658,7 @@ static void sync_wait_note(uint64_t fence, uint64_t ns, uint64_t issued_at_start
     static uint64_t n[4], t[4], total;
     int k = nvn_fence_frame_rel(fence);
     __atomic_fetch_add(&n[k], 1, __ATOMIC_RELAXED), __atomic_fetch_add(&t[k], ns, __ATOMIC_RELAXED);
+    perf_ledger(fence > issued_at_start ? PERF_LG_SYNC_REPLAY : PERF_LG_SYNC_GPU, ns);
     if (fence > issued_at_start) __atomic_fetch_add(&sw_rep_n, 1, __ATOMIC_RELAXED), __atomic_fetch_add(&sw_rep_ns, ns, __ATOMIC_RELAXED);
     else __atomic_fetch_add(&sw_gpu_n, 1, __ATOMIC_RELAXED), __atomic_fetch_add(&sw_gpu_ns, ns, __ATOMIC_RELAXED);
     if (__atomic_add_fetch(&total, 1, __ATOMIC_RELAXED) % 600) return;

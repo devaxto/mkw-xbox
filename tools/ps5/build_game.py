@@ -9,8 +9,18 @@ build with `tools/build/build.py --pgo-gen`, same generated tree): objects in `g
 build without it keeps its own, and the clang warnings about functions whose profile is missing or out of date
 are summed up at the end (a generator change since the profile shows there).
 `--gen-opt O2` compiles the generated C at -O2 instead of -O1 (objects in `lift-O2` / `lift-pgo-O2`): plain -O2 lost
-to -O1 (more instructions and memory operands in the hottest functions, docs/project/roadmap.md), but with a profile clang
+to -O1 (more instructions and memory operands in the hottest functions, docs/ps5/roadmap.md), but with a profile clang
 optimizes only the hot code and keeps the cold paths small, so -O2 is meant to be measured together with --pgo-use.
+
+The runtime itself (everything but the generated C: the replay, the memory layer, the kernel) has its own switches,
+for a profile taken on the console (the PS5 SDK has no profile runtime, so the PC's could only profile the game code):
+`--pgo-gen-runtime` instruments it (clang's front end, value profiling off) and links compiler-rt's buffer writer,
+built here from LLVM 21.1.8's source (`--profile-rt-src`, the clang the SDK runs), with runtime/core/diag/pgo_ps5_rt.c;
+the run writes logs/mkw-pgo-<pid>-*.profraw beside mkw.log (MKW_PGO_AT, core/diag/pgo.c). `--pgo-use-runtime FILE`
+compiles it with the merged profile (`llvm-profdata merge`). `--lto thin` compiles it as ThinLTO bitcode, compiled to
+code in the relocatable links (`ld.lld -r`, given `-mllvm -emulated-tls` as prospero-lld gives the final link: the
+console needs it and the code generation of a link does not take it from the objects). Each combination has its own
+object folder (game-objects/rt-gen, rt-pgo, rt-lto, rt-pgo-lto), so switching between them recompiles nothing twice.
 """
 
 import argparse
@@ -28,7 +38,9 @@ from pathlib import Path
 from build_smoke import (APP_SDK, GLM, MESA, ROOT, TEMPLATE, VULKAN, png, require_checkout,
                          require_radv, write_changed)
 from build import game_id, module_glue, port_version
+import hud_layouts  # noqa: E402  (recomp/, on the path through build: patches.c's screen-edge HUD table)
 from ext_glue import ext_sources, ext_table
+from plugin_glue import plugin_ninja, plugin_table
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "i18n"))
 import catalog  # noqa: E402  (tools/i18n: the menu texts of every language, from i18n/*.po)
@@ -40,14 +52,21 @@ TITLE_ID = "PPSA99193"
 TITLE_NAME = "Mario Kart World: Pit Stop"
 ICON = ROOT / "docs/images/icon0.png"
 # param.json flexibleMemorySize, MiB. Flexible and direct memory share the app's budget on the PS5: 1024 left 11,712
-# MiB of direct memory, which long sessions ran out of (docs/project/roadmap.md section 4), while flexible memory peaked at
+# MiB of direct memory, which long sessions ran out of (docs/ps5/roadmap.md section 4), while flexible memory peaked at
 # ~460-490 MiB in use ("flex free 562 MiB" in run pack1, 16/11/2026; task 38's report). 640 keeps ~150 MiB of that
 # spare and should give the direct memory ~384 MiB more; the census line's "dmem free N of M MiB" shows M.
 FLEXIBLE_MIB = 640
+# --pgo-gen-runtime: compiler-rt's profile runtime, the part that lays the raw profile out in memory (no file I/O, no
+# value profiling, no atexit); pgo_ps5_rt.c gives it the section bounds. Its source, LLVM 21.1.8 = the SDK's clang
+# (prospero-llvm-config --version), Apache-2.0 WITH LLVM-exception, fetched into build/, not part of the tree.
+PROFILE_RT_SRC = ROOT / "build/pgo/src/compiler-rt-21.1.8.src"
+PROFILE_RT_FILES = ("InstrProfiling", "InstrProfilingBuffer", "InstrProfilingWriter", "InstrProfilingInternal",
+                    "InstrProfilingVersionVar")   # the raw format version, which front-end instrumentation leaves to it
 RUNTIME = ROOT / "runtime"
 PLATFORM_SOURCES = {
     "common", "prot_watch", "ps5_guest_memory", "ps5_memory", "ps5_mixed", "ps5_loader_io",
-    "ps5_mutex", "ps5_threads", "ps5_fiber", "ps5_recv", "ps5_sys", "sigsample", "fault_guard",
+    "ps5_mutex", "ps5_threads", "ps5_fiber", "ps5_recv", "ps5_sys", "ps5_audio", "ps5_haptics", "sigsample",
+    "fault_guard",
 }
 SDL_EXCLUDES = {
     "gfx_window_sdl.c", "input_sdl.c", "menu_sdl.cpp",
@@ -121,10 +140,13 @@ def ninja_path(path: Path) -> str:
 def compile_objects(sdk: Path, template: Path, includes: list[Path], env: dict[str, str],
                     jobs: int, generated: Path | None, exefs: Path | None,
                     pgo_use: Path | None = None, gen_opt: str = "O1",
-                    gen_frame_pointers: bool = False, ext: list[Path] | None = None) -> tuple[list[Path], bool]:
+                    gen_frame_pointers: bool = False, ext: list[Path] | None = None,
+                    plugins: list[Path] | None = None, rt_gen: bool = False, rt_use: Path | None = None,
+                    lto: bool = False) -> tuple[list[Path], bool]:
     out = WORK / ("game-objects" if generated else "inventory-objects")
     out.mkdir(parents=True, exist_ok=True)
     write_changed(out / "guest_layout.h", ("#pragma once\n" + placement_defines(PROFILE)).encode())
+    write_changed(out / "hud_layouts.h", hud_layouts.header_text().encode())   # as build.py writes it in rt/
     ident = game_id(PROFILE)
     common = ["-march=znver2", "-fPIC", "-fno-strict-aliasing", "-ffunction-sections", "-fdata-sections"]
     include_dirs = sorted({RUNTIME, *(p.parent for p in RUNTIME.rglob("*.h"))})
@@ -142,10 +164,26 @@ def compile_objects(sdk: Path, template: Path, includes: list[Path], env: dict[s
     # -Wprofile-instr-missing: a function the profile does not know, i.e. not compiled in the instrumented build.
     if pgo_use is not None:
         genflags += [f"-fprofile-instr-use={pgo_use}", "-Wprofile-instr-missing"]
+    # The runtime's own (--pgo-gen-runtime, --pgo-use-runtime, --lto): the cc and cxx rules only, never the generated C
+    # (its profile is --pgo-use's) nor compiler-rt's files (the runtime must not count itself)
+    rtflags = []
+    if rt_gen:   # value profiling off: its runtime (InstrProfilingValue.c) allocates and prints, the buffer writer
+        # leaves its data out anyway, and indirect-call promotion is not what this profile is for
+        # The instrumentation through the compiler's own flag, not the driver's -fprofile-instr-generate: for PS
+        # targets the driver also makes each object ask the link for libclang_rt.profile_nosubmission.a (a .deplibs
+        # entry, which -fno-autolink keeps), and the SDK has none; the runtime is linked from source instead
+        rtflags += ["-Xclang", "-fprofile-instrument=clang", "-mllvm", "-enable-value-profiling=false",
+                    "-DMKW_PGO_GEN"]
+    if rt_use is not None:
+        rtflags += [f"-fprofile-instr-use={rt_use}", "-Wprofile-instr-missing"]
+    if lto:
+        rtflags += ["-flto=thin"]
+    variant = ("rt-gen" if rt_gen else "rt-pgo" if rt_use is not None else "rt") + ("-lto" if lto else "")
+    variant = "" if variant == "rt" else variant   # the plain build keeps its objects where they always were
     ninja = []
     for name, compiler, options in (
-        ("cc", "prospero-clang", ["-std=gnu11", *flags]),
-        ("cxx", "prospero-clang++", ["-std=c++17", *flags]),
+        ("cc", "prospero-clang", ["-std=gnu11", *flags, *rtflags]),
+        ("cxx", "prospero-clang++", ["-std=c++17", *flags, *rtflags]),
         ("lift", "prospero-clang", [*genflags]),
     ):
         invocation = shlex.join([str(sdk / "bin" / compiler), *options]).replace("$", "$$")
@@ -169,6 +207,7 @@ def compile_objects(sdk: Path, template: Path, includes: list[Path], env: dict[s
         # Weak so the game-free placeholder links alone while strong modules.o overrides it cleanly.
         defaults_src += "__attribute__((weak)) const RtGame *rt_game_builtin(void) { return 0; }\n"
     defaults_src += ext_table(ext or [])   # extensions linked in (--ext, runtime/core/ext)
+    defaults_src += plugin_table(plugins or [])   # plugins linked in (--plugin; the table is there, empty, without)
     write_changed(defaults, defaults_src.encode())
     files.append((defaults, Path("defaults.c"), "cc"))
     # the menu texts (ui_text.c's text_<lang> arrays), generated as build.py does
@@ -189,6 +228,19 @@ def compile_objects(sdk: Path, template: Path, includes: list[Path], env: dict[s
         for name, _, _ in read_checked(generated, PROFILE):
             files += [(source, Path(lift) / name / source.name, "lift")
                       for source in sorted((generated / name).glob("*.c"))]
+    if rt_gen:
+        prt = PROFILE_RT_SRC / "lib/profile"
+        if not (prt / "InstrProfiling.c").is_file():
+            raise SystemExit(f"--pgo-gen-runtime: no compiler-rt profile source at {prt}; fetch it with\n"
+                             "  mkdir -p build/pgo/src && cd build/pgo/src && curl -LO https://github.com/llvm/"
+                             "llvm-project/releases/download/llvmorg-21.1.8/compiler-rt-21.1.8.src.tar.xz && tar -xf "
+                             "compiler-rt-21.1.8.src.tar.xz compiler-rt-21.1.8.src/lib/profile "
+                             "compiler-rt-21.1.8.src/include/profile")
+        invocation = shlex.join([str(sdk / "bin/prospero-clang"), *common, "-O2", f"-I{PROFILE_RT_SRC / 'include'}",
+                                 "-DCOMPILER_RT_HAS_ATOMICS=1"]).replace("$", "$$")
+        ninja += ["rule prt", f"  command = {invocation} -MMD -MF $out.d -c $in -o $out",
+                  "  depfile = $out.d", "  deps = gcc", "  description = compile $in"]
+        files += [(prt / f"{name}.c", Path("compiler-rt") / f"{name}.c", "prt") for name in PROFILE_RT_FILES]
     # extensions (--ext): each folder's entry point renamed by its define (tools/build/ext_glue.py)
     defines = {}
     for source, define in ext_sources(ext or []):
@@ -197,14 +249,24 @@ def compile_objects(sdk: Path, template: Path, includes: list[Path], env: dict[s
         defines[relative] = define
     objects = []
     for source, relative, rule in files:
-        obj = out / relative.with_suffix(".o")
+        runtime_rule = rule in ("cc", "cxx")
+        obj = out / ((Path(variant) / relative) if variant and runtime_rule else relative).with_suffix(".o")
         obj.parent.mkdir(parents=True, exist_ok=True)
         objects.append(obj)
-        # a new profile in the same file rebuilds the generated code: the profile is an input
-        implicit = f" | {ninja_path(pgo_use)}" if rule == "lift" and pgo_use is not None else ""
+        # a new profile in the same file rebuilds the code it is for: the profile is an input
+        profile = pgo_use if rule == "lift" else rt_use if runtime_rule else None
+        implicit = f" | {ninja_path(profile)}" if profile is not None else ""
         ninja.append(f"build {ninja_path(obj)}: {rule} {ninja_path(source)}{implicit}")
         if relative in defines:
             ninja.append(f"  extra = {defines[relative]}")
+    # plugins (--plugin): each folder compiled as its own library would be and sealed into one object, so its names
+    # never meet the runtime's (tools/build/plugin_glue.py). MKW_PS5_NATIVE tells a plugin it is on the console.
+    tool = lambda name: str(sdk / "bin" / name) if (sdk / "bin" / name).is_file() else name  # noqa: E731
+    plug_lines, plug_objs = plugin_ninja(
+        plugins or [], out, tool("prospero-clang"), tool("prospero-clang++"),
+        [*common, "-O2", "-DMKW_PS5_NATIVE"], tool("ld.lld"), tool("llvm-objcopy"))  # fmt: skip
+    ninja += plug_lines
+    objects += [Path(obj) for obj in plug_objs]
     manifest = out / "build.ninja"
     write_changed(manifest, ("\n".join(ninja) + "\n").encode())
     log = out / "compile.log"
@@ -212,7 +274,7 @@ def compile_objects(sdk: Path, template: Path, includes: list[Path], env: dict[s
         result = subprocess.run(["ninja", "-C", str(out), "-f", str(manifest), "-j", str(jobs), "-k", "0"],
                                 env=env, stdout=stream, stderr=subprocess.STDOUT, check=False)
     print(f"Compile log: {log}", flush=True)
-    if pgo_use is not None:
+    if pgo_use is not None or rt_use is not None:
         pgo_report(log.read_text(errors="replace"))
     failed = {line.removeprefix("FAILED: ").strip() for line in log.read_text().splitlines()
               if line.startswith("FAILED: ")}
@@ -248,7 +310,8 @@ def game_interface(sdk: Path, env: dict[str, str], runtime: Path) -> list[str]:
     return sorted({n for n in out.split() if n.startswith(("rt_", "fnprof_"))})
 
 
-def import_inventory(sdk: Path, objects: list[Path], env: dict[str, str], out: Path, reachable: bool) -> Path | None:
+def import_inventory(sdk: Path, objects: list[Path], env: dict[str, str], out: Path, reachable: bool,
+                     lto_args: list[str] | None = None) -> Path | None:
     if not objects:
         return None
     label = "loader" if reachable else "runtime"
@@ -262,7 +325,7 @@ def import_inventory(sdk: Path, objects: list[Path], env: dict[str, str], out: P
     # whose SDL calls the PS5 has no library for.
     gc = ["--gc-sections", "-u", "main", "-u", "catchReturnFromMain",
           *(f"-u{name}" for name in game_interface(sdk, env, out / "runtime-inventory.o"))] if reachable else []
-    result = subprocess.run([str(sdk / "bin/ld.lld"), "-r", *gc, *map(str, objects), "-o", str(aggregate)],
+    result = subprocess.run([str(sdk / "bin/ld.lld"), "-r", *gc, *(lto_args or []), *map(str, objects), "-o", str(aggregate)],
                             env=env, text=True, capture_output=True, check=False)
     log.write_text(result.stdout + result.stderr)
     if result.returncode:
@@ -303,13 +366,26 @@ def main() -> int:
     parser.add_argument("--ext", type=Path, action="append", default=[], metavar="DIR",
                         help="link the extension in this folder in (docs/project/extensions.md); repeatable")
     parser.add_argument("--exefs", type=Path, help="local extracted ExeFS for the built-in module hashes")
+    parser.add_argument("--plugin", type=Path, action="append", default=[], metavar="DIR",
+                        help="link the plugin in this folder in (runtime/plugin, tools/plugin/README.md); repeatable")
     parser.add_argument("--gen-opt", choices=("O1", "O2"), default="O1",
                         help="optimization level of the generated C (default O1; O2 is meant for --pgo-use)")
     parser.add_argument("--gen-frame-pointers", action="store_true",
                         help="keep frame pointers in the generated C (profiling; default: omitted)")
     parser.add_argument("--pgo-use", type=Path, metavar="FILE",
                         help="profile for the generated C (.profdata from tools/build/build.py --pgo-gen runs)")
+    parser.add_argument("--pgo-gen-runtime", action="store_true",
+                        help="instrument the runtime (not the generated C) for a profile taken on the console")
+    parser.add_argument("--pgo-use-runtime", type=Path, metavar="FILE",
+                        help="profile for the runtime (.profdata merged from --pgo-gen-runtime runs)")
+    parser.add_argument("--lto", choices=("off", "thin"), default="off",
+                        help="ThinLTO for the runtime, compiled in the relocatable links")
     args = parser.parse_args()
+    if args.pgo_gen_runtime and args.pgo_use_runtime:
+        parser.error("--pgo-gen-runtime and --pgo-use-runtime exclude each other")
+    rt_use = args.pgo_use_runtime.resolve() if args.pgo_use_runtime else None
+    if rt_use is not None and not rt_use.is_file():
+        parser.error(f"--pgo-use-runtime: {rt_use} is not a file")
     if not args.inventory and args.generated is None:
         parser.error("use --inventory or specify --generated (with --exefs on first build)")
     if args.jobs < 1:
@@ -347,10 +423,17 @@ def main() -> int:
     with output_lock(generated) if generated else nullcontext():
         objects, complete = compile_objects(sdk, template, includes, env, args.jobs, generated, exefs, pgo_use,
                                             args.gen_opt, args.gen_frame_pointers,
-                                            [path.resolve() for path in args.ext])
+                                            [path.resolve() for path in args.ext],
+                                            [path.resolve() for path in args.plugin],
+                                            args.pgo_gen_runtime, rt_use, args.lto == "thin")
     out = WORK / ("game-objects" if generated else "inventory-objects")
-    aggregate = import_inventory(sdk, objects, env, out, reachable=False)
-    loader = import_inventory(sdk, objects, env, out, reachable=True)
+    lto_args = None
+    if args.lto == "thin":   # the code generation of both relocatable links: emulated TLS as prospero-lld's link
+        (WORK / "lto-cache").mkdir(exist_ok=True)
+        lto_args = ["-mllvm", "-emulated-tls", f"--thinlto-jobs={args.jobs}",
+                    f"--thinlto-cache-dir={WORK / 'lto-cache'}"]
+    aggregate = import_inventory(sdk, objects, env, out, reachable=False, lto_args=lto_args)
+    loader = import_inventory(sdk, objects, env, out, reachable=True, lto_args=lto_args)
     if args.inventory or not complete:
         return 0 if complete and aggregate and loader else 1
     if not loader:

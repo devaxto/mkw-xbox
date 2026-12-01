@@ -23,6 +23,7 @@
 // that part not yet sent (MKW_GPU_GUARD, tsvp1 frame 1 477 and tsvp2, 08/11/2026, both after evictions). The race's downscaled render targets (bloom, the final composite's inputs) found the heap full of decoded
 // ASTC textures and got no image: a black race (run-race4, 31/10/2026).
 #define EVICT_IDLE 64
+static Tex *rel_oldest_droppable(void);   // below: released entries a trim may take (rel_keep)
 static uint64_t n_evicted, evicted_bytes;
 
 uint32_t tex_evict_idle(void) {
@@ -75,6 +76,7 @@ VkResult evict_idle(VkCtx *c, const VkImageCreateInfo *ci, const VmaAllocationCr
 uint64_t vk_texture_trim(uint64_t bytes) {
     VkCtx *c = vk_ctx();
     if (!c || !plat_rmutex_trylock(&tex_lock)) return 0;
+    TL_TOOK();
     uint64_t freed = 0;
     for (Tex *r; freed < bytes && (r = rel_oldest());) {
         VmaAllocationInfo vi = {0};
@@ -127,6 +129,7 @@ uint64_t vk_texture_trim_gov(uint64_t bytes) {
     }
     uint32_t idle = (uint32_t)idle_v;
     if (!plat_rmutex_trylock(&tex_lock)) return 0;
+    TL_TOOK();
     uint32_t cap = by_key.n + 1, n = 0;
     EvictCand *cand = malloc(sizeof *cand * cap);
     if (cand)
@@ -140,6 +143,7 @@ uint64_t vk_texture_trim_gov(uint64_t bytes) {
     uint64_t freed = 0;
     for (uint32_t k = 0; k < n && freed < bytes;) {
         if (!plat_rmutex_trylock(&tex_lock)) break;   // the replay holds it: the next pass carries on
+        TL_TOOK();
         for (uint32_t b = 0; b < GOV_EVICT_BATCH && k < n && freed < bytes; b++, k++) {
             Tex *e = nvn_hm_get(&by_key, &cand[k].key);   // looked up again: it may have gone or been used since
             if (!gov_evictable(e, idle)) continue;
@@ -157,8 +161,9 @@ uint64_t vk_texture_trim_gov(uint64_t bytes) {
 uint64_t vk_texture_trim_released(uint64_t keep_bytes) {
     VkCtx *c = vk_ctx();
     if (!c || !plat_rmutex_trylock(&tex_lock)) return 0;
+    TL_TOOK();
     uint64_t before = released_bytes;
-    for (Tex *r; released_bytes > keep_bytes && (r = rel_oldest());)
+    for (Tex *r; released_bytes > keep_bytes && (r = rel_oldest_droppable());)
         destroy_idle(r);
     uint64_t freed = before > released_bytes ? before - released_bytes : 0;
     unlock();
@@ -224,6 +229,26 @@ Tex *rel_oldest(void) {
     return r;
 }
 
+// A released image the GPU wrote in the last REL_HOT frames is kept by the count, the memory cap, the overwrite rule
+// (up to REL_KEEP_OVER) and the governor's trim; only running out of memory takes it (rel_oldest). It holds what the
+// GPU drew there, which the console keeps in that memory, and the game still uses it. The race's screen-tiled volumes (56x32-88x48 by 256
+// slices, 3.5-6 MiB; released and taken back every frame, each frame reading what the last one wrote) were dropped by
+// those rules, the governor's trim most of all, and made again cleared to zero: the lit scene black for a frame with
+// the HUD drawn, 37-91 times a race on the PS5. With this, 0 in a race, free direct memory at least 646 MiB (runs
+// tr-trace, tr2, fix6 with MKW_ODD_CHECK, 21/11/2026; 0 also with new images left uncleared, MKW_FIX_ZERO=0, where the
+// new one happened to get the old memory). Keyed on the game taking it back, it never engaged: each went before that.
+#define REL_HOT 600
+#define REL_KEEP_OVER (16ull << 20)   // drop_overwritten heeds rel_keep up to this size
+static int rel_keep(const Tex *e) {
+    return !e->pub.mirrored && (e->pub.gpu_owned || e->gpu_dirty) && !e->sparse && e->gpu_frame &&
+           vk_exec_presented + 1 - e->gpu_frame <= REL_HOT;
+}
+static Tex *rel_oldest_droppable(void) {
+    Tex *r = rel_head;
+    while (r && (r->pin || rel_keep(r))) r = r->rel_next;
+    return r;
+}
+
 void rel_unlink(Tex *e) {
     released_bytes -= e->rel_bytes, e->rel_bytes = 0;
     if (e->rel_prev) e->rel_prev->rel_next = e->rel_next;
@@ -255,6 +280,7 @@ void destroy_tex(Tex *e) {
     if (e->rb) vk_defer_buffer(e->rb, e->rba);   // a readback the parts sent may still write (readback_record_locked)
     if (binds) vk_mem_defer_fence(prev);
     vk_mem_defer_use(0);
+    free(e->gpu_base);
     free(e);
 }
 
@@ -349,7 +375,13 @@ static void drop_overwritten(void) {
     qsort(w, (size_t)nw, sizeof *w, by_lo);
     uint64_t over = released_bytes - released_cap(), freed = 0;   // the caller: over the cap
     for (Tex *e = rel_head; e && freed < over; e = e->rel_next) {
-        if (recreatable(e) || e->sparse || !e->wr_fence || !e->t.L.size) continue;
+        // rel_keep only up to REL_KEEP_OVER: the volumes it is for (8.6 MiB at most) are written through a second
+        // descriptor of the same memory, which counts here as a newer image over them (with half coverage required
+        // they still went, black frames 0-2 a race, fix7r1/r2), while a scene's shadow map (~96 MiB, written every
+        // frame) is covered whole by the next scene's: kept, the released ones held 3 GB and free direct memory fell to
+        // 68 MiB in a race (bug2c3, 21/11/2026).
+        if (recreatable(e) || (rel_keep(e) && e->t.L.size <= REL_KEEP_OVER) || e->sparse || !e->wr_fence || !e->t.L.size)
+            continue;
         uint64_t lo = e->key.addr, hi = lo + e->t.L.size, from = lo > WRITER_SPAN ? lo - WRITER_SPAN : 0;
         int a = 0, b = nw;   // the first writer starting at from or later
         while (a < b) {
@@ -364,8 +396,104 @@ static void drop_overwritten(void) {
     free(w), free(gone);
 }
 
+// The same rule for entries the game never released (issue 11). 1.0.0 initializes its race shadow map (3072x3072, 3
+// layers of D16, 54 MiB) at a new place of the render-buffer pool without finalizing the last one: on
+// Race_Coaster_A_00 the runtime made it 2 539 times in a few minutes and held up to 9 of them live, 501 MiB, while
+// the dynamic-resolution targets around it moved (issue11-shapes-20261123-210136); with the guest near 5.3 GiB, the
+// next 54 MiB image or a 4 MiB transient buffer found no memory (issue11-100-*, issue11-heaprel-*). On the console
+// those maps are the same pool memory, and once a newer target is written over one, what it held is gone there too.
+// So a live GPU-owned image goes when a later write (newer wr_fence) covers part of its storage and nothing looked
+// it up for MKW_TEX_LIVE_DROP_IDLE submissions (default 4): it has nothing of its own left, and if the game names it
+// again it is made again, as a released one would be. Writers at its own address are left to the alias copies
+// (vk_tex_alias.c). With MKW_TEX_EVICT_IDLE's 64 the drop lagged the remaking: 9 maps live at once again and GPU-owned
+// images at 1.1-1.3 GiB through the race (issue11-livedrop-20261123-212301, which finished with 68 MiB free).
+// Run every 64 MiB of GPU-owned images made (tex_gpu_made), and before an image creation gives up.
+static uint64_t live_dropped_n, live_dropped_bytes, gpu_made_since;
+static Span *live_w_buf;
+static Tex **live_gone_buf;
+static uint32_t live_buf_cap;
+
+void tex_evict_shutdown(void) {
+    free(live_w_buf), free(live_gone_buf);
+    live_w_buf = NULL, live_gone_buf = NULL, live_buf_cap = 0;
+}
+
+int drop_overwritten_live(void) {
+    VkCtx *c = vk_ctx();
+    if (!c) return 0;
+    uint32_t need_cap = by_key.n + 1;
+    if (need_cap > live_buf_cap) {
+        uint32_t ncap = live_buf_cap ? live_buf_cap : 1024;
+        while (ncap < need_cap) ncap *= 2;
+        Span *nw_buf = realloc(live_w_buf, sizeof *nw_buf * (size_t)ncap);
+        Tex **ng_buf = realloc(live_gone_buf, sizeof *ng_buf * (size_t)ncap);
+        if (!nw_buf || !ng_buf) {
+            if (nw_buf) live_w_buf = nw_buf;
+            if (ng_buf) live_gone_buf = ng_buf;
+            return 0;
+        }
+        live_w_buf = nw_buf, live_gone_buf = ng_buf, live_buf_cap = ncap;
+    }
+    Span *w = live_w_buf;
+    Tex **gone = live_gone_buf;
+    int nw = 0, ng = 0;
+    for (uint32_t i = 0; i < by_key.cap; i++) {
+        Tex *e = by_key.vals[i];
+        if (e && e->wr_fence && e->t.L.size && e->t.L.size <= WRITER_SPAN)
+            w[nw++] = (Span){e->key.addr, e->key.addr + e->t.L.size, e->wr_fence};
+    }
+    qsort(w, (size_t)nw, sizeof *w, by_lo);
+    static int32_t idle = -1;
+    if (idle < 0) {
+        const char *v = cfg_get("MKW_TEX_LIVE_DROP_IDLE");
+        idle = v && *v && atoi(v) > 0 ? atoi(v) : 4;
+    }
+    uint64_t freed = 0;
+    for (uint32_t i = 0; i < by_key.cap; i++) {
+        Tex *e = by_key.vals[i];
+        if (!e || e->released || !e->alloc || !e->pub.gpu_owned || e->pub.mirrored || e->sparse || e->pin ||
+            !e->wr_fence || !e->t.L.size || (uint32_t)(submit_epoch - e->seen) <= (uint32_t)idle)
+            continue;
+        uint64_t lo = e->key.addr, hi = lo + e->t.L.size, from = lo > WRITER_SPAN ? lo - WRITER_SPAN : 0;
+        int a = 0, b = nw;
+        while (a < b) {
+            int m = (a + b) / 2;
+            if (w[m].lo < from) a = m + 1;
+            else b = m;
+        }
+        for (int k = a; k < nw && w[k].lo < hi; k++)
+            if (w[k].hi > lo && w[k].lo != lo && w[k].fence > e->wr_fence) { gone[ng++] = e; break; }
+    }
+    for (int i = 0; i < ng; i++) {
+        VmaAllocationInfo vi = {0};
+        vmaGetAllocationInfo(c->vma, gone[i]->alloc, &vi);
+        freed += vi.size;
+        destroy_idle(gone[i]);
+    }
+    if (ng) {
+        live_dropped_n += (uint64_t)ng, live_dropped_bytes += freed;
+        static int logs;
+        static uint64_t logged_gib;
+        if (logs++ < 8 || (live_dropped_bytes >> 30) > logged_gib)
+            rt_log("vk: live GPU-owned images written over by a later image and idle: %d dropped (%llu MiB), %llu in "
+                   "all (%llu MiB)", ng, (unsigned long long)(freed >> 20), (unsigned long long)live_dropped_n,
+                   (unsigned long long)(live_dropped_bytes >> 20)),
+                logged_gib = live_dropped_bytes >> 30;
+    }
+    return ng;
+}
+
+void tex_gpu_made(uint64_t bytes) {
+    gpu_made_since += bytes;
+    if (gpu_made_since < (64ull << 20)) return;
+    gpu_made_since = 0;
+    lock();   // recursive: image creation may hold it already
+    drop_overwritten_live();
+    unlock();
+}
+
 void sweep_released(void) {
-    for (Tex *r; nreleased > RELEASED_MAX && (r = rel_oldest());) destroy_idle(r);
+    for (Tex *r; nreleased > RELEASED_MAX && (r = rel_oldest_droppable());) destroy_idle(r);
     if (released_bytes <= released_cap()) return;
     for (Tex *e = rel_head, *next; e && released_bytes > released_cap(); e = next) {
         next = e->rel_next;

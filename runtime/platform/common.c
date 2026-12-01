@@ -5,6 +5,16 @@
 
 #include "platform.h"
 
+// The present thread used this policy locally. Share it with image acquisition: millisecond Sleep overshoots by
+// several ms with TIMER_1MS=0 on Windows, while a shorter high-resolution guard can still wake after the deadline.
+// Keep twice the platform's expected late wake-up as margin; yield there rather than occupying a core with PAUSE.
+void plat_sleep_until_ns(uint64_t deadline) {
+    const uint64_t guard = 2ull * PLAT_WAIT_LATE_NS;
+    uint64_t now = plat_now_ns();
+    if (deadline > now && deadline - now > guard + guard / 2) plat_wait_ns(deadline - now - guard);
+    while (plat_now_ns() < deadline) plat_yield();
+}
+
 // ---- recursive mutex: owner is the holder's thread id (0 when free); only the holder writes depth.
 
 void plat_rmutex_lock(PlatRMutex *m) {
@@ -154,6 +164,19 @@ __attribute__((weak)) uint64_t plat_mem_release_backing(uint64_t addr, uint64_t 
 __attribute__((weak)) void plat_mem_protect_stats(void (*emit)(uintptr_t, uint64_t, uint64_t, void *), void *ctx) {
     (void)emit; (void)ctx;
 }
+__attribute__((weak)) int plat_mem_unpack_batch_mode(int on) { (void)on; return -1; }
+__attribute__((weak)) int plat_mem_zero_pool_mode(int on) { (void)on; return -1; }
+__attribute__((weak)) int plat_mem_decommit_run_mode(int on) { (void)on; return -1; }
+__attribute__((weak)) int plat_mem_fill_window_mode(int on) { (void)on; return -1; }
+__attribute__((weak)) int plat_mem_map_probe(char *out, size_t cap) { (void)out, (void)cap; return 0; }
+__attribute__((weak)) void plat_mem_zero_pool_stats(uint64_t out[7]) { memset(out, 0, 7 * sizeof *out); }
+__attribute__((weak)) int plat_mem_storm_take(char *out, size_t cap, uint32_t min_faults) {
+    (void)out, (void)cap, (void)min_faults;
+    return 0;
+}
+__attribute__((weak)) void plat_mem_cost_ns(uint64_t out[PLAT_MEM_COST_N]) {
+    for (int i = 0; i < PLAT_MEM_COST_N; i++) out[i] = 0;
+}
 __attribute__((weak)) uint64_t plat_mem_release_zero_backing(uint64_t addr, uint64_t size) {
     (void)addr; (void)size;
     return 0;
@@ -174,14 +197,25 @@ __attribute__((weak)) void plat_mem_early_resolve(uint64_t addr, size_t n) { (vo
 __attribute__((weak)) void plat_mem_thaw_hook(void (*fn)(uint64_t addr, size_t n)) { (void)fn; }
 __attribute__((weak)) void plat_mem_frozen_hook(int (*fn)(uint64_t addr)) { (void)fn; }
 __attribute__((weak)) void plat_mem_backed_summary(char *out, size_t cap) { if (cap) out[0] = 0; }
+__attribute__((weak)) void plat_mem_pressure(PlatMemPressure *p) { *p = (PlatMemPressure){-1, -1, -1, -1, -1, -1, -1, -1}; }
 __attribute__((weak)) uint64_t plat_mem_reclaim_zeros(uint64_t target_bytes, uint64_t *scanned_bytes, int cache) {
     (void)target_bytes, (void)cache;
     if (scanned_bytes) *scanned_bytes = 0;
     return 0;
 }
 __attribute__((weak)) uint64_t plat_mem_pack(const PlatPackParams *p) { (void)p; return 0; }
+__attribute__((weak)) uint64_t plat_mem_pack_range(uint64_t lo, uint64_t hi, const PlatPackParams *p) {
+    (void)lo, (void)hi, (void)p;
+    return 0;
+}
 __attribute__((weak)) void plat_mem_pack_collect(void) {}
 __attribute__((weak)) void plat_mem_pack_summary(char *out, size_t cap) { if (cap) out[0] = 0; }
+__attribute__((weak)) int plat_mem_cold_census_step(uint32_t budget_us, uint32_t freeze_s, int (*freeze_fn)(uint64_t),
+                                                   char *out, size_t cap) {
+    (void)budget_us, (void)freeze_s, (void)freeze_fn;
+    if (cap) out[0] = 0;
+    return 0;
+}
 __attribute__((weak)) void plat_mem_frozen_ms_hook(uint32_t (*fn)(uint64_t addr)) { (void)fn; }
 
 // sigsample.c's, where it is not built (Windows).
@@ -197,6 +231,7 @@ __attribute__((weak)) void plat_fault_guarded(void) {}
 // fault_guard.c's decoder and single step, which it builds only on Linux and the PS5: Windows has neither (0, so
 // memory_early.c waits for a watched page's neighbour as before b907279, whose Windows link failed without these).
 __attribute__((weak)) int plat_code_init(void) { return 0; }
+__attribute__((weak)) const char *plat_code_why(int *err) { if (err) *err = 0; return "no decoder here"; }
 __attribute__((weak)) int plat_fault_emulate_load(uint64_t fault_addr, int extra, int (*rd)(uint64_t, size_t, void *)) {
     return (void)fault_addr, (void)extra, (void)rd, 0;
 }
@@ -208,6 +243,13 @@ __attribute__((weak)) void plat_thread_background(void) {}
 // heap trim after the prewarm's SPIR-V release (gfx_shader.c): the PS5's libc has no malloc_trim, so its pages stay.
 __attribute__((weak)) uint64_t plat_cpu_fast(void) { return ~0ull; }
 __attribute__((weak)) void plat_heap_trim(void) {}
+__attribute__((weak)) int plat_heap_trim_available(void) { return 1; }
+__attribute__((weak)) int plat_guest_affinity(uint64_t mask) { (void)mask; return 0; }
+// For plat_sample_stacks' emit callback (sigsample.c sets them before each call): the thread's CPU time in ns at its
+// answer (-1: it did not answer, so it got no CPU) and the CPU it answered on (-1 unknown). Here, so every platform has
+// them.
+int64_t plat_sample_emit_cpu_ns = -1;
+int plat_sample_emit_core = -1;
 __attribute__((weak)) int plat_sample_stacks(void (*emit)(const char *, uint32_t, void *const *, int, void *), void *ctx) {
     (void)emit, (void)ctx;
     return 0;

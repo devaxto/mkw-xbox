@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "hangwatch.h"
 #include "host.h"
 #include "nvn_api.h"
 #include "vk.h"
@@ -43,6 +44,8 @@ static Mark ring[RING];
 static uint32_t seq;   // marks made; several replay threads (MKW_REPLAY_PAR) take ids at once
 static int mode;       // rt_knob: 1 on, 2 "ab" (on in the B blocks, for its A/B)
 static int draws;      // MKW_GPU_CRUMBS_DRAW
+
+static void hang_line(char *o, int n);
 
 void vk_crumbs_init(void) {
     VkCtx *c = vk_ctx();
@@ -76,6 +79,8 @@ void vk_crumbs_init(void) {
     words = info.pMappedData;
     words[0] = words[1] = words[2] = words[3] = 0;
     active = 1;
+    static int reported;
+    if (!reported++) hang_reporter(hang_line);   // once: init may run again after a release
     rt_log("vk: GPU breadcrumbs on%s: upload batches, render passes, dispatches%s (MKW_GPU_CRUMBS=0 turns them off)",
            mode == 2 ? " in the B blocks (MKW_AB)" : "", draws ? " and draws (MKW_GPU_CRUMBS_DRAW)" : "");
 }
@@ -215,6 +220,21 @@ static void nv_report(void) {
 }
 
 static void marker_report(void);
+static void describe(uint32_t id, char *o, size_t size);
+
+// Hang watch line (hangwatch.c reporters): huntm_1 (29/11/2026) hung the GPU in a draw during a course load (kernel
+// dump: CP, SPI, SC, TA, DB and CB busy; the system then killed the Shell UI for "HP3D has timed out"), but the
+// completion thread never saw a late submission, since the hung part's submission end was never submitted (the submit
+// ioctl blocked), so vk_crumbs_report_hang never ran and nothing named the pass. The watch reports while it hangs; the
+// marks between the two ends go to the log once.
+static void hang_line(char *o, int n) {
+    static int listed;
+    char a[4][256];
+    for (int i = 0; i < 4; i++) describe(words[i], a[i], sizeof a[i]);
+    snprintf(o, (size_t)n, "GPU breadcrumbs: uploads started %s, finished %s; replay started %s, finished %s", a[0], a[1],
+             a[2], a[3]);
+    if (!listed++) marker_report();
+}
 
 void vk_crumbs_report(void) {
     static int done;

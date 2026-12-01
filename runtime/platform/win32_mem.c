@@ -47,6 +47,7 @@ int plat_mem_protect(uint64_t addr, uint64_t n, int prot) {
     return VirtualProtect((void *)(uintptr_t)addr, n, p, &old) != 0;
 }
 
+int plat_mem_drop(uint64_t addr, uint64_t n) { return (void)addr, (void)n, 0; }   // memory_spill.c: Linux only for now
 int plat_mem_poke(uint64_t addr, const void *src, size_t n) { return (void)addr, (void)src, (void)n, 0; }
 int plat_mem_peek(void *dst, uint64_t addr, size_t n) { return memcpy(dst, (const void *)(uintptr_t)addr, n), 1; }   // no read traps here
 
@@ -87,6 +88,8 @@ uint64_t plat_mem_populated(uint64_t addr, uint64_t n, uint64_t (*runs)[2], uint
     return got;
 }
 
+// MKW_SNAP_SCOPED (memory.c mem_written_any): no peek here, so always "may be written" (the caller queries).
+int plat_mem_written_any(uint64_t addr, uint64_t n) { (void)addr, (void)n; return 1; }
 uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t max, int reset) {
     if (!max || !n) return 0;
     ULONG_PTR got = (ULONG_PTR)max;
@@ -99,7 +102,7 @@ uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t m
 }
 
 static int (*fault_hook)(uint64_t addr);
-static int (*lazy_hook)(uint64_t addr);   // plat_mem_lazy_hook: reads too
+static int (*lazy_hook)(uint64_t addr, int write);   // plat_mem_lazy_hook: reads too
 static int (*watch_fn)(uint64_t addr, uint64_t rip);   // plat_mem_watch_hook: write watches set for diagnostics
 
 // A write access violation (ExceptionInformation[0] == 1) goes to the watch hook, then to the fault hook; registered
@@ -108,8 +111,9 @@ static LONG CALLBACK fault_veh(EXCEPTION_POINTERS *ep) {
     const EXCEPTION_RECORD *er = ep->ExceptionRecord;
     if (er->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || er->NumberParameters < 2) return EXCEPTION_CONTINUE_SEARCH;
     uint64_t addr = (uint64_t)er->ExceptionInformation[1];
-    if (er->ExceptionInformation[0] <= 1 && lazy_hook && lazy_hook(addr)) return EXCEPTION_CONTINUE_EXECUTION;
-    if (er->ExceptionInformation[0] != 1) return EXCEPTION_CONTINUE_SEARCH;
+    ULONG_PTR kind = er->ExceptionInformation[0];   // 0 read, 1 write, 8 execute
+    if (kind <= 1 && lazy_hook && lazy_hook(addr, kind == 1)) return EXCEPTION_CONTINUE_EXECUTION;
+    if (kind != 1) return EXCEPTION_CONTINUE_SEARCH;
     if (watch_fn && watch_fn(addr, (uint64_t)ep->ContextRecord->Rip)) return EXCEPTION_CONTINUE_EXECUTION;
     return fault_hook && fault_hook(addr) ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
 }
@@ -122,7 +126,7 @@ static void fault_install(void) {
 _Thread_local int plat_fault_write;   // platform.h: not set here (no read traps on Windows)
 _Thread_local uint64_t plat_fault_pc, plat_fault_ret;
 
-void plat_mem_lazy_hook(int (*fn)(uint64_t addr)) {
+void plat_mem_lazy_hook(int (*fn)(uint64_t addr, int write)) {
     lazy_hook = fn;
     fault_install();
 }
@@ -194,6 +198,17 @@ void plat_crash_hook(void (*fn)(const PlatCrash *c)) {
     crash_fn = fn;
     AddVectoredExceptionHandler(0, crash_veh);
     _set_invalid_parameter_handler(crt_invalid_parameter);
+}
+
+// Exit 0xC0000409 with data 0xD (FAST_FAIL_INVALID_SET_OF_CONTEXT) after "fs mount save" on several Windows machines
+// leaves no FATAL line (a fast fail skips every handler). Whether hardware stack protection is on for this process
+// (PROCESS_MITIGATION_USER_SHADOW_STACK_POLICY, class 19, first flag = enabled) goes in the log so a report says it.
+int plat_shadow_stack(void) {
+    typedef BOOL(WINAPI * GetPol)(HANDLE, int, PVOID, SIZE_T);
+    GetPol get = (GetPol)(void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "GetProcessMitigationPolicy");
+    DWORD flags[2] = {0, 0};
+    if (!get || !get(GetCurrentProcess(), 19, flags, sizeof flags)) return -1;
+    return flags[0] & 1;
 }
 
 // A fresh process gets a fresh layout: Windows places DLLs, heaps and thread stacks at random addresses. The parent

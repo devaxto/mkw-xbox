@@ -38,6 +38,7 @@ typedef struct Tex {
     struct Tex *next_at;          // other entries at the same storage address
     uint8_t gpu_dirty;            // mirrored, and the GPU wrote the image after the last write-back to the storage
     uint32_t gpu_gen;             // page generation when the GPU write that set gpu_dirty was recorded
+    uint8_t *gpu_base;            // storage that fills no whole page: its bytes at that GPU write (gpu_base_note)
     uint64_t gpu_seq;             // order of that GPU write among all of them (gpu_writes)
     uint64_t gpu_fence;           // fence of the submission that made that write (0: not recorded in one)
     uint64_t wr_fence;            // any entry: newest submission recorded to write its image (render, copy, clear,
@@ -47,8 +48,11 @@ typedef struct Tex {
     uint8_t up_pending;           // an upload deferred for want of staging memory: the storage counts as changed
     uint64_t up_fail_frame;       // the frame of that failure: tried again from the next frame on
     struct Tex *rel_prev, *rel_next;   // while released: the list of released entries, oldest first
+    uint64_t gpu_frame;           // the frame the GPU last wrote it (vk_tex_evict.c rel_keep)
     uint64_t rel_bytes;           // while released: its own memory, counted in released_bytes
     uint64_t shash;               // XXH3 of the storage at the last upload (same_storage: no write watch)
+    uint64_t rhash;               // MKW_REUP_SAME / MKW_REUP_CENSUS: XXH3 of the storage just before upload n_up
+    uint32_t rhash_nup;           // the n_up rhash belongs to; any other n_up (an upload since, a new image): unknown
     uint32_t shash_epoch;         // submit_epoch of the last hash check
     uint8_t sparse;               // a Vulkan sparse image whose tiles follow the game's MapVirtual (vk_sparse.c)
     VkSparseTail sparse_tail;      // privately backed small mips; zeroed at image initialization, without touching shared tiles
@@ -111,6 +115,8 @@ extern PlatMutex owned_lock;
 extern Tex **owned;
 extern int nowned, cowned;
 extern uint64_t max_owned, gpu_writes, n_checks;
+extern uint64_t n_entries_made;   // entries entry_of created (tex_lock), for the precheck slow-pass line
+int tex_snap_scoped(void);   // MKW_SNAP_SCOPED on now (vk_tex_upload.c)
 extern uint32_t agen[AGEN_N];
 extern uint64_t *sinfo, *schk;
 void tex_init(void *p);
@@ -130,6 +136,19 @@ void barrier(VkCommandBuffer cb, VkPipelineStageFlags2 src, VkAccessFlags2 sa, V
 // (run hang05, 16/11/2026) had the game's texture registration and the chunk threads waiting on tex_lock while the
 // replay re-uploaded whole textures under it.
 extern uint64_t tl_n, tl_ns, tl_max;
+// Also with MKW_TRACE=perf: who holds it. The outermost take on each thread notes the thread and its call site
+// (tl_took: noinline, so its return address is the site where lock() was inlined), the last release clears it, and a
+// wait of TL_LONG_NS or more logs the waiter, the holder, how long it had held it and where it took it (vk_texture.c
+// tl_long_wait). Bench of 28/11/2026: "replay > precheck > texlock" was ~30 % of the 1 % low's frames, and the frames
+// that ended a memory-governor pass had the precheck at 11-16 ms and lock waits at 6-8 ms.
+#define TL_LONG_NS 2000000ull
+void tl_took(void);
+void tl_site(uint64_t ra);   // vk_texture_lock: its own caller as the site
+void tl_released(void);
+void tl_long_wait(uint64_t dt, uint32_t htid, uint64_t hra, uint64_t ht0, const char *hname);
+extern volatile uint32_t tl_htid;
+extern volatile uint64_t tl_hra, tl_ht0;
+extern const char *volatile tl_hname;
 // MKW_TEX_LOCK_SPIN (default 1; "ab", applied per present by vk_texture_spin_update): a lock() that finds tex_lock
 // taken tries again for up to TEX_SPIN_NS before it sleeps. Its holds are ~1 us (the chunk threads' descriptor
 // lookups, 1,100-1,500 a frame) and a sleep costs a wake of ~15-20 us: in a course's streaming bursts the chunk threads
@@ -138,11 +157,12 @@ extern uint64_t tl_n, tl_ns, tl_max;
 // -0.05 to -0.41 ms (medians -0.07 to -0.15); the frames over 20 ms no fewer.
 #define TEX_SPIN_NS 30000
 extern volatile int tex_spin_on;
+extern volatile int tex_waiters;
 static inline int tex_spin(void) {
     if (!__atomic_load_n(&tex_spin_on, __ATOMIC_RELAXED)) return 0;
     uint64_t t0 = plat_now_ns();
     do {
-        for (int i = 0; i < 16; i++) __builtin_ia32_pause();
+        for (int i = 0; i < 16; i++) plat_pause();   // (x86 pause, AArch64 yield: platform.h)
         if (plat_rmutex_trylock(&tex_lock)) return 1;
     } while (plat_now_ns() - t0 < TEX_SPIN_NS);
     return 0;
@@ -150,17 +170,35 @@ static inline int tex_spin(void) {
 static inline void lock(void) {
     if (!__atomic_load_n(&tex_ready, __ATOMIC_ACQUIRE)) plat_once(&tex_once, tex_init, NULL);
     if (!(rt_trace & RT_TRACE_PERF)) {
-        if (!plat_rmutex_trylock(&tex_lock) && !tex_spin()) plat_rmutex_lock(&tex_lock);
+        if (plat_rmutex_trylock(&tex_lock)) return;
+        __atomic_add_fetch(&tex_waiters, 1, __ATOMIC_RELAXED);
+        if (!tex_spin()) plat_rmutex_lock(&tex_lock);
+        __atomic_sub_fetch(&tex_waiters, 1, __ATOMIC_RELEASE);
         return;
     }
-    if (plat_rmutex_trylock(&tex_lock)) return;
+    if (plat_rmutex_trylock(&tex_lock)) {
+        tl_took();
+        return;
+    }
+    uint32_t htid = tl_htid;   // the holder as the wait begins
+    uint64_t hra = tl_hra, ht0 = tl_ht0;
+    const char *hname = tl_hname;
     uint64_t t0 = plat_now_ns();
+    __atomic_add_fetch(&tex_waiters, 1, __ATOMIC_RELAXED);
     if (!tex_spin()) plat_rmutex_lock(&tex_lock);
+    __atomic_sub_fetch(&tex_waiters, 1, __ATOMIC_RELEASE);
     uint64_t dt = plat_now_ns() - t0;
     tl_n++, tl_ns += dt;
+    perf_ledger(PERF_LG_TEXLOCK, dt);
     if (dt > tl_max) tl_max = dt;
+    if (dt >= TL_LONG_NS) tl_long_wait(dt, htid, hra, ht0, hname);
+    tl_took();
 }
-static inline void unlock(void) { plat_rmutex_unlock(&tex_lock); }
+static inline void unlock(void) {
+    if (rt_trace & RT_TRACE_PERF) tl_released();
+    plat_rmutex_unlock(&tex_lock);
+}
+#define TL_TOOK() ((rt_trace & RT_TRACE_PERF) ? tl_took() : (void)0)   // after a direct take of tex_lock
 
 // An entry a caller keeps using across a call that may run short of staging (vk_texture_trim, evict_idle and the
 // release sweeps then free textures on this thread): those skip a pinned one.
@@ -194,6 +232,12 @@ void rel_append(Tex *e);
 void rel_unlink(Tex *e);
 Tex *rel_oldest(void);   // the oldest released entry not pinned; NULL when none
 void sweep_released(void);
+int drop_overwritten_live(void);   // issue 11: live GPU-owned images written over and idle go; how many
+void tex_gpu_made(uint64_t bytes);   // a GPU-owned image of bytes made: drop_overwritten_live every 64 MiB
+void tex_evict_shutdown(void);
+
+// vk_tex_pressure.c: idle recreatable textures out when VMA's blocks near the live VRAM budget (MKW_TEX_PRESSURE)
+void tex_pressure(void);   // each submit, the texture lock held
 
 // vk_tex_upload.c: uploads and the freshness checks
 void make_fresh(Tex *e);
@@ -208,6 +252,9 @@ int storage_rewritten(const Tex *e, uint32_t since, uint32_t *now);
 // ASTC/region copies' (cpu_content).
 int tex_has_gpu_content(const Tex *e);
 void gpu_baseline(Tex *e);   // CPU writes to the storage from here on are newer than the image (cpu_took_back)
+void gpu_base_note(Tex *e);          // at a GPU write: the bytes of storage that fills no whole page
+int gpu_base_kept(const Tex *e);     // those bytes unchanged since: 1; changed: 0; storage with whole pages: -1
+int rewritten_since_gpu(const Tex *e);   // the CPU rewrote e's storage after its GPU write: that render is not written back
 extern uint64_t trace_addr;
 int tracing(uint64_t addr);
 

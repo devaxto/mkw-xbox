@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "cfg.h"
+#include "heap_census.h"
 #include "gfx.h"
 #include "hangwatch.h"
 #include "host.h"
@@ -74,6 +75,7 @@ static Batch *inflight;
 static int ninflight, cap_inflight;
 static Batch *spare;                  // completed batches whose command buffer and fence are reused
 static int nspare, cap_spare;
+static int fence_waiters;   // flushes waiting for a batch's fence without cmd_lock (vk_upload_flush)
 static uint64_t next_seq, done_seq;   // batches handed out / completed (all batches up to done_seq)
 static Dead *dead;
 static int ndead, cap_dead;
@@ -158,7 +160,7 @@ VkCommandBuffer vk_upload_begin(void) {
     }
     retire(c, 0);
     memset(&open_b, 0, sizeof open_b);
-    if (nspare) {
+    if (nspare && !fence_waiters) {   // a spare's fence may be one a flush waits for without cmd_lock
         Batch s = spare[--nspare];
         open_b.cb = s.cb, open_b.fence = s.fence, open_b.stg = s.stg, open_b.cap = s.cap;
         vkResetCommandBuffer(open_b.cb, 0);
@@ -344,18 +346,56 @@ uint64_t vk_upload_stg_bytes(void) {
     return st.blockBytes;
 }
 
-// MKW_PACK=1 (default 0 until a console run passes; cfg.c row): cold guest memory compressed and its direct memory given
+// MKW_PACK=1 (default 0, 1 in the PS5 profile; cfg.c): cold guest memory compressed and its direct memory given
 // back (plat_mem_pack, ps5_guest_memory.c), before textures are evicted. Run memgrow2 (16/11/2026): ~1.2 GiB of one pool
 // is data the game no longer reads but never returns. Only on the governor's own thread (vk_headroom.c, force 0): the
 // others that call it (vk_mem_relieve) are the game's and the replay's, on the frame's critical path. It packs toward
 // DMEM_SOFT_BYTES + PACK_MARGIN free, at most PACK_BUDGET_US a tick (~750 units at ~130 us each, below-normal priority,
 // one tick per 500 ms). MKW_PACK_COLD_S (default 30; EglantinePS5 used 20-60 s): frozen for at least that long.
-// MKW_PACK_STORE_MIB (default 512): the store's cap in the C heap (flexible memory). MKW_PACK_VERIFY=1: each unit's
+// MKW_PACK_STORE_MIB (default 512, 1024 in the PS5 profile): the store's cap, in 1 MiB slabs of direct memory. MKW_PACK_VERIFY=1: each unit's
 // bytes kept too and compared when it unpacks (the copies count toward the cap).
 #define PACK_MARGIN (256ull << 20)
 #define PACK_BUDGET_US 100000u
+
+// MKW_PACK_TEXFREE (default 1 in the PS5 profile, with MKW_PACK): the free blocks of agl::TextureDataMgr's texture heap
+// are packed first. A Knockout Tour's guest growth is that heap (2,372 MiB), and its free blocks held 300-650 MiB of
+// backed memory while racing and 1,349 MiB at a rally's change (heap census, koTEX2 27/11/2026): texture data the heap
+// has evicted or moved, still backed. The 2 MiB regions that lie wholly inside a free block are frozen (the cold
+// feed's vk_mem_cold_freeze: a write thaws one) and packed without the cold wait, TEXFREE_COLD_MS only; then the usual
+// pass. Lossless as all packing: a block the game allocates meanwhile unpacks on its first access with its bytes.
+// Only on the governor's own thread (pack_step, force 0).
+#define TEXFREE_MAX 64
+#define TEXFREE_COLD_MS 2000u
+#define TEXFREE_REGION (1ull << REG_SHIFT)
+static uint64_t texfree_regions, texfree_packed;   // regions that gave memory back, and how much, since the last line
+static uint64_t texfree_pack(const PlatPackParams *base) {
+    static int on = -1;
+    if (on < 0) on = cfg_bool("MKW_PACK_TEXFREE");
+    if (!on) return 0;
+    uint64_t r[TEXFREE_MAX][2], freed = 0, t0 = plat_now_ns(), budget_ns = (uint64_t)base->budget_us * 1000 / 2;
+    int n = texheap_free_ranges(r, TEXFREE_MAX);
+    PlatPackParams p = *base;
+    p.cold_ms = TEXFREE_COLD_MS;
+    for (int i = 0; i < n && freed < base->target_bytes && plat_now_ns() - t0 < budget_ns; i++) {
+        uint64_t lo = (r[i][0] + TEXFREE_REGION - 1) & ~(TEXFREE_REGION - 1), hi = r[i][1] & ~(TEXFREE_REGION - 1);
+        for (uint64_t a = lo; a < hi && freed < base->target_bytes && plat_now_ns() - t0 < budget_ns; a += TEXFREE_REGION) {
+            if (!vk_mem_cold_freeze(a)) continue;   // (1 also for a region frozen by an earlier pass)
+            p.target_bytes = base->target_bytes - freed;
+            uint64_t f = plat_mem_pack_range(a, a + TEXFREE_REGION, &p);
+            freed += f, texfree_packed += f, texfree_regions += f != 0;
+        }
+    }
+    static uint64_t last_log;
+    if (texfree_packed && plat_now_ns() - last_log > 30000000000ull) {
+        rt_log("vk: memory governor: texture heap free blocks (MKW_PACK_TEXFREE): %d blocks now, %.1f MiB packed from %llu "
+               "regions since the last line", n, texfree_packed / 1048576.0, (unsigned long long)texfree_regions);
+        texfree_regions = texfree_packed = 0, last_log = plat_now_ns();
+    }
+    return freed;
+}
+
 static uint64_t pack_step(uint64_t avail) {
-    static int on = -1, verify;
+    static int on = -1, verify, backoff;
     static uint32_t cold_ms;
     static uint64_t cap;
     if (on < 0) {
@@ -366,6 +406,7 @@ static uint64_t pack_step(uint64_t avail) {
         long mib = e && *e ? atol(e) : 512;
         cap = (uint64_t)(mib > 0 ? mib : 0) << 20;
         verify = (e = cfg_get("MKW_PACK_VERIFY")) && atoi(e);
+        backoff = cfg_int("MKW_PACK_BACKOFF");   // (ps5_guest_memory.c PK_BOUNCE_MAX)
         on = (e = cfg_get("MKW_PACK")) && atoi(e);
         if (on)
             rt_log("vk: memory governor: packing cold guest memory (frozen %u s, store up to %llu MiB%s)", cold_ms / 1000,
@@ -373,13 +414,41 @@ static uint64_t pack_step(uint64_t avail) {
     }
     if (!on || avail >= DMEM_SOFT_BYTES + PACK_MARGIN) return 0;
     PlatPackParams p = {.target_bytes = DMEM_SOFT_BYTES + PACK_MARGIN - avail, .store_cap = cap, .cold_ms = cold_ms,
-                        .budget_us = PACK_BUDGET_US, .verify = verify};
-    return plat_mem_pack(&p);
+                        .budget_us = PACK_BUDGET_US, .verify = verify, .backoff = backoff};
+    uint64_t t0 = plat_now_ns(), freed = texfree_pack(&p);
+    if (freed >= p.target_bytes) return freed;
+    p.target_bytes -= freed;
+    uint64_t used_us = (plat_now_ns() - t0) / 1000;
+    p.budget_us = used_us < PACK_BUDGET_US ? PACK_BUDGET_US - (uint32_t)used_us : 1;
+    return freed + plat_mem_pack(&p);
 }
+
+// MKW_BENCH's memory report (core/diag/bench_mem.c): governor passes by level, what they freed and out-of-memory
+// reliefs since start (vk_mem_pressure, with the staging uploads deferred below).
+static volatile uint64_t gov_soft_n, gov_hard_n, gov_freed_bytes, relieve_n;
 
 void vk_mem_governor(int force) {
     static uint32_t idle_logs;
     if (!force) plat_mem_pack_collect();   // the blobs of units unpacked since: freed here, not in the fault handler
+    // The cold tracker (ps5_guest_memory.c plat_mem_cold_census_step): runs at 20 ms/tick so cold units are already
+    // frozen before dmem hits DMEM_SOFT_BYTES; when MKW_COLD_CENSUS=0 (only MKW_PACK on), line is NULL so cc_unit
+    // skips the ZSTD ratio sampling overhead.
+    static int census_diag = -1, feed = 0;
+    static uint32_t feed_s;
+    if (census_diag < 0) {
+        const char *e = cfg_get("MKW_PACK");
+        feed = e && atoi(e) > 0;
+        census_diag = rt_knob("COLD_CENSUS", "0") > 0;
+        e = cfg_get("MKW_PACK_FEED_S");
+        long v = e && *e ? atol(e) : 60;
+        feed_s = (uint32_t)(v > 0 ? v : 60);
+    }
+    if (!force && (census_diag || feed)) {
+        char line[1024];
+        if (plat_mem_cold_census_step(20000, feed_s, feed ? vk_mem_cold_freeze : NULL,
+                                      census_diag ? line : NULL, census_diag ? sizeof line : 0))
+            rt_log("mem: cold census: %s", line);
+    }
     // MKW_SHADOW_TRIM_TEST=1 (a test; with MKW_SHADOW_TRIM=1): every tick trims the cold shadows whatever the memory, so
     // Linux, whose dmem never runs low, drops and rebuilds them as the PS5's governor does (task 28's magenta check).
     static int trim_test = -1;
@@ -438,6 +507,11 @@ void vk_mem_governor(int force) {
         sh_freed = shadow_trim(128ull << 20);
     }
     uint64_t after = plat_mem_dmem_avail();
+    perf_ledger(PERF_LG_GOV, plat_now_ns() - t0);
+    __atomic_add_fetch(hard ? &gov_hard_n : &gov_soft_n, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&gov_freed_bytes,
+                       rel_freed + hr_freed + trim_freed + sp_freed + sh_freed + h0_freed + zero_freed + pk_freed,
+                       __ATOMIC_RELAXED);
     if (rel_freed || hr_freed || trim_freed || sp_freed || sh_freed || h0_freed || zero_freed || pk_freed ||
         (__atomic_add_fetch(&idle_logs, 1, __ATOMIC_RELAXED) % 60) == 1)
         rt_log("vk: memory governor (%s): dmem=%llu->%llu MiB (all free %llu), freed rel=%.1f headroom=%.1f pack=%.1f trim=%.1f sparse=%.1f shadow=%.1f heap0=%.1f zero=%.1f (scanned=%.1f) MiB; %.2f ms (zero scan %.2f) ab=%c",
@@ -455,6 +529,7 @@ void vk_mem_relieve(uint64_t bytes, const char *what) {
     VkCtx *c = vk_ctx();
     if (!c) return;
     uint64_t t0 = plat_now_ns();
+    __atomic_add_fetch(&relieve_n, 1, __ATOMIC_RELAXED);
     vk_mem_governor(1);
     vk_texture_trim(bytes);
     plat_once(&cmd_once, cmd_init, NULL);
@@ -483,6 +558,14 @@ static VkCommandBuffer staging_failed(VkDeviceSize size) {
         rt_log("vk: no staging for %llu bytes even after relieving memory: the upload is deferred (%ld so far)",
                (unsigned long long)size, n);
     return VK_NULL_HANDLE;
+}
+
+void vk_mem_pressure(VkMemPressure *p) {
+    p->gov_soft = __atomic_load_n(&gov_soft_n, __ATOMIC_RELAXED);
+    p->gov_hard = __atomic_load_n(&gov_hard_n, __ATOMIC_RELAXED);
+    p->gov_freed = __atomic_load_n(&gov_freed_bytes, __ATOMIC_RELAXED);
+    p->relieves = __atomic_load_n(&relieve_n, __ATOMIC_RELAXED);
+    p->stg_deferred = (uint64_t)__atomic_load_n(&n_stg_deferred, __ATOMIC_RELAXED);
 }
 
 VkCommandBuffer vk_upload_begin_staging(VkDeviceSize size, VkBuffer *buf, void **map) {
@@ -595,11 +678,21 @@ uint64_t vk_upload_flush(int wait) {
         }
     }
     if (ql) vk_queue_unlock();   // before the fence waits: they need no order, and the present thread needs the lock
+    // The wait leaves cmd_lock (unless this thread holds it further out): the replay sends every submission's uploads
+    // under it (vk_sync.c), and the game's thread waiting here for a texture write-back's copies held it through the
+    // GPU's time (sim2-lock-ahead: 18 ms a second of holds a thread slept on). The fence waited for is not reused
+    // meanwhile (fence_waiters: vk_upload_begin makes a new one instead of resetting a spare's). (upstream 6c9d3e38)
     if (c && wait) {
         while (ninflight && done_seq < seq) {
-            const char *prev = hang_mark_val("upload flush: vkWaitForFences", inflight[0].seq);
-            vkWaitForFences(c->device, 1, &inflight[0].fence, VK_TRUE, UINT64_MAX);
+            VkFence f = inflight[0].fence;
+            uint64_t fseq = inflight[0].seq;   // read under the lock: another thread may retire the batch meanwhile
+            fence_waiters++;
+            cmd_give();
+            const char *prev = hang_mark_val("upload flush: vkWaitForFences", fseq);
+            vkWaitForFences(c->device, 1, &f, VK_TRUE, UINT64_MAX);
             hang_mark(prev);
+            cmd_take();
+            fence_waiters--;
             retire(c, 0);
         }
     }

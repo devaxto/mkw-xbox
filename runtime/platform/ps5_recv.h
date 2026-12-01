@@ -32,6 +32,12 @@ typedef struct {
     uint8_t pc_index, pc_count, pc_failed;
     uint32_t pc_progress, pc_total;
     char pc_label[201];
+    // Where a send's time goes, to find why it runs at ~1 MB/s where FTP to the same console is far faster (players,
+    // r/PS5_Jailbreak, 23/11/2026): send_ns since PIT1B; of it, the receiving thread waiting on the network (net_ns) and
+    // for a free buffer while the writer is behind (slot_ns); the writer thread in write() (write_ns) and in SHA-256
+    // (hash_ns). rcvbuf: the receive buffer the console gave the connection (SO_RCVBUF asked 4 MiB).
+    uint64_t send_ns, net_ns, slot_ns, write_ns, hash_ns;
+    int rcvbuf;
 } Ps5RecvStatus;
 
 // Validate a relative path from the builder: must stay strictly inside the title folder.
@@ -53,13 +59,20 @@ void ps5_game_set_main_sha256(const char *hex);
 
 // The folder under root_dir holding exefs/ + romfs/ of the version the game code was built for: the dump as the
 // player copied it, so updates/<title version>/ (a console dump's 1.8.0, 917504) as well as root_dir itself, newest
-// first, then the folders listed in root_dir/pitstop-game-dirs.txt (the copy already on the console elsewhere), each
-// with romfs/ or romfs.nup; matched by exefs/main's SHA-256 when more than one is there. NULL when none is.
+// first, then the same in root_dir's subfolders up to two levels down (the PC builder keeps the dump's own folders
+// below the one the player picked), then the folders listed in root_dir/pitstop-game-dirs.txt (the copy already on
+// the console elsewhere), each with romfs/ or romfs.nup; matched by exefs/main's SHA-256 when more than one is there. NULL when none is.
 const char *ps5_game_dir(const char *root_dir, char *why, size_t why_cap);
 
 // The RomFS of a game folder (ps5_game_dir's): the package dir/pitstop-romfs.txt names (a .nup dump read in place),
 // else dir/romfs.nup, else dir/romfs; 0 when none exists.
 int ps5_game_romfs(const char *dir, char *out, size_t cap);
+
+// After a clean ProsperoStore update (the app's folder replaced by the release zip, the old one moved to
+// <drive>/prosperostore/previous/<title_id>), move back every entry of the old folder the new one lacks: the game files
+// the PC builder sent, the saves and mkw.ini. Only when store_root/receipts/<title_id>.json names the folder running as
+// app_dir and that folder is fresh from the zip. Returns the number of entries moved (0: nothing to do).
+int ps5_store_restore(const char *store_root, const char *title_id, const char *app_dir);
 
 // Start the receiver listener thread on 0.0.0.0:port (0 selects PS5_RECV_PORT or MKW_PS5_RECV_PORT).
 // Returns 1 on success, 0 on bind/listen/thread failure.

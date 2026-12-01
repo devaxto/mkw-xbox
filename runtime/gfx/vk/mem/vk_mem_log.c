@@ -56,6 +56,20 @@ static void ps5_vk_snap_refresh(void) {
     __atomic_store_n(&ps5_vk_snap.placed, (uint64_t)__atomic_load_n(&placed_bytes, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
 }
 
+void vk_mem_snap(VkMemSnap *s) {
+    memset(s, 0, sizeof *s);
+    uint32_t nh = __atomic_load_n(&ps5_vk_snap.n_heaps, __ATOMIC_RELAXED);
+    for (uint32_t h = 0; h < nh; h++) {
+        s->drv_usage += __atomic_load_n(&ps5_vk_snap.drv_usage[h], __ATOMIC_RELAXED);
+        s->vma_block += __atomic_load_n(&ps5_vk_snap.vma_block[h], __ATOMIC_RELAXED);
+        s->vma_used += __atomic_load_n(&ps5_vk_snap.vma_used[h], __ATOMIC_RELAXED);
+    }
+    s->tex_live = __atomic_load_n(&ps5_vk_snap.tex_own, __ATOMIC_RELAXED);
+    s->tex_released = __atomic_load_n(&ps5_vk_snap.tex_rel, __ATOMIC_RELAXED);
+    s->sparse = __atomic_load_n(&ps5_vk_snap.sparse, __ATOMIC_RELAXED);
+    s->shadow = __atomic_load_n(&ps5_vk_snap.shadow, __ATOMIC_RELAXED);
+}
+
 // Reads the snapshot only: vk_mem_census refreshes it every 15 frames. The census is logged from
 // vk_sparse.c under the queue lock, and a refresh there took VMA's mutex and the texture lock while the guest's main
 // thread held one of them and waited for the queue lock (console run 7: a hang after "before-sparse-bind").
@@ -216,7 +230,8 @@ static void log_mem_census(uint64_t frame, int force) {
     rt_log("mem: census at frame %llu: import %llu pools %.1f MiB (%d without a GPU buffer), physical %llu pools %.1f MiB, "
            "virtual %llu pools %.1f MiB of address space",
            (unsigned long long)frame, (unsigned long long)count[POOL_IMPORT], total[POOL_IMPORT] / 1048576.0,
-           n_import_failures, (unsigned long long)count[POOL_PHYS], total[POOL_PHYS] / 1048576.0,
+           __atomic_load_n(&n_import_failures, __ATOMIC_RELAXED), (unsigned long long)count[POOL_PHYS],
+           total[POOL_PHYS] / 1048576.0,
            (unsigned long long)count[POOL_VIRT], total[POOL_VIRT] / 1048576.0);
     static const char *const kinds[] = {"", "import", "physical", "virtual"};
     for (int j = 0; j < ng; j++) {
@@ -279,6 +294,7 @@ void vk_oom_census(const char *what) {
     rt_log("vk: === OOM census (%s) ===", what ? what : "alloc");
     ps5_vk_snap_refresh();
     vram_log_now();
+    vk_texture_gpu_shapes("oom", 0);
     log_mem_census(0, 1);
     plat_mem_census_log("oom");
 }
@@ -286,6 +302,7 @@ void vk_oom_census(const char *what) {
 void vk_mem_census(uint64_t frame) {
     if (frame == 1 || frame % 15 == 0) ps5_vk_snap_refresh();
     mem_early_log(frame);   // MKW_EARLY_READ
+    if (frame % 300 == 0) vk_pool_diag_log(frame);   // MKW_MEM_POOL_LABELS
     uint64_t every = vram_every();
     if (((rt_trace & RT_TRACE_PERF) && frame % 150 == 0) || (every && frame % every == 0)) vram_log(frame);
     if (vk_dirty_census && !vk_mirror_on) dirty_frame(frame);
@@ -370,6 +387,7 @@ void vram_log(uint64_t frame) {
     }
     VkTexCensus t;
     vk_texture_census(&t);
+    if (rt_trace & RT_TRACE_PERF) vk_texture_gpu_shapes("high mark", t.gpu_owned_bytes ? t.gpu_owned_bytes : 1);
     int cb_lp = 0, cb_sp = 0, cb_lc = 0, cb_sc = 0, dc_lp = 0, dc_rp = 0;
     vk_exec_cb_dpool_stats(&cb_lp, &cb_sp, &cb_lc, &cb_sc);
     vk_dcache_dpool_stats(&dc_lp, &dc_rp);
@@ -408,6 +426,43 @@ void vram_log(uint64_t frame) {
            (unsigned long long)t.dup_other_n, t.dup_other_bytes / M,
            (unsigned long long)t.idle_evict_n, t.idle_evict_bytes / M);
     vk_sparse_vram_log(frame);
+    // A second line, so the first keeps its shape for what parses it: sampled images by format class and the share not
+    // looked up for 64 / 512 / 4096 submits (epoch = submits so far; the frame above gives submits per frame).
+    uint64_t pool_blocks, pool_allocs;
+    vk_tex_pool_stats(&pool_blocks, &pool_allocs);
+    rt_log("mem: vram texture pool: blocks %.0f MiB, allocated %.0f MiB, empty %.0f MiB", pool_blocks / M, pool_allocs / M,
+           (pool_blocks - pool_allocs) / M);
+    // The OS's count for this process (Windows) against VMA's blocks: the difference is memory the runtime does not
+    // see (driver pipelines, swapchain, its own overhead). 0 where the OS gives no per-process figure.
+    uint64_t os_mib = plat_gpu_process_vram_mib();
+    rt_log("mem: vram os: process dedicated %llu MiB, vma device-local blocks %.0f MiB, not in VMA %.0f MiB; sampled "
+           "images by longest side: <512 %llu %.0f MiB, 512-1023 %llu %.0f MiB, >=1024 %llu %.0f MiB",
+           (unsigned long long)os_mib, block_bytes / M, os_mib ? os_mib - block_bytes / M : 0.0,
+           (unsigned long long)t.size_n[0], t.size_bytes[0] / M, (unsigned long long)t.size_n[1], t.size_bytes[1] / M,
+           (unsigned long long)t.size_n[2], t.size_bytes[2] / M);
+    // VMA by memory type (only those holding blocks), and the textures outside device-local memory: what the host heap's
+    // blocks are, against the driver's heap usage above (a 4 GB card: VMA's host heap at 2.3 GB while the driver counted
+    // 2.2 GB more in heap 0 than VMA's blocks there, prsA 23/11/2026).
+    VmaTotalStatistics ts;
+    vmaCalculateStatistics(c->vma, &ts);
+    char types[400] = "";
+    for (uint32_t i = 0, o = 0; i < c->mem_props.memoryTypeCount && i < VK_MAX_MEMORY_TYPES && o < sizeof types - 60; i++) {
+        const VmaDetailedStatistics *d = &ts.memoryType[i];
+        if (!d->statistics.blockCount) continue;
+        VkMemoryPropertyFlags f = c->mem_props.memoryTypes[i].propertyFlags;
+        o += (uint32_t)snprintf(types + o, sizeof types - o, " type%u heap%u %s%s%s %.0f/%.0f MiB", i,
+                                c->mem_props.memoryTypes[i].heapIndex, f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT ? "D" : "-",
+                                f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT ? "V" : "-", f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT ? "C" : "-",
+                                d->statistics.blockBytes / M, d->statistics.allocationBytes / M);
+    }
+    rt_log("mem: vram by type (blocks/allocated):%s; textures outside device-local memory %llu %.0f MiB", types,
+           (unsigned long long)t.host_n, t.host_bytes / M);
+    rt_log("mem: vram textures frame %llu epoch %u: BC1 %llu %.0f MiB, BC7 %llu %.0f MiB, other block %llu %.0f MiB, "
+           "uncompressed %llu %.0f MiB; not looked up for >64 submits %llu %.0f MiB, >512 %llu %.0f MiB, >4096 %llu %.0f MiB",
+           (unsigned long long)frame, t.epoch, (unsigned long long)t.cls_n[0], t.cls_bytes[0] / M,
+           (unsigned long long)t.cls_n[1], t.cls_bytes[1] / M, (unsigned long long)t.cls_n[2], t.cls_bytes[2] / M,
+           (unsigned long long)t.cls_n[3], t.cls_bytes[3] / M, (unsigned long long)t.idle_n[0], t.idle_bytes[0] / M,
+           (unsigned long long)t.idle_n[1], t.idle_bytes[1] / M, (unsigned long long)t.idle_n[2], t.idle_bytes[2] / M);
 }
 
 // MKW_MEMORY and the knobs of every part of the memory layer, once the device class is known.
@@ -439,6 +494,7 @@ static void mirror_mode(int discrete) {
 #else
     shadow_on = !sh || !*sh || strcmp(sh, "0");
 #endif
+    shadow_live = shadow_on;
     if (shadow_on) rt_log("mem: shadow storage: CPU-visible pools are host-visible copies of guest memory, not imports%s",
                           sh && *sh ? " (MKW_SHADOW)" : "");
     const char *dc = cfg_get("MKW_DIRTY_CENSUS");

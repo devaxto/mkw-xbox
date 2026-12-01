@@ -5,6 +5,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <ps5platform/heap.h>
 #include <ps5platform/kernel.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -125,11 +126,15 @@ void plat_local_time(struct tm *out) {
 
 // libSceUserService, as the template's pad code uses it (PS5_VulkanTemplate ps5/src/platform.c): the user who started
 // the title and their online ID (16 characters at most).
+int sceUserServiceInitialize(const void *params);
 int sceUserServiceGetInitialUser(int32_t *user_id);
 int sceUserServiceGetUserName(int32_t user_id, char *name, size_t size);
 
 int plat_user_name(char *out, size_t n) {
     int32_t user = -1;
+    // The service may not be up yet: the pads start it (pad_open), after the plugins have asked for the player's name
+    // (plugin.c) at boot, which then got a random one for the run. A second start only answers "already started".
+    (void)sceUserServiceInitialize(NULL);
     if (!out || n < 2 || sceUserServiceGetInitialUser(&user) < 0 || user < 0) return 0;
     memset(out, 0, n);
     if (sceUserServiceGetUserName(user, out, n - 1) < 0) return 0;
@@ -288,7 +293,24 @@ int plat_time_zone(char *out, size_t cap) {
     return snprintf(out, cap, "UTC") < (int)cap;
 }
 
-const char *plat_user_locale(void) { return "en-US"; }
+// libSceSystemService: the console's system language (Settings > Language), as a BCP 47 tag the game's language
+// follows when MKW_LANG is unset (ov_system.c switch_language), as the Switch follows its own. Was "en-US" whatever
+// the console's language. The ids are SCE_SYSTEM_SERVICE_PARAM_ID_LANG's values; an unknown one (Finnish, Arabic,
+// ...) stays English, as the game ships none of them.
+int sceSystemServiceParamGetInt(int param_id, int32_t *value);
+
+const char *plat_user_locale(void) {
+    static const char *const tags[] = {
+        "ja", "en-US", "fr-FR", "es-ES", "de-DE", "it-IT", "nl-NL", "pt-PT", "ru-RU", "ko-KR", "zh-Hant", "zh-Hans",
+        "fi-FI", "sv-SE", "da-DK", "nb-NO", "pl-PL", "pt-BR", "en-GB", "tr-TR", "es-419", "ar", "fr-CA", "cs-CZ",
+        "hu-HU", "el-GR", "ro-RO", "th-TH", "vi-VN", "id-ID", "uk-UA",
+    };
+    enum { PARAM_ID_LANG = 1 };
+    int32_t id = -1;
+    if (sceSystemServiceParamGetInt(PARAM_ID_LANG, &id) < 0 || id < 0 || id >= (int32_t)(sizeof tags / sizeof *tags))
+        return "en-US";
+    return tags[id];
+}
 
 int plat_run_self(const char *env_name, const char *env_value, char *out, size_t cap, uint32_t timeout_ms) {
     (void)env_name; (void)env_value; (void)out; (void)cap; (void)timeout_ms;
@@ -603,7 +625,7 @@ long plat_ipc_recv(PlatIpc *c, void *buf, size_t cap) { (void)c, (void)buf, (voi
 void plat_ipc_close(PlatIpc *c) { (void)c; }
 
 // Windows' lazy commit (core/memory/memory.c): the PS5 backs guest memory its own way (ps5_guest_memory.c).
-void plat_mem_lazy_hook(int (*fn)(uint64_t addr)) { (void)fn; }
+void plat_mem_lazy_hook(int (*fn)(uint64_t addr, int write)) { (void)fn; }
 
 int plat_fs_os_error(void) { return errno; }   // the PS5's plat_fs_* calls set errno as Linux's do
 
@@ -611,4 +633,55 @@ int plat_fs_os_error(void) { return errno; }   // the PS5's plat_fs_* calls set 
 void plat_fs_busy_reason(const char *dir, char *out, size_t cap) {
     (void)dir;
     if (cap) out[0] = 0;
+}
+
+// ---- the platform calls upstream's 22/11/2026 merge brought (memory census, spill, shader pack, VRAM and heap lines)
+
+// Last write time in ns (as linux_fs.c): spirv/shaders.pack against its folder (gfx_shader_pack.c).
+uint64_t plat_path_write_time(const char *path) {
+    char buf[PLAT_PATH_MAX];
+    const char *p = posix_path(path, buf);
+    struct stat st;
+    return !p || stat(p, &st) ? 0 : (uint64_t)st.st_mtim.tv_sec * 1000000000u + (uint64_t)st.st_mtim.tv_nsec;
+}
+
+// MKW_MEM_SPILL (core/memory/memory_spill.c) is a Linux feature: the console's memory is direct memory, given back by
+// ps5_guest_memory.c's own decommit and MKW_PACK, not by dropping pages to a file. Without a scratch file and a drop,
+// the spill stays off.
+PlatFile *plat_file_scratch(const char *dir) { (void)dir; return NULL; }
+int plat_mem_drop(uint64_t addr, uint64_t n) { (void)addr, (void)n; return 0; }
+
+// No /proc/self/smaps or mincore here: the census labels are a no-op and residency is unknown (-1).
+void plat_mem_name(const void *p, size_t n, const char *name) { (void)p, (void)n, (void)name; }
+int64_t plat_mem_resident(const void *p, size_t n) { (void)p, (void)n; return -1; }
+
+// Windows-only figures: CET shadow stacks, the OS's per-process VRAM count.
+int plat_shadow_stack(void) { return -1; }
+uint64_t plat_gpu_process_vram_mib(void) { return 0; }
+
+// The C heap is the SDK's title heap (ps5platform/heap.h: malloc and its family wrapped to dlmalloc mspaces in DIRECT
+// memory, the pool the guest and the GPU share), so what it maps counts against the same 12 GiB as everything else.
+// The SDK reports the direct memory it has mapped, not the bytes in use: in_use and free stay 0.
+void plat_heap_stats(uint64_t *in_use, uint64_t *free_bytes, uint64_t *mapped) {
+    struct ps5_heap_stats st = {0};
+    ps5_heap_stats(&st);
+    if (in_use) *in_use = 0;
+    if (free_bytes) *free_bytes = 0;
+    if (mapped) *mapped = st.mapped_bytes;
+}
+
+// The title heap gives a free top or an empty segment back only past a threshold and every few thousand frees; the
+// SDK's newer platform layer has ps5_heap_trim and its header asks a title to call it "every 10 s, say" so that what a
+// burst took goes back to the pool it shares with its GPU and its guest (mihawk-99/PS5_PayloadSDK 55a2de04, heap.h).
+// Ported from extoverflow/mkw-recomp ac72ec5 (MIT), where the title's memory thread calls it; here the memory
+// governor's thread does (vk_headroom.c). The SDK this tree builds with (611893fc) has no ps5_heap_trim, and the PS5
+// link refuses a weak undefined reference ("no public SDK stub exports required symbol"), so this is a weak definition
+// of our own that does nothing and notes it: a newer SDK's real ps5_heap_trim, in the same object as the heap the
+// title links anyway, overrides it. plat_heap_trim_available says which one runs (logged once).
+static volatile int heap_trim_missing = -1;
+__attribute__((weak, noinline)) void ps5_heap_trim(void) { heap_trim_missing = 1; }
+void plat_heap_trim(void) { ps5_heap_trim(); }
+int plat_heap_trim_available(void) {
+    if (heap_trim_missing < 0) heap_trim_missing = 0, ps5_heap_trim();   // a real trim leaves it 0
+    return !heap_trim_missing;
 }

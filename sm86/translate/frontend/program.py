@@ -98,7 +98,7 @@ class Decoder:
             self._decode = lambda word: sass_decode.decode(self.spec, word)
         else:
             raise ValueError(f"unknown SM86 decoder {self.backend!r}; expected hand or spec")
-        self.cache: dict[int, object] = {}  # word -> decoded: 1.8 M distinct words in 4.7 M (30/10/2026)
+        self.cache: dict[int, tuple] = {}  # word -> (decoded, fields by name): 1.8 M distinct words in 4.7 M (30/10/2026)
 
     def program(self, code: bytes, stage: str) -> tuple[Sph | None, list[Insn]]:
         sph = None
@@ -109,13 +109,17 @@ class Decoder:
         out = []
         for pc in range(0, len(code) - 15, 16):
             word = int.from_bytes(code[pc : pc + 16], "little")
-            d = self.cache.get(word)
-            if d is None:
+            hit = self.cache.get(word)
+            if hit is None:
                 d = self._decode(word)
+                # the fields by name once per word, not per instruction (the translator only reads them); kept beside
+                # the result, as the native decoder's Decoded has slots
+                hit = (d, {getattr(v.item, "name", str(v.item)): v for v in d.values})
                 if len(self.cache) >= CACHE_WORDS:
                     self.cache.clear()
-                self.cache[word] = d
+                self.cache[word] = hit
+            d, fields = hit
             if d.cls is None:
                 break  # data after the code (constants), never executed
-            out.append(Insn(pc, word, d, {getattr(v.item, "name", str(v.item)): v for v in d.values}))
+            out.append(Insn(pc, word, d, fields))
         return sph, out

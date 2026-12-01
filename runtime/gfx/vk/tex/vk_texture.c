@@ -25,6 +25,7 @@
 #include "host.h"
 #include "nvn_api.h"
 #include "nvn_hmap.h"
+#include "prof.h"
 #include "nvn_tex.h"
 #include "tex.h"
 #include "vk.h"
@@ -48,6 +49,38 @@ uint64_t n_uploads, n_reuploads;
 // Re-uploads since the last perf line (tex_lock): all, those after WriteTexels, and subresources skipped by MKW_TEX_REUP_PARTIAL.
 uint64_t ru_n, ru_bytes, ru_ns, ru_wt_n, ru_wt_bytes, ru_wt_ns, ru_skip_sub, ru_skip_bytes;
 uint64_t tl_n, tl_ns, tl_max;       // lock() waits (MKW_TRACE=perf), vk_tex_internal.h
+uint64_t n_entries_made;
+volatile uint32_t tl_htid;           // the holder (vk_tex_internal.h tl_took)
+volatile uint64_t tl_hra, tl_ht0;
+const char *volatile tl_hname;
+static _Thread_local int tl_depth;
+static _Thread_local char tl_name[24];
+__attribute__((noinline)) void tl_took(void) {
+    if (tl_depth++) return;
+    if (!tl_name[0] && !plat_sample_self_name(tl_name, sizeof tl_name)) snprintf(tl_name, sizeof tl_name, "?");
+    tl_hname = tl_name, tl_htid = plat_thread_id(), tl_hra = (uint64_t)(uintptr_t)__builtin_return_address(0);
+    tl_ht0 = plat_now_ns();
+}
+void tl_site(uint64_t ra) {
+    if (tl_depth == 1) tl_hra = ra;
+}
+void tl_released(void) {
+    if (tl_depth > 0 && !--tl_depth) tl_htid = 0;
+}
+void tl_long_wait(uint64_t dt, uint32_t htid, uint64_t hra, uint64_t ht0, const char *hname) {
+    static volatile int32_t logged;
+    if (__atomic_add_fetch(&logged, 1, __ATOMIC_RELAXED) > 400) return;
+    char me[24] = "?", at[160] = "?", mine[160];
+    plat_sample_self_name(me, sizeof me);
+    if (hra) prof_pc_describe(hra, at, sizeof at);
+    prof_pc_describe((uint64_t)(uintptr_t)__builtin_return_address(0), mine, sizeof mine);
+    uint64_t now = plat_now_ns();
+    rt_log("vk: tex lock: %s waited %.1f ms (frame %llu, from %s); held by %s tid %#x for %.1f ms, taken at %s", me,
+           dt / 1e6, (unsigned long long)__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED), mine,
+           htid ? (hname ? hname : "?") : "(none noted)", htid, htid && ht0 && now > ht0 ? (now - ht0) / 1e6 : 0.0,
+           htid ? at : "-");
+}
+volatile int tex_waiters;            // threads in lock()'s slow path (vk_texture_yield hands over to one)
 volatile int tex_spin_on = 1;        // MKW_TEX_LOCK_SPIN (vk_tex_internal.h)
 void vk_texture_spin_update(void) {   // per present (vk_backend.c), so "ab" follows the blocks
     static int mode = -1;
@@ -180,6 +213,7 @@ void vk_texture_census(VkTexCensus *s) {
     uint32_t idle = tex_evict_idle();
     memset(s, 0, sizeof *s);
     lock();
+    s->epoch = submit_epoch;
     for (uint32_t i = 0; i < by_key.cap; i++) {
         const Tex *e = by_key.vals[i];
         if (!e) continue;
@@ -188,6 +222,9 @@ void vk_texture_census(VkTexCensus *s) {
             VmaAllocationInfo ai;
             vmaGetAllocationInfo(c->vma, e->alloc, &ai);
             bytes = ai.size;
+            if (ai.memoryType < c->mem_props.memoryTypeCount &&
+                !(c->mem_props.memoryTypes[ai.memoryType].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+                s->host_n++, s->host_bytes += bytes;
         }
         if (e->released) s->released++, s->own_released += e->alloc != NULL, s->bytes_released += bytes;
         else {
@@ -221,10 +258,98 @@ void vk_texture_census(VkTexCensus *s) {
                     else s->dup_other_n++, s->dup_other_bytes += bytes;
                 }
             }
+            if (bytes && !(e->pub.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))) {
+                VkFormat vf = e->f.vk;
+                int k = vf >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && vf <= VK_FORMAT_BC1_RGBA_SRGB_BLOCK ? 0
+                        : vf == VK_FORMAT_BC7_UNORM_BLOCK || vf == VK_FORMAT_BC7_SRGB_BLOCK ? 1
+                        : vf >= VK_FORMAT_BC2_UNORM_BLOCK && vf <= VK_FORMAT_BC6H_SFLOAT_BLOCK ? 2 : 3;
+                s->cls_bytes[k] += bytes, s->cls_n[k]++;
+                uint32_t side = e->t.d.width > e->t.d.height ? e->t.d.width : e->t.d.height;
+                int z = side < 512 ? 0 : side < 1024 ? 1 : 2;
+                s->size_bytes[z] += bytes, s->size_n[z]++;
+                uint32_t unseen = submit_epoch - e->seen;
+                for (int j = 0; j < 3; j++)
+                    if (unseen > (64u << (3 * j))) s->idle_bytes[j] += bytes, s->idle_n[j]++;
+            }
             if (bytes > (64ull << 20)) s->big_bytes += bytes;
         }
     }
     unlock();
+}
+
+// Issue 11 (diagnosis): GPU-owned images by shape. 1.0.0's third race (Race_Coaster_A_00) died with GPU-owned textures
+// at 1569 MiB against 870-905 MiB the rest of the Grand Prix, while 34 GiB of released images were written over in
+// 1500 frames (4 GiB per 3000 frames on 1.8.0, same course). Which shapes those are and how fast they are made: own
+// images made by shape since the last line (tex_shape_made, at creation) beside the live GPU-owned ones, logged when
+// the live GPU-owned bytes pass their high mark by 128 MiB (MKW_TRACE=perf) and at the OOM census.
+#define SHAPES 64
+typedef struct { int32_t fmt; uint32_t w, h, layers, levels; uint64_t made_n, made_b, n, b, shared; } Shape;
+static Shape shapes[SHAPES];
+static int nshapes;
+static PlatMutex shape_lock = PLAT_MUTEX_INIT;
+static uint64_t shape_high;
+
+static Shape *shape_of(int32_t fmt, uint32_t w, uint32_t h, uint32_t layers, uint32_t levels) {
+    for (int i = 0; i < nshapes; i++)
+        if (shapes[i].fmt == fmt && shapes[i].w == w && shapes[i].h == h && shapes[i].layers == layers &&
+            shapes[i].levels == levels)
+            return &shapes[i];
+    if (nshapes == SHAPES) {   // the smallest made-since one goes
+        int k = 0;
+        for (int i = 1; i < SHAPES; i++) if (shapes[i].made_b < shapes[k].made_b) k = i;
+        shapes[k] = shapes[--nshapes];
+    }
+    Shape *s = &shapes[nshapes++];
+    memset(s, 0, sizeof *s);
+    s->fmt = fmt, s->w = w, s->h = h, s->layers = layers, s->levels = levels;
+    return s;
+}
+
+void tex_shape_made(int32_t fmt, uint32_t w, uint32_t h, uint32_t layers, uint32_t levels, uint64_t bytes) {
+    plat_mutex_lock(&shape_lock);
+    Shape *s = shape_of(fmt, w, h, layers, levels);
+    s->made_n++, s->made_b += bytes;
+    plat_mutex_unlock(&shape_lock);
+}
+
+static int by_live(const void *a, const void *b) {
+    uint64_t x = ((const Shape *)a)->b + ((const Shape *)a)->made_b, y = ((const Shape *)b)->b + ((const Shape *)b)->made_b;
+    return (x < y) - (x > y);
+}
+
+void vk_texture_gpu_shapes(const char *why, uint64_t gpu_owned_bytes) {
+    if (gpu_owned_bytes && gpu_owned_bytes < shape_high + (128ull << 20)) return;
+    if (gpu_owned_bytes > shape_high) shape_high = gpu_owned_bytes;
+    VkCtx *c = vk_ctx();
+    lock();   // before shape_lock: image creation holds the texture lock when it calls tex_shape_made
+    plat_mutex_lock(&shape_lock);
+    for (int i = 0; i < nshapes; i++) shapes[i].n = shapes[i].b = shapes[i].shared = 0;
+    for (uint32_t i = 0; i < by_key.cap; i++) {
+        const Tex *e = by_key.vals[i];
+        if (!e || e->released || !e->alloc || !e->pub.gpu_owned || !c) continue;
+        VmaAllocationInfo ai;
+        vmaGetAllocationInfo(c->vma, e->alloc, &ai);
+        Shape *s = shape_of(e->t.d.format, e->pub.width, e->pub.height, e->pub.layers, e->pub.levels);
+        s->n++, s->b += ai.size;
+        int at = 0;
+        for (const Tex *p = nvn_hm_get(&by_addr, &e->key.addr); p && at < 2; p = p->next_at) at++;
+        s->shared += at > 1;
+    }
+    Shape top[SHAPES];
+    int n = nshapes;
+    memcpy(top, shapes, sizeof(Shape) * (size_t)n);
+    for (int i = 0; i < nshapes; i++) shapes[i].made_n = shapes[i].made_b = 0;
+    plat_mutex_unlock(&shape_lock);
+    unlock();
+    qsort(top, (size_t)n, sizeof *top, by_live);
+    rt_log("mem: gpu-owned by shape (%s, high %.0f MiB): live n/MiB (sharing an address), made since the last line n/MiB",
+           why, shape_high / 1048576.0);
+    for (int i = 0; i < n && i < 14; i++)
+        if (top[i].b || top[i].made_b)
+            rt_log("mem:   fmt %#x %ux%u layers %u levels %u: live %llu %.1f MiB (%llu shared), made %llu %.1f MiB",
+                   top[i].fmt, top[i].w, top[i].h, top[i].layers, top[i].levels, (unsigned long long)top[i].n,
+                   top[i].b / 1048576.0, (unsigned long long)top[i].shared, (unsigned long long)top[i].made_n,
+                   top[i].made_b / 1048576.0);
 }
 
 void vk_texture_range_census(uint64_t lo, uint64_t hi, VkTexRange *s) {
@@ -272,6 +397,7 @@ void vk_texture_shutdown(void) {
         if (by_key.vals[i]) list[n++] = by_key.vals[i];
     for (int i = 0; i < n; i++) destroy_tex(list[i]);
     free(list);
+    tex_evict_shutdown();
     for (uint32_t i = 0; i < samplers.cap; i++)
         if (samplers.vals[i] && c) vkDestroySampler(c->device, (VkSampler)samplers.vals[i], NULL);
     free(by_key.keys), free(by_key.vals), free(by_addr.keys), free(by_addr.vals), free(samplers.keys), free(samplers.vals);

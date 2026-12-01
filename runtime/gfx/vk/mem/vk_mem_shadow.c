@@ -23,6 +23,10 @@
 //   them meanwhile, or merge them by bytes where the range has a base (vk_mem_merge.c).
 // MKW_SHADOW=1/0 forces the mode on or off; the default is on for Linux, off on the PS5 (its device profile, cfg.c).
 int shadow_on;                                    // shadow mode: imported pools get shadow storage (vk_mem_class_log)
+// The syncs, write-backs and touches run for shadowed pools: on with shadow_on, and set once a pool in import mode
+// (Windows) takes a shadow because its import failed (import_pool). Read without a lock: a pool's first shadow is
+// made under pool_lock before any address in it resolves, so the replay sees it set before recording a use.
+int shadow_live;
 PlatMutex shadow_lock = PLAT_MUTEX_INIT;          // after pool_lock; before gen_lock
 // Pools resolved since the last sync, under a lock of their own: the recording threads add to it while the early
 // syncs below hold shadow_lock. stouch: touched while recording a submission (the early thread takes them);
@@ -87,6 +91,7 @@ int shadow_pool(VkCtx *c, PoolRec *r, uint64_t addr, uint64_t size) {
     plat_mutex_unlock(&gen_lock);
     hang_mark_val("shadow_pool: copying guest memory", addr);
     vk_mem_cna_copy(r->smap, r->import_lo, r->import_hi);   // MKW_GPU_ONLY_RELEASE's released ranges as zeros
+    vk_pool_diag_note(r->flags, 0, n);
     shadow_flush(r, r->import_lo, r->import_hi);
     hang_mark_val("shadow_pool: shadow_lock", addr);
     plat_mutex_lock(&shadow_lock);
@@ -184,7 +189,7 @@ static int shadow_merge(PoolRec *r, uint64_t lo, uint64_t hi, const uint8_t *src
     uint64_t over = merge_over, m = merge_in(r, lo, hi, bases, blo, n, src);
     if (m) shadow_flush(r, lo, hi);
     if (watch_hi && merge_over != over) watch_event("merge-in over the GPU's", lo, hi, sync_fence, merge_over - over);
-    if (old && m) race_check(r, lo, hi, sync_fence, old);
+    if (old && m) race_check(r, lo, hi, sync_fence, old, "merge");
     free(old);
     s_merged += m;
     if (watch_hi && m) watch_event("merge-in", lo, hi, sync_fence, m);
@@ -223,6 +228,7 @@ static void shadow_copy(PoolRec *r, uint64_t a, uint64_t b, int i, const uint8_t
     // A read-trapped page still holds the shadow's bytes: copying it would fault and fill it for nothing. The GPU's
     // writes stamp their pages (vk_guest_written), so every sync after a fence would.
     if (src) {
+        if (race_on > 0) race_wait(race_check(r, a, b, sync_fence, src, "cap"));
         memcpy(r->smap + (a - r->import_lo), src, b - a);
         shadow_flush(r, a, b);
         s_copied += b - a;
@@ -234,7 +240,7 @@ static void shadow_copy(PoolRec *r, uint64_t a, uint64_t b, int i, const uint8_t
         for (y = (x & ~0xfffull) + 0x1000; y < b && mem_trapped(y) == t; y += 0x1000) {}
         if (y > b) y = b;
         if (t) continue;
-        if (race_on > 0) race_wait(race_check(r, x, y, sync_fence, NULL));
+        if (race_on > 0) race_wait(race_check(r, x, y, sync_fence, NULL, "copy"));
         if (watch_hi) watch_copy(r, x, y, sync_fence);
         mem_copy_out(r->smap + (x - r->import_lo), x, y - x);   // MKW_EARLY_READ's watched pages stay watched
         shadow_flush(r, x, y);
@@ -462,7 +468,7 @@ static void early_main(void *arg) {
 }
 
 void vk_mem_shadow_sync(uint64_t fence) {
-    if (!shadow_on) return;
+    if (!__atomic_load_n(&shadow_live, __ATOMIC_ACQUIRE)) return;
     uint64_t t0 = qpc();
     __atomic_add_fetch(&sync_wants, 1, __ATOMIC_ACQ_REL);
     plat_mutex_lock(&shadow_lock);
@@ -534,7 +540,7 @@ void vk_mem_shadow_sync(uint64_t fence) {
 int vk_mem_shadow_on(void) { return shadow_on; }
 
 void shadow_log(uint64_t frame) {
-    if (!shadow_on) return;
+    if (!shadow_live) return;
     uint64_t tn, tp, tf, to;
     mem_trap_stats(&tn, &tp, &tf, &to);
     plat_mutex_lock(&shadow_lock);

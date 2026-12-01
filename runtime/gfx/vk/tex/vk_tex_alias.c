@@ -145,6 +145,7 @@ Tex *entry_of(const tex_t *t) {
         }
         if (!(e = create_tex(t, &k, tex_alias))) return NULL;
         perf_count(PERF_CNT_TEX_NEW);
+        n_entries_made++;
         // released entries of another descriptor at this address are replaced by the new one; a live one holding
         // GPU-written content is the alias source, preferring the one that differs only in swizzle (same_but_swizzle)
         int alias = 0;
@@ -170,6 +171,7 @@ Tex *entry_of(const tex_t *t) {
                     vk_mem_changed(e->pub.addr, e->t.L.size, 0, &e->wgen);
                     e->uploaded = 1;
                     e->pub.gpu_owned = 1;
+                    e->rhash_nup = UINT32_MAX;   // the image is src's now, not the last upload's (MKW_REUP_SAME)
                     gpu_baseline(e);   // only a CPU write after this copy makes the storage the content again
                 }
             } else {
@@ -242,16 +244,37 @@ int vk_texture_capture_state(const tex_t *t, uint32_t recent) {
 static void gpu_written_locked(Tex *e, int fresh) {
     if (fresh) make_fresh(e);
     e->pub.gpu_owned = 1;
+    e->gpu_frame = vk_exec_presented + 1;   // (rel_keep)
     uint64_t f = vk_exec_recording_fence();
     if (f > e->wr_fence) e->wr_fence = f;
     e->rb_fence = 0, e->rb_other = f;   // any write but a dispatch's: the readback no longer follows the image's last one
     if (!e->pub.mirrored) return;
     e->gpu_dirty = 1;
     gpu_baseline(e);   // CPU writes up to here are older than this one
+    gpu_base_note(e);
     e->gpu_seq = ++gpu_writes;
     e->gpu_fence = f;
     if (wb_at_fence(&e->t.d, e->t.L.size)) __atomic_store_n(&small_pending, 1, __ATOMIC_RELEASE);
     own_add(e);
+}
+
+// A texture the GPU wrote is gpu_owned: its image is newer than the storage, so make_fresh never uploads it again. A
+// plugin's native image (nvn2.c) is the other way round: the game renders its placeholder into its own textures over
+// the image's pool once (1.8.0's GameChat camera textures, built at boot over each native image's pool, flags 0x40),
+// then samples them while the plugin rewrites the pixels. The host's rewrite takes them back: no write-back of the
+// GPU render, and the next check uploads the storage (whose pages vk_guest_written just stamped).
+void vk_texture_host_rewrote(uint64_t addr) {
+    static volatile int32_t logged;
+    lock();
+    for (Tex *p = entries_at(addr); p; p = p->next_at) {
+        if (p->released || !p->pub.mirrored || !p->pub.gpu_owned) continue;
+        p->pub.gpu_owned = 0;
+        p->gpu_dirty = 0;
+        if (plat_inc32(&logged) <= 16)
+            rt_log("vk: texture at %#llx (%ux%u fmt %#x flags %#x) takes its storage again over its GPU render",
+                   (unsigned long long)addr, p->t.d.width, p->t.d.height, p->t.d.format, p->t.d.flags);
+    }
+    unlock();
 }
 
 // ret: the caller's return address, for MKW_TRACE_ADDR.
@@ -281,15 +304,31 @@ void vk_texture_compute_written(int id, VkCommandBuffer cb) {
     // the image is copied for the write-back right after the dispatch (readback_record_locked).
     if (id < 0 || id >= (1 << 20)) return;
     lock();
+    int perf = (rt_trace & RT_TRACE_PERF) != 0;
+    uint64_t t0 = perf ? kern_now_ns() : 0, t1 = 0, t2 = 0, t3 = 0;
     view_t v;
     int hv = 0;
     const VkTexImage *pub = vk_texture_by_id_locked(id, &v, &hv);
     if (pub) {
         Tex *e = (Tex *)pub;   // pub is Tex's first member
         uint64_t other = e->rb_other;
+        if (perf) t1 = kern_now_ns();
         gpu_written_locked(e, 1);
+        if (perf) t2 = kern_now_ns();
         e->rb_other = other;   // a dispatch: not another kind of write
         readback_record_locked(e, cb);
+        if (perf) t3 = kern_now_ns();
+        // MKW_TRACE=perf: a hold of 2 ms or more, by part (the lock-holder log of 28/11/2026 found holds of 33 ms here
+        // three times a race, the replay waiting behind them)
+        if (perf && t3 - t0 >= 2000000ull) {
+            static volatile int32_t logged;
+            if (__atomic_add_fetch(&logged, 1, __ATOMIC_RELAXED) <= 100)
+                rt_log("vk: compute_written held tex_lock %.1f ms: check %.1f, gpu_written (make_fresh, baseline) %.1f, "
+                       "readback %.1f; texture %#llx %ux%u fmt %#x, %llu bytes, uploads %u, mirrored %d",
+                       (t3 - t0) / 1e6, (t1 - t0) / 1e6, (t2 - t1) / 1e6, (t3 - t2) / 1e6,
+                       (unsigned long long)e->pub.addr, e->t.d.width, e->t.d.height, e->t.d.format,
+                       (unsigned long long)e->t.L.size, e->n_up, e->pub.mirrored);
+        }
     }
     unlock();
 }

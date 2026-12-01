@@ -46,6 +46,8 @@ typedef struct {
     volatile uint32_t bt_req, bt_ack;   // stack handshake (plat_sample_stacks), as req/ack
     void *bt[STACK_N];          // the interrupted rip, then backtrace()'s frames
     int nbt;
+    uint64_t bt_cpu_ns;         // its CPU time at the stack answer (two reports apart: the threads that ran between)
+    int bt_core;                // the CPU it answered on (rdtscp's TSC_AUX), -1 unknown
 } Slot;
 
 static Slot slots[SLOTS];
@@ -67,6 +69,8 @@ static uint64_t ctx_rip(void *ctx) {
     ucontext_t *uc = ctx;
 #ifdef __PROSPERO__
     return (uint64_t)uc->uc_mcontext.mc_rip;
+#elif defined(__aarch64__)   // Linux AArch64: the program counter
+    return (uint64_t)uc->uc_mcontext.pc;
 #else
     return (uint64_t)uc->uc_mcontext.gregs[REG_RIP];
 #endif
@@ -80,6 +84,9 @@ static uint64_t ctx_caller(void *ctx, uint64_t rip) {
 #ifdef __PROSPERO__
     uint64_t rsp = (uint64_t)uc->uc_mcontext.mc_rsp;
     uint64_t rbp = (uint64_t)uc->uc_mcontext.mc_rbp;
+#elif defined(__aarch64__)   // Linux AArch64: SP and the frame pointer X29, whose records are laid out as RBP's
+    uint64_t rsp = (uint64_t)uc->uc_mcontext.sp;
+    uint64_t rbp = (uint64_t)uc->uc_mcontext.regs[29];
 #else
     uint64_t rsp = (uint64_t)uc->uc_mcontext.gregs[REG_RSP];
     uint64_t rbp = (uint64_t)uc->uc_mcontext.gregs[REG_RBP];
@@ -116,6 +123,14 @@ static void on_signal(int sig, siginfo_t *si, void *ctx) {
     }
     uint32_t b = __atomic_load_n(&e->bt_req, __ATOMIC_ACQUIRE);
     if (b != e->bt_ack) {   // plat_sample_stacks: where this thread is (backtrace was primed at install)
+        e->bt_cpu_ns = self_cpu();
+#if defined(__x86_64__)
+        unsigned aux = 0;
+        __builtin_ia32_rdtscp(&aux);
+        e->bt_core = (int)(aux & 0xfff);
+#else
+        e->bt_core = -1;
+#endif
         e->bt[0] = ctx ? (void *)(uintptr_t)ctx_rip(ctx) : NULL;
 #ifdef __PROSPERO__
         // backtrace stops at the PS5's signal trampoline (every hang showed only libkernel's wait, 0x80000038c): the
@@ -308,6 +323,8 @@ void plat_sample_hold(int on) {
 // Every registered thread's stack, read on the thread through SIGPROF (as the CPU time): for the hang watch, so a hang
 // names where each thread waits (run 25 and t26-peek1 hung with the replay "in a submission" and no lock named).
 // emit gets the interrupted rip first, then the handler's own frames, the signal trampoline and the rest of the stack.
+extern int64_t plat_sample_emit_cpu_ns;   // common.c
+extern int plat_sample_emit_core;
 int plat_sample_stacks(void (*emit)(const char *name, uint32_t tid, void *const *frames, int n, void *ctx), void *ctx) {
     if (!install()) return 0;
     uint32_t want[SLOTS];
@@ -330,11 +347,16 @@ int plat_sample_stacks(void (*emit)(const char *name, uint32_t tid, void *const 
         sched_yield();
     }
     int n = 0;
-    for (int i = 0; i < nslots; i++)
-        if (want[i] && __atomic_load_n(&slots[i].bt_ack, __ATOMIC_ACQUIRE) == want[i]) {
-            emit(slots[i].name, slots[i].tid, slots[i].bt, slots[i].nbt, ctx);
-            n++;
-        }
+    for (int i = 0; i < nslots; i++) {
+        if (!want[i]) continue;
+        int ok = __atomic_load_n(&slots[i].bt_ack, __ATOMIC_ACQUIRE) == want[i];
+        // A thread that did not answer in 200 ms got no CPU to run its handler on: emitted with no frames
+        // (plat_sample_emit_cpu_ns -1), so a starved thread shows as such (huntn_21: 8 cores busy, every log silent).
+        plat_sample_emit_cpu_ns = ok ? (int64_t)slots[i].bt_cpu_ns : -1;
+        plat_sample_emit_core = ok ? slots[i].bt_core : -1;
+        emit(slots[i].name, slots[i].tid, slots[i].bt, ok ? slots[i].nbt : 0, ctx);
+        n += ok;
+    }
     return n;
 }
 

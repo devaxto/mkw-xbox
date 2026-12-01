@@ -157,16 +157,31 @@ unit zeroed bytes 0xd000-0x1d000 of each card (task 32: magenta bands, gone with
 That version gave back 281-328 MiB per census; this one 2.0-2.4 MiB, since the finalized storage holds the game's data
 (548-678 MiB backed in task 32's fix run).
 
-`MKW_PACK=1` (default 0 until a console run passes) packs cold guest memory instead of holding it: under memory
+Issue 11 (game 1.0.0 out of direct memory in the third race of a Grand Prix) was the race shadow map. 1.0.0 initializes it (3072x3072, 3 layers of D16, 54 MiB) at a new
+place of the render-buffer pool without finalizing the last one, so on Race_Coaster_A_00 the runtime made it 2,539
+times and held up to 9 live copies, 501 MiB (`mem: gpu-owned by shape`, run issue11-shapes-20261123-210136, which
+finished the Grand Prix by luck); with the guest near 5.3 GiB the next 54 MiB image or a 4 MiB transient buffer
+failed. 1.8.0 finalizes its maps, and released entries written over by a later image were already dropped
+(vk_tex_evict.c). Live GPU-owned images now go by the same rule when idle for `MKW_TEX_LIVE_DROP_IDLE` submissions (default 4; with 64 the drop lagged and 9 maps were live again). Verified on the console (issue11-livedrop4-20261123-215530): the Grand Prix finished, 304 MiB free at worst against 68, no out-of-memory retries against 32, GPU-owned images at 617 MiB at most against 1.1-1.3 GiB, 58.3 fps as before. A hook giving back the guest memory of blocks freed in the game's ExpHeaps was tried and returned under 256 MiB in a Grand Prix: the guest's growth (~5.2 GiB, 1.8.0 alike) is still open
+(`drop_overwritten_live`, every 64 MiB of GPU-owned images made and before an image creation gives up).
+
+`MKW_PACK=1` (on in the PS5 profile since 24/11/2026) packs cold guest memory instead of holding it: under memory
 pressure the governor's thread compresses (zstd level 1) each 64 KiB unit frozen for `MKW_PACK_COLD_S` (default 30) and
 not GPU-imported or early-watched, and gives back its direct memory when it shrinks to 75 % or less; a zero unit is
 given back with no copy. The next access to a packed unit, a fault on any thread or `plat_mem_back*` before a system
 call or an import, decompresses it into fresh backing before its protections apply, so it reads the same bytes. The
-store is the C heap (`MKW_PACK_STORE_MIB`, default 512; it stops above 128 MiB of free flexible memory), and
+store is 1 MiB slabs of direct memory (`MKW_PACK_STORE_MIB`, default 512, 1024 in the PS5 profile; the C heap had
+only ~24 MiB of flexible memory free), and
 `MKW_PACK_VERIFY=1` keeps each unit's bytes too and compares them on unpack. The census gives `packed N MiB in M MiB`
 and a `mem: pack` line (packs, unpacks by cause and thread, their time, skips). Run memgrow2's ~1.2 GiB of old data in
 one pool is what it is for; on the romfs's 64 KiB units, models packed to 0.46 and large textures to 0.74 (42 % of
 those units under 75 %), so how much that pool gives back depends on how much of it is texture data.
+Units reach it through the cold feed: the governor's thread hashes the game's memory (20 ms a tick, `mem: cold
+census` line per walk) and freezes the 2 MiB regions whose units all stayed unwritten for `MKW_PACK_FEED_S` (default
+60); `MKW_COLD_CENSUS=1` counts without freezing. In a 1.8.0 Grand Prix (pack-gain-20261124) it packed 1,573 MiB into
+453 MiB at the same frame time (17.50 ms against 17.52), hard governor passes 1,827 -> 87, the census's lowest free
+direct memory 168 -> 304 MiB; 121k unpacks of 218 us on average (3.9 ms at most), and the verify run found no unit
+changed in 3,447.
 Save writes (`plat_file_pwrite`) back their guest buffer first: the kernel reads it and answers EFAULT on a unit with
 no backing.
 
@@ -215,13 +230,21 @@ into a sparse texture of the same VkFormat now reads only the copied region from
 copies from storage`, and `MKW_TEX_COPY_LOG=N` logs each copy out of such a texture with the path it took.
 `MKW_TEX_REGION_COPY=0` restores the old path, to compare.
 
+## Controls and language
+
+The device profile also shows PlayStation button icons (`MKW_BUTTON_ICONS=playstation`) and sets the DualSense's
+vibration to 100 % (`MKW_RUMBLE_STRENGTH=100`; 130 elsewhere); both stay in Pit Stop > Controls. With `MKW_LANG` unset
+the game follows the console's system language (`plat_user_locale`, libSceSystemService), as the Switch does; a
+language the game does not ship falls back as on a PC (Turkish to the rebuilt texts over British English, others to
+American English). Until 24/11/2026 it was American English whatever the console's language.
+
 ## Frame rate
 
 The PS5 build runs races at 60 fps without frame generation: its device profile (`runtime/core/base/cfg.c`,
 `MKW_DEVICE_PROFILE` auto or `ps5`) sets `MKW_FPS` to 60, below `mkw.ini` and Pit Stop, so `FPS = 30` or `auto` and
 `FRAMEGEN` still apply. A Grand Prix race at 60 (20/11/2026, 1.8.0, `MKW_TRACE=perf`): 17.0-17.4 ms a frame on
 average, window medians at the 16.7 ms cap, 1% lows 35-41 fps, game speed 0.95-0.98x, since frames over 16.7 ms slow the
-race down (about 2% take over 20 ms, where a course streams in new textures: docs/project/roadmap.md). Not yet played at
+race down (about 2% take over 20 ms, where a course streams in new textures: roadmap.md). Not yet played at
 this default outside that benchmark (menus, time trials, split screen, long sessions). At 30 the game advances two
 ticks a frame and the race keeps full speed; that was the default until 20/11/2026, when a race frame's work was ~26-27
 ms, and with `auto` the game then swapped its 60 and 30 Hz present interval ~1,400 times a minute (36-41 fps, uneven).
@@ -231,8 +254,12 @@ Measured at 30 on a busier course (16/11/2026,
 33.3 ms is not in that log: `FRAME_TRACE = 1` logs the game's own frame time. Local split screen multiplies the draws:
 at 60 (22/11/2026, the same benchmark with every player scripted) 2 players average 21.7 ms (0.77x), 3 and 4 players
 41.9 ms (0.40x), against 17.1 ms for 1 player on the same build (docs/project/performance.md#ps5-split-screen). So the
-profile sets `MKW_SPLIT_FPS=30`: two or more players on the console (the controller applet's count, reset when the
-title menu starts) go at 30 at most, outside the movies; 2 players then hold 33.3 ms at 1.00x.
+profile set `MKW_SPLIT_FPS=30` until 27/11/2026: two or more players on the console (the controller applet's count,
+reset when the title menu starts) went at 30 at most, outside the movies; 2 players then held 33.3 ms at 1.00x, 3 and 4
+players averaged 43.0 and 44.1 ms (0.78x and 0.75x; 24/11/2026, `ps5-0.2.1-31-g23b2024`). It is now a hack in Pit Stop >
+Hacks (Split screen at 30 fps), off; Dynamic frame rate (`MKW_DYN_FPS`, also there, on in the PS5 profile) keeps
+races at full speed at their own frame rate instead (1-3 game steps a frame, `core/boot/game.c`): 1 player 1.00x at
+57.6 fps, 2 players 1.00x at 45.4 fps against 0.75x without it (27/11/2026, eboot 71a478db).
 
 ### Multiplayer
 
@@ -249,7 +276,11 @@ does not resolve names). The PS5 cannot paste an invite code: put it in `mkw.ini
 it is not running (`tools/ps5/titlectl.c`: starts, stops and reports the title on port 9031), appends `BENCH = gp` to
 `mkw.ini`, kills any running copy, launches the title, follows `mkw.log` over FTP, kills it if the log stops or the run
 times out, saves `build/run/ps5/<name>-<time>-mkw.log` and puts `mkw.ini` back. `--mode tt` for a time trial,
-`--runs N` to repeat, `--set KEY=VALUE` for more keys. Launching works on this console through
+`--runs N` to repeat, `--set KEY=VALUE` for more keys. `--mode ko` is the memory test: a Knockout Tour, rally after
+rally, for `MKW_BENCH_MAX` seconds (2400 by default, `--set BENCH_MAX=3600` for an hour, `--set BENCH_RALLIES=N` to
+stop after N rallies); every mode logs free direct memory, backed guest memory, page-table units, VRAM and the
+governor's passes every 30 s and reports their worst values and trends per rally at the end (`bench: memresult`,
+`tools/run/bench_mem.py` for a run that died before it). Launching works on this console through
 `sceSystemServiceLaunchApp` with the logged-in user (16/11/2026): the payload checks the shell's focus flag and says
 `focused=1` when the game has the screen. A second launch request while the game starts sends it to the background,
 so the payload makes one and waits a few seconds after a kill.
@@ -273,6 +304,26 @@ bench: segment 1 (to account.sav): 132.4 s, 4000 frames, average 33.09 ms (30.2 
 
 (example numbers). The run exits before the game commits its last save, so the result and the assists stay out of the
 save unless the game committed it earlier. The log's first `bench:` line says what the assists were.
+
+### Memory in long sessions
+
+A Knockout Tour (`BENCH = ko`) streams the open world without menus between legs and ran out of direct memory after
+about 15 minutes (`vk: transient buffer of 4194304 bytes failed (-2)`, the largest free piece 68 MiB; 27/11/2026, base
+PS5, 1.8.0). What the measurements showed:
+
+- The guest's growth is `agl::TextureDataMgr`'s 2,372 MiB texture heap (found by `MKW_POOL_LOG`'s creator chain and
+  `MKW_HEAP_CENSUS`): a compactible heap whose free blocks kept 300-650 MiB of backed memory while racing and up to
+  1,349 MiB at a rally's change, texture data it evicted or moved. Freed blocks of the game's other (ExpHeap) heaps
+  held only 9-39 MiB.
+- `PACK_TEXFREE = 1` (PS5 profile, with `PACK`) packs those free blocks first: the tour lasted ~2,300 s and three full
+  rallies (from ~15 min and one), free memory -16 MiB/min (from -52..-70), backed guest memory +19 MiB/min (from
+  +67..+94), page-table units -141/min (from -330..-370). Fragmentation of direct memory and page-table units are
+  what still end it.
+- `SPIRV_RELEASE = 1` (PS5 default) frees the SPIR-V of the recorded pipelines' shaders after the prewarm: 473 MiB of
+  the C heap, which on the PS5 is direct memory (the SDK's title heap), not flexible memory.
+- Diagnostics: `HEAP_CENSUS = 1` (the game's heap tree and the texture heap's blocks every 120 s, read only),
+  `HEAP_PROFILE = 1` (the C heap by call site; needs the SDK's `ps5_heap_trace`, PS5_PayloadSDK 00c7889d), and the
+  bench's `c_heap` column.
 
 ## Threads, priorities and profiling
 
@@ -362,7 +413,7 @@ probe commands, so it needs linked game module metadata to reach those probes.
 
 ## Profile-guided build
 
-**Measured: no real gain** (19/11/2026, [roadmap](../project/roadmap.md)), so releases do not use it. This is how to repeat it.
+**Measured: no real gain** (19/11/2026, [roadmap](roadmap.md)), so releases do not use it. This is how to repeat it.
 
 The PS5 SDK has no compiler-rt profile runtime, so the profile is taken on a PC and used by the PS5 build. The PC build
 compiles the PS5's own generated tree (same generator, `ps5-high144`, same patches and chunk file names, by which the
@@ -416,6 +467,42 @@ stale when the generator or `runtime/cpu`'s headers change: `build_game.py --pgo
 found out of date or without data, and those are compiled without the profile. Retake the profile then. `--gen-opt O2`
 compiles the generated C at `-O2`; `-O1` stays the default.
 
+### The runtime, profiled on the console
+
+**Measured: 1 % low +1.5 fps** (30/11/2026, 1.8.0 Grand Prix benchmark, 150 s, three alternating rounds on one
+console): the base build's 1 % low 43.8 / 43.8 / 43.6 fps, ThinLTO alone 44.2 / 44.0 / 43.0, the console profile with
+ThinLTO 45.4 / 45.7 / 44.6; worst frame 73 / 57 / 84 ms, 65 / 54 / 66, 60 / 51 / 53. The average sits at the 60 cap
+(59.5-59.8) and the 0.1 % low (26-32) did not move. The profile was one 150 s Grand Prix of the instrumented build
+(54.3 fps while it counts). Releases do not use it yet: the profile is a build input of its own, retaken when the runtime
+changes (clang compiles a changed function without it). The game-code profile above leaves out the runtime, which sets the race frame's
+critical path (the replay thread, the memory layer, the kernel), and a PC run could not profile the PS5's runtime: half
+of it is PS5-only (`ps5_*.c`, `MKW_PS5_NATIVE` branches). So the runtime is instrumented on the console itself. The idea
+comes from Longshot Oberon (GPL, ideas only), whose renderer went from 11.4 to 10.7 µs a draw with a console profile and
+to 10.1 with ThinLTO on top.
+
+The PS5 SDK has no `libclang_rt.profile`, and the host's prebuilt one is glibc code with a stack canary at `%fs:0x28`.
+`build_game.py --pgo-gen-runtime` compiles the part of compiler-rt that lays the raw profile out in memory
+(`InstrProfiling`, `InstrProfilingBuffer`, `InstrProfilingWriter`, `InstrProfilingInternal`, `InstrProfilingVersionVar`
+from LLVM 21.1.8, the clang the SDK runs; fetched into `build/pgo/src`, see the script's message) and
+`runtime/core/diag/pgo_ps5_rt.c` gives it the section bounds. The runtime is instrumented through the compiler's own
+flag (`-Xclang -fprofile-instrument=clang`): the driver's `-fprofile-instr-generate` makes each object ask the link for
+`libclang_rt.profile_nosubmission.a`, which the SDK does not have. Value profiling is off. The generated C is not
+instrumented. `pgo.c` writes `logs/mkw-pgo-<pid>-exit.profraw` beside `mkw.log` at a clean exit (a benchmark ends with
+`plat_exit(0)`) and drops what was counted while the function-entry hook was on (the benchmark's menus).
+
+```sh
+uv run tools/ps5/build_game.py ... --pgo-gen-runtime          # instrumented: objects in game-objects/rt-gen
+# a 150 s Grand Prix benchmark on the console, then fetch logs/mkw-pgo-*-exit.profraw over FTP
+llvm-profdata-21 merge -o build/pgo/rt.profdata mkw-pgo-*-exit.profraw
+uv run tools/ps5/build_game.py ... --pgo-use-runtime build/pgo/rt.profdata --lto thin   # rt-pgo-lto
+```
+
+`--lto thin` compiles the runtime as ThinLTO bitcode. Both relocatable links (`ld.lld -r`, the runtime and loader
+inventories) do its code generation, with `-mllvm -emulated-tls` as `prospero-lld` passes it to the title link: the
+code generation of a link does not take it from the objects, and native TLS needs a linker layout the console accepts
+(Longshot Oberon's `ps5-pie-tls.ld`). A built image has `__emutls_v.*` and no `.tdata`/`.tbss`. Each combination has its
+own object folder, so the plain build's objects stay where they were.
+
 ## Pit Stop placeholder and PC builder
 
 A redistributable PS5 package cannot ship the full `eboot.bin` (which statically links the recompiled game C),
@@ -426,6 +513,21 @@ A redistributable PS5 package cannot ship the full `eboot.bin` (which statically
   `ps5_game_files_ready("/app0", RT_GAME_ID)` reports missing/outdated files or `pitstop-game.id` mismatch,
   `ps5_placeholder_run()` displays the Pit Stop missing-files screen (console IP from `sceNetCtlGetInfo`, expected
   version, transfer progress) and starts the `PIT1` TCP receiver on port `19913`.
+- **What the builder tells the player first** (`prepare_ps5.py` 'info' lines, kept on the launcher's build page): the
+  dump's version, build id and folder, and the versions it holds but does not build; what the PS5 runs and which game
+  copies it holds (PIT1I `games`: each folder with its `exefs/main` build id), so it says **First install** or
+  **Upgrade** before the build; and once the files are compared, how many changed and how much is sent and kept.
+- **Install by FTP without the receiver** (`send_ps5.py send_directory_ftp`): when nothing answers on 19913, the
+  builder uses the console's FTP server (2121, then 1337) on the title folder (`mount.lnk`'s, else
+  `/data/homebrew/PPSA99193`, made for a first install). ftpsrv 1.16 (23/11/2026) makes files 0777, overwrites on
+  `STOR`, replaces on `RNTO`, and `AVBL` gives the drive's real free space. Each file goes to `<rel>.pitstop-ftp`, its
+  `SIZE` is checked and it is renamed over the old one, `eboot.bin` last; a file is skipped when the builder's
+  `ftp-sent.tsv` or the receiver's manifest has its SHA-256 and `MLSD` shows it unchanged. No SHA-256 on the console
+  and nothing on the TV; only named files are deleted (an `exefs/` module the new version lacks).
+- **Updating a working install**: with the game files ready, **L1 + R1** held at start (`ps5_update_requested`,
+  read from the DualSense's raw reading: held through the launch, the buttons never reach the title as a pad reading; the check takes 11-14 ms, at most 3 s without a reading) opens the same screen as **Ready to receive an
+  update**, so a new build can be sent without uploading the placeholder's `eboot.bin` first. `cfg_init()` runs
+  before it, as the pad reads `mkw.ini` once when it opens. Cross / Circle closes the screen while no send is under way.
 - **Receiver security**: `ps5_recv.c` runs only while the placeholder screen is visible, never starts once the game
   launches, rejects any path leaving the title root (`..`, leading `/`, `\`, symlinks), streams into `.pitstop.part`
   with SHA-256 verification before atomic rename, skips matching files via `.pitstop-manifest.tsv` so runtime updates
@@ -438,6 +540,21 @@ A redistributable PS5 package cannot ship the full `eboot.bin` (which statically
   broken send of it goes on from the receiver's `.part` (`PIT1P` flag 2, the part's `.want` naming size and SHA-256;
   only to a receiver with `"resume"`), and `PIT1X` then removes the loose `romfs/` beside it (`"remove"`). The
   manifest is hash-indexed: a lookup that walked the table cost some 2x10^10 string compares over one loose send.
+- **Large files by the console's FTP server**: the title's own writes run at ~20 MiB/s for its first ~2 GB, then
+  at ~2 MiB/s for the rest of the process's life (measured 23/11/2026: 3 GiB in 554 s by `PIT1P`, in `/app0` and in
+  `/data` alike, one file or two, with or without `fsync`; 151 s by FTP to the same console), so a 23 GB `romfs.nup`
+  took some three hours. When an FTP server answers (port 2121, else 1337; `PS5_FTP_PORT`, 0 for none) and the
+  receiver has `"ftp"`, files of 256 MiB and up go by FTP into the title folder named by
+  `/user/app/PPSA99193/mount.lnk`. `PIT1A` names that folder; the receiver checks it is its own (`eboot.bin` alike
+  through it and `/app0`), makes `<path>.pitstop-ftp` there empty, and the builder appends to it (`APPE`). The
+  receiver follows the upload (the screen's progress), hashes it as it arrives, then checks it, renames it into place
+  and records it in the manifest; a 64-byte probe goes first, and anything that fails sends the file by `PIT1P`
+  instead. Measured 23/11/2026: 3 GiB in 161 s (19.1 MiB/s), the check after the upload ~2 s; the next send skipped
+  it. The send log gives each FTP file's rate and, for the rest, where the time went (`PIT1I` `"timing"`, also on the
+  placeholder screen).
+- **`lstat` inside the title**: it fails where `stat` answers (as `ps5_sys.c` already knew), so the receiver uses
+  `lstat`, else `stat` (`path_stat`), except for its symbolic-link checks and `remove_tree`. Before, no received file
+  was recorded: the console's `.pitstop-manifest.tsv` was 0 bytes and every send sent everything again.
 - **The shaders as one file**: `spirv.nup` holds the `.spv`, `.cs.spv` and `.res.json` the title reads
   (`gfx_shader.c` `prepared_read`; the translator's `.done` and `.result` stay on the PC), 23,000 files in place of
   46,000 that went at ~50 a second.
@@ -447,6 +564,11 @@ A redistributable PS5 package cannot ship the full `eboot.bin` (which statically
 - **The copy already on the console**: `pitstop-game-dirs.txt` in the title folder names more folders that hold the
   game (each with its `updates/<version>/`); `ps5_game_dir` searches them after its own and picks the one whose
   `exefs/main` matches the build. The builder writes it for `--console-game` and sends no game files.
+- **The dump in a subfolder**: the builder keeps the dump's folders below the one the player picked (up to two levels:
+  `find_games`), so picking `Games/` that holds `MKW/exefs` sends `PPSA99193/MKW/exefs`. `ps5_game_dir` searched only
+  the title folder and its `updates/<version>/`, and the placeholder came back after a send that succeeded (two
+  players, 25/11/2026). It now searches its subfolders two levels down too, not inside `exefs/`, `romfs/`, `spirv/`
+  or `sce_*`; such a player sends only the new `eboot.bin`.
 - **SDK-free PC builder**: `tools/ps5/release_ps5.py` packages `ps5-bundle/` (`loader-inventory.o`, prebuilt `app_crt.o`,
   `libSceAgc*.so`, RADV/deps/SDK archives & stubs, linker scripts, and Linux/Windows `ps5-native-tool[.exe]`). The
   desktop launcher (`runtime/ui/launcher/`) and `tools/ps5/prepare_ps5.py` drive the build with pinned `zig` (`zig cc`,

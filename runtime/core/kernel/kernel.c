@@ -14,6 +14,7 @@
 #include <string.h>
 
 #include "cfg.h"
+#include "hangwatch.h"
 #include "kernel_int.h"
 #include "platform/platform.h"
 
@@ -127,6 +128,7 @@ static int g_wait_ns = -1;
 
 // Sleeps until woken or ns pass (ns < 0: no limit), holding m, which guards list (t is on it).
 static uint32_t wait_woken(RtThread *t, int64_t ns, PlatMutex *m, RtThread **list) {
+    const char *hm_prev = hang_mark("kernel: waiting (svc)");   // MKW_STALL_TRACE (hangwatch.c)
     uint64_t now = kern_now_ns();
     int forever = ns < 0 || (uint64_t)ns > UINT64_MAX - now;
     uint64_t deadline = forever ? 0 : now + (uint64_t)ns;
@@ -140,6 +142,7 @@ static uint32_t wait_woken(RtThread *t, int64_t ns, PlatMutex *m, RtThread **lis
             wait_unlink(list, t);
             t->wkind = W_NONE;
             if (rt_trace & RT_TRACE_SCHED) t->ho_wake_at = 0;
+            hang_mark(hm_prev);
             return R_TIMEOUT;
         }
         if (g_wait_ns < 0) g_wait_ns = rt_knob("WAIT_NS", "0");
@@ -158,6 +161,7 @@ static uint32_t wait_woken(RtThread *t, int64_t ns, PlatMutex *m, RtThread **lis
     } else if (rt_trace & RT_TRACE_SCHED) {
         t->ho_wake_at = 0;
     }
+    hang_mark(hm_prev);
     return t->wres;
 }
 
@@ -363,7 +367,7 @@ RtThread *thr_new(int prio, int core, uint64_t mask) {
     memset(c, 0, sizeof *c);
     plat_cond_init(&t->cv);
     t->prio = prio;
-    t->core = core;
+    t->core = t->ideal = core;
     t->mask = mask;
     t->cur_core = -1;
     // TLR (0x200) and the "current thread object" the SDK reads through TLR+0x1F8, in one guest-visible block.
@@ -418,7 +422,12 @@ static void thread_finish(RtThread *t) {
 // ExitThread: back to the thread start with a non-unwinding longjmp; no SEH unwinding through lifted frames.
 // (__builtin_setjmp is not usable: on Win64 LLVM saves the frame address, which is not rbp when the frame register
 // is offset, and the landing code then reads its locals through the wrong base.)
-__attribute__((noreturn)) void exit_now(RtThread *t) { longjmp(t->exit_jmp, 1); }
+// The first few exits are logged: a Windows fast fail in longjmp leaves nothing else in the log (see win32_mem.c).
+__attribute__((noreturn)) void exit_now(RtThread *t) {
+    static int logged;
+    if (__atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) < 3) rt_log("kernel: a guest thread exits (longjmp to its start)");
+    longjmp(t->exit_jmp, 1);
+}
 
 // The calling host thread, for ap_try (MKW_ASYNC_PREEMPT) and dg_sample (MKW_CORE_DIAG).
 static PlatIntr *ap_open_self(void) {

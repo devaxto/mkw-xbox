@@ -12,7 +12,8 @@
 // - Texture uploads were already per submission (one check per submission against its start's snapshot of written
 //   pages, make_fresh_snap): all of them before the first chunk is what the serial replay does for its first part.
 // - What a draw reads of earlier ops' effects stays in order: the replay state (the walk's copies), the inline uniform
-//   updates (the walk lists them; vk_exec_draw_upd_seed), the GPU-written ranges (note_written, per command buffer).
+//   updates (the walk lists them; vk_exec_draw_upd_seed), the GPU-written ranges (note_written, per command buffer;
+//   each reported at the fence by one thread only, vk_exec_written.c).
 // - Conditional rendering is a CPU-side decision at record time (vk_exec_xfer.c): the walk decides each condition in op
 //   order, with the submission's own earlier reports as pending, and the chunks use its decisions (a race frame has one).
 // - Kept serial: samples-passed counters (queries and their completion order; none in a race, walk1), and every
@@ -43,6 +44,7 @@
 #include "nvn_api.h"
 #include "vk.h"
 #include "vk_exec.h"
+#include "vk_temporal.h"
 #include "platform/platform.h"
 
 #define MAX_CHUNKS VK_SPLIT_EXTRA
@@ -79,7 +81,7 @@ typedef struct {
 
 // A submission left serial: a samples-passed report, reset or a conditional render (ops that must stay in order), under
 // two chunks, counting on at the start.
-enum { WHY_REPORT, WHY_RESET, WHY_COND, WHY_QUEUE, WHY_FEW, WHY_BUSY, WHY_N };
+enum { WHY_REPORT, WHY_RESET, WHY_COND, WHY_QUEUE, WHY_FEW, WHY_BUSY, WHY_TEMPORAL, WHY_N };
 
 static struct {
     int mode, walk_diag, threads, chunk_draws, first_draws, reverse, warm, depth_off;
@@ -101,6 +103,8 @@ static struct {
     VkExecQueues wq;          // the walk's queue states (OP_QUEUE)
     uint32_t *tids;           // the texture slots the submission may sample (precheck)
     int ntid, ctid;
+    uint64_t tid_seen[4096];  // L1-sized per-submission slot dedup: (tid_gen << 20) | slot_id
+    uint64_t tid_gen;
     VkImage dimg[DIMG_MAX];   // the depth images the walk bound, in order of first binding (vk_exec_chunk_begin)
     int ndimg, dimg_over;
     VkImage wdimg;            // the walk's current depth image
@@ -125,12 +129,16 @@ static struct {
     PlatMutex lock;
     PlatCond work, finished;
     ThreadCbs tcb[MAX_THREADS + 1];   // 0: the replay thread
+    PlatThread *thr[MAX_THREADS];     // chunk recording worker handles (vk_exec_par_affinity)
+    int nthr;                         // spawned workers in thr[0..nthr)
+    uint64_t thr_mask;                // affinity mask for chunk workers (0: inherit default)
     // since the last perf line
     uint64_t t_job, first_ns;   // when the chunks were handed out; summed: until the first send (the GPU starts there)
     uint64_t n_par, n_serial[WHY_N], n_chunks, n_draws, walk_ns, rec_ns, max_rec_ns, drops_early, w_subs, w_frames0, n_cond, n_again;
     uint64_t n_inpass;    // chunks cut inside a pass (at twice their draws without a target change)
     uint64_t n_qcut;      // chunks cut at a queue switch
     uint64_t n_pre, pre_ns;   // slots checked ahead, and the time (precheck)
+    uint64_t n_pre_par;       // of them, checked clean in parallel (MKW_PRECHECK_PAR)
     uint64_t pre_texlock_ns, pre_snap_ns, pre_q_ns, pre_lock_ns, pre_up_n, pre_up_ns;   // MKW_TRACE=perf: its split
     // where the first send waits (summed over submissions): chunk 0's draws, walk start to its hand-out, to its record
     uint64_t t_walk, ch0_draws, ch0_pub_ns, ch0_rdy_ns;
@@ -190,14 +198,27 @@ static int settle(Pos *p, const uint64_t *handles, int n) {
     }
 }
 
+static void tid_reset(void) {
+    P.ntid = P.pre_from = 0;
+    if (++P.tid_gen == 0) {
+        memset(P.tid_seen, 0, sizeof P.tid_seen);
+        P.tid_gen = 1;
+    }
+}
+
 static void tid_note(const uint64_t *h, int n) {
+    uint64_t tag_hi = P.tid_gen << 20;
     for (int i = 0; i < n; i++) {
         if (!h[i]) continue;
+        uint32_t id = (uint32_t)(h[i] & 0xfffff);   // the slot id (vk_exec_bind.c tex_info)
+        uint64_t tag = tag_hi | id;
+        if (P.tid_seen[id & 4095u] == tag) continue;
+        P.tid_seen[id & 4095u] = tag;
         if (P.ntid == P.ctid) {
             P.ctid = P.ctid ? P.ctid * 2 : 4096;
             if (!(P.tids = realloc(P.tids, sizeof *P.tids * (size_t)P.ctid))) rt_fatal("vk: out of memory (replay chunks)");
         }
-        P.tids[P.ntid++] = (uint32_t)(h[i] & 0xfffff);   // the slot id (vk_exec_bind.c tex_info)
+        P.tids[P.ntid++] = id;
     }
 }
 
@@ -215,37 +236,103 @@ static void precheck(void) {
     static int yield_k = -1;   // MKW_PRECHECK_YIELD (default 1; "ab"): release tex_lock periodically during upload bursts
     if (yield_k < 0) yield_k = rt_knob("PRECHECK_YIELD", "1");
     int do_yield = RT_KNOB_ON(yield_k);
+    // MKW_PRECHECK_YIELD_TIME (default 0; "ab"): also let the lock go whenever this pass has held it 1 ms, looked at
+    // before every slot check and after the parallel clean checks. The yield above needs 16 uploads, or 64 checks and
+    // 1 ms: slots that need a write-watch answer but no upload reach neither, and the parallel checks run before it.
+    // nosock_1-3 (28/11/2026, 1.8.0 GP): ~130 tex_lock waits of 2 ms or more a race behind this pass, holds up to 39 ms,
+    // every one in the first hold (precheck+0xb9); precheck and texlock were ~46 % of the 1 % low set's time over
+    // 16.7 ms and ~69 % of the 0.1 % set's (slowframes.py). The waiters are the game's threads, which the frame waits on.
+    static int ytime_k = -1;
+    if (ytime_k < 0) ytime_k = rt_knob("PRECHECK_YIELD_TIME", "0");
+    int ytime = do_yield && RT_KNOB_ON(ytime_k);
+    int perf = (rt_trace & RT_TRACE_PERF) != 0, n_yield = 0, slow_id = -1;
+    uint64_t par_ns = 0, slow_ns = 0;
     uint64_t t0 = kern_now_ns();
     uint64_t s0 = vk_pc_snap_ns, u0 = vk_pc_up_n, un0 = vk_pc_up_ns, q0 = vk_snap_q_ns, l0 = vk_snap_lock_ns;
+    int pre_from0 = P.pre_from;
     uint64_t tl0 = kern_now_ns();
     uint32_t ep = vk_texture_epoch();
     vk_texture_lock();
     uint64_t hold_t0 = kern_now_ns();
     P.pre_texlock_ns += hold_t0 - tl0;
+    uint64_t tl_wait_ns = hold_t0 - tl0;
+    // MKW_PRECHECK_PAR (default 0, 1 in the PS5 profile: cfg.c has the A/B; "ab"): the clean checks first, in
+    // parallel (vk_tex_slots.c)
+    static int par_k = -1;
+    if (par_k < 0) par_k = rt_knob("PRECHECK_PAR", "0");
+    if (RT_KNOB_ON(par_k)) {
+        uint64_t p0 = kern_now_ns();
+        P.n_pre_par += (uint64_t)vk_texture_precheck_par(P.tids + P.pre_from, P.ntid - P.pre_from, ep);
+        par_ns = kern_now_ns() - p0;
+    }
+    int n_handed = 0;
+    if (ytime && kern_now_ns() - hold_t0 > 1000000ull) {   // (no ASTC batch open yet: nothing to flush)
+        uint64_t rt0 = kern_now_ns();
+        n_handed += vk_texture_yield();
+        hold_t0 = kern_now_ns();
+        P.pre_texlock_ns += hold_t0 - rt0;
+        tl_wait_ns += hold_t0 - rt0;
+        n_yield++;
+    }
     vk_astc_batch_begin();
     uint64_t last_up = vk_pc_up_n;
     int checked_since = 0;
     for (int i = P.pre_from; i < P.ntid; i++) {
         if (!vk_texture_checked((int)P.tids[i], ep)) {
-            vk_texture_by_id_locked((int)P.tids[i], NULL, NULL);
-            P.n_pre++;
-            checked_since++;
-            if (do_yield && (vk_pc_up_n - last_up >= 16 || (checked_since >= 64 && kern_now_ns() - hold_t0 > 1000000ull))) {
+            uint64_t c0 = perf || ytime ? kern_now_ns() : 0;
+            int over = ytime && c0 - hold_t0 > 1000000ull;   // held 1 ms already: let go before this check
+            if (!over) {
+                vk_texture_by_id_locked((int)P.tids[i], NULL, NULL);
+                P.n_pre++;
+                checked_since++;
+                if (perf) {
+                    uint64_t d = kern_now_ns() - c0;
+                    if (d > slow_ns) slow_ns = d, slow_id = (int)P.tids[i];
+                }
+            }
+            if (over || (do_yield && (vk_pc_up_n - last_up >= 16 || (checked_since >= 64 && kern_now_ns() - hold_t0 > 1000000ull)))) {
                 vk_astc_batch_flush();
-                vk_texture_unlock();
                 uint64_t rt0 = kern_now_ns();
-                vk_texture_lock();
+                if (ytime) {
+                    n_handed += vk_texture_yield();   // the lock to a waiter first (it measures its own pause)
+                } else {
+                    vk_texture_unlock();
+                    rt0 = kern_now_ns();
+                    vk_texture_lock();
+                }
                 hold_t0 = kern_now_ns();
                 P.pre_texlock_ns += hold_t0 - rt0;
+                tl_wait_ns += hold_t0 - rt0;
                 last_up = vk_pc_up_n;
                 checked_since = 0;
+                n_yield++;
             }
+            if (over) i--;   // the slot is checked after the yield
         }
     }
     vk_astc_batch_end();
     vk_texture_unlock();
     P.pre_from = P.ntid;
-    P.pre_ns += kern_now_ns() - t0;
+    uint64_t pre_dt = kern_now_ns() - t0;
+    P.pre_ns += pre_dt;
+    perf_ledger(PERF_LG_PRECHECK, pre_dt);
+    // MKW_TRACE=perf: a pass of 10 ms or more, split (a 56 ms one at a race's pool churn, 28/11/2026)
+    if ((rt_trace & RT_TRACE_PERF) && pre_dt >= 10000000ull) {
+        static volatile int32_t logged;
+        uint64_t rn = 0, rns = 0, cn = 0, cns = 0;
+        vk_texture_resolve_stats(&rn, &rns, &cn, &cns);
+        if (__atomic_add_fetch(&logged, 1, __ATOMIC_RELAXED) <= 200)
+            rt_log("perf: slow precheck %.1f ms: %d slots, uploads %llu in %.1f ms, snapshot answers %.1f ms, texture lock "
+                   "%.1f ms; slots resolved again %llu in %.1f ms (new entries %llu in %.1f ms); parallel clean checks "
+                   "%.1f ms; slowest slot check %d %.1f ms; yields %d (handed over %d)%s", pre_dt / 1e6,
+                   P.ntid - pre_from0, (unsigned long long)(vk_pc_up_n - u0), (vk_pc_up_ns - un0) / 1e6,
+                   (vk_pc_snap_ns - s0) / 1e6, (double)tl_wait_ns / 1e6, (unsigned long long)rn, rns / 1e6,
+                   (unsigned long long)cn, cns / 1e6, par_ns / 1e6, slow_id, slow_ns / 1e6, n_yield, n_handed,
+                   ytime ? " (MKW_PRECHECK_YIELD_TIME)" : "");
+    } else if (rt_trace & RT_TRACE_PERF) {
+        uint64_t a_, b_, c_, d_;
+        vk_texture_resolve_stats(&a_, &b_, &c_, &d_);   // (a pass's own: reset at each)
+    }
     P.pre_snap_ns += vk_pc_snap_ns - s0, P.pre_up_n += vk_pc_up_n - u0, P.pre_up_ns += vk_pc_up_ns - un0;
     P.pre_q_ns += vk_snap_q_ns - q0, P.pre_lock_ns += vk_snap_lock_ns - l0;
 }
@@ -369,7 +456,7 @@ static int head_end(const Pos *at, const VkExec *w, int draws) {
     P.head_now = 0, P.head_at = draws;
     P.n_head++, P.head_ndraws += (uint64_t)draws, P.head_ns += kern_now_ns() - P.t_walk;
     int nupd, ncond, nq;
-    P.ntid = P.pre_from = 0;
+    tid_reset();
     if (P.precheck)
         for (int s = 0; s < NVN_BIND_STAGES; s++) tid_note(w->tex[s], 128);
     if (!prescan(at, P.handles, P.n, &nupd, &ncond, &nq)) return 0;
@@ -406,7 +493,7 @@ static int plan(const VkExec *ex0, const uint64_t *handles, int n, int C) {
     P.plan_ops = 0;
     P.ndimg = P.dimg_over = 0, P.wdimg = P.dc_img = VK_NULL_HANDLE, P.wdlayers = P.dc_left = 0;
     P.wq = vk_exec_qs;   // as the serial replay's (vk_exec_record: per submission, or per queue order episode)
-    if (!P.pipe_now || P.by_chunk_now) P.ntid = P.pre_from = 0;   // (with PIPE, prescan noted and checked them all)
+    if (!P.pipe_now || P.by_chunk_now) tid_reset();   // (with PIPE, prescan noted and checked them all)
     if (P.precheck && (!P.pipe_now || P.by_chunk_now))
         for (int s = 0; s < NVN_BIND_STAGES; s++) tid_note(ex0->tex[s], 128);
     Pos p = {0, 0, nvn_op_first(handles[0]), {0}};
@@ -749,11 +836,25 @@ static void setup(void) {
     if (P.walk_diag) rt_log("vk: light walk of each submission before its replay (MKW_REPLAY_WALK, a measurement)");
     if (!P.mode) return;
     plat_cond_init(&P.work), plat_cond_init(&P.finished);
-    for (int t = 1; t <= P.threads; t++)
-        if (!plat_thread_spawn(worker_main, (void *)(intptr_t)t, "vk chunks", 0)) rt_fatal("vk: cannot start a replay chunk thread");
+    uint64_t mask = __atomic_load_n(&P.thr_mask, __ATOMIC_ACQUIRE);
+    for (int t = 1; t <= P.threads; t++) {
+        PlatThread *th = plat_thread_new_ex(worker_main, (void *)(intptr_t)t, "vk chunks", 0);
+        if (!th) rt_fatal("vk: cannot start a replay chunk thread");
+        if (mask) plat_thread_affinity(th, mask);
+        P.thr[P.nthr++] = th;
+    }
     rt_log("vk: replay in chunks of %d draws on %d threads besides the replay thread%s (MKW_REPLAY_PAR)", P.chunk_draws,
            P.threads, P.mode == 2 ? ", in the B blocks" : "");
 }
+
+void vk_exec_par_affinity(uint64_t mask) {
+    __atomic_store_n(&P.thr_mask, mask, __ATOMIC_RELEASE);
+    int n = __atomic_load_n(&P.nthr, __ATOMIC_ACQUIRE);
+    for (int i = 0; i < n; i++)
+        if (P.thr[i]) plat_thread_affinity(P.thr[i], mask);
+}
+
+int vk_exec_par_thread_count(void) { return __atomic_load_n(&P.nthr, __ATOMIC_ACQUIRE); }
 
 // A chunk that bound a uniform snapshot copy at a position after a GPU write into that region (made by an earlier
 // chunk that recorded later) has to bind guest memory there: the chunk records again, now that every drop position
@@ -822,8 +923,13 @@ int vk_exec_par(VkExec *ex, const uint64_t *handles, int n, int diag) {
     // (diag, which a dump also sets, still keeps them serial: the next step for the title's order fault).
     if (!P.mode || !RT_KNOB_ON(P.mode) || diag || (vk_dump_armed && P.threads) || P.subs <= (uint64_t)P.warm) return 0;
     if (vk_exec_oq_busy()) return P.n_serial[WHY_BUSY]++, 0;
+    // DLSS / FSR 3.1 (vk_temporal.c): the upscaler's hooks keep state from one draw to the next of the frame (the
+    // jitter of the scene's draws, the SMAA blend's output for the upscale dispatch, the picture before the HUD for the
+    // last pass), which chunks recorded out of order on other threads would mix up: serial while it is on.
+    if (vk_tmp_in_order()) return P.n_serial[WHY_TEMPORAL]++, 0;
     uint64_t t0 = kern_now_ns();
     P.handles = handles, P.n = n, P.fence = ex->fence, P.ex = ex, P.sent = 0, P.avail = 0, P.qleft = 0;
+    vk_exec_written_share(ex);   // before the head: the chunk threads and this one note at the same fence
     // MKW_REPLAY_PAR_PIPE: chunks handed out from the walk (publish) once prescan rules out an op it could not leave;
     // the diagnoses that pick the chunks' order need them all first
     P.pipe_now = RT_KNOB_ON(P.pipe) && !P.reverse && !P.norder;
@@ -831,7 +937,7 @@ int vk_exec_par(VkExec *ex, const uint64_t *handles, int n, int diag) {
     P.by_chunk_now = P.pipe_now && !P.head_now && RT_KNOB_ON(P.by_chunk);
     if (P.pipe_now && !P.head_now) {
         int nupd, ncond, nq;
-        P.ntid = P.pre_from = 0;
+        tid_reset();
         if (P.precheck && !P.by_chunk_now)
             for (int s = 0; s < NVN_BIND_STAGES; s++) tid_note(ex->tex[s], 128);
         Pos p0 = {0, 0, nvn_op_first(handles[0]), {0}};
@@ -886,6 +992,8 @@ int vk_exec_par(VkExec *ex, const uint64_t *handles, int n, int diag) {
     vk_exec_draw_new_cb();
     vk_exec_qs = P.wq;   // (the next part of a queue order episode goes on from them)
     P.n_par++, P.n_chunks += (uint64_t)P.nch, P.n_draws += (uint64_t)P.plan_draws, P.walk_ns += t1 - t0, P.rec_ns += t2 - t1;
+    perf_ledger(PERF_LG_RWALK, t1 - t0), perf_ledger(PERF_LG_RCHUNKS, t2 - t1);
+    perf_ledger(PERF_LG_DRAWS, (uint64_t)P.plan_draws);
     if (t2 - t1 > P.max_rec_ns) P.max_rec_ns = t2 - t1;
     return 1;
 }
@@ -900,11 +1008,11 @@ void vk_exec_par_log(void) {
                (double)P.max_rec_ns / 1e6, (double)P.n_draws / (double)nf);
     else if (P.mode && nf)
         rt_log("perf: replay in chunks: %llu submissions (%.1f chunks, %.0f draws each), serial %llu (in-order op) %llu "
-               "(under 2 chunks) %llu (counting on); in-order ops: report %llu reset %llu cond %llu queues %llu; per frame walk %.3f ms, chunks %.3f ms (max %.3f a submission); "
+               "(under 2 chunks) %llu (counting on) %llu (temporal upscaler); in-order ops: report %llu reset %llu cond %llu queues %llu; per frame walk %.3f ms, chunks %.3f ms (max %.3f a submission); "
                "first send %.2f ms after the chunks start (a submission); "
                "uniform snapshot drops before the last chunk %llu, chunks recorded again for them %llu; conditions decided by the walk %llu; "
                "cuts inside a pass %.1f, at a queue switch %.1f a submission (MKW_REPLAY_PAR_INPASS); "
-               "slots checked ahead %.0f per frame in %.3f ms (MKW_REPLAY_PAR_PRECHECK); "
+               "slots checked ahead %.0f per frame in %.3f ms (MKW_REPLAY_PAR_PRECHECK), %.0f clean in parallel (MKW_PRECHECK_PAR); "
                "chunks handed out during the walk in %llu submissions (MKW_REPLAY_PAR_PIPE); first chunk %.0f draws, "
                "handed out %.2f ms after the walk began and recorded %.2f ms after that; "
                "serial heads %llu of %.0f draws in %.2f ms (MKW_REPLAY_PAR_HEAD)", (unsigned long long)P.n_par,
@@ -912,12 +1020,14 @@ void vk_exec_par_log(void) {
                (unsigned long long)(P.n_serial[WHY_REPORT] + P.n_serial[WHY_RESET] + P.n_serial[WHY_COND] +
                                     P.n_serial[WHY_QUEUE]),
                (unsigned long long)P.n_serial[WHY_FEW], (unsigned long long)P.n_serial[WHY_BUSY],
+               (unsigned long long)P.n_serial[WHY_TEMPORAL],
                (unsigned long long)P.n_serial[WHY_REPORT], (unsigned long long)P.n_serial[WHY_RESET],
                (unsigned long long)P.n_serial[WHY_COND], (unsigned long long)P.n_serial[WHY_QUEUE], (double)P.walk_ns / 1e6 / (double)nf,
                (double)P.rec_ns / 1e6 / (double)nf, (double)P.max_rec_ns / 1e6,
                P.n_par ? (double)P.first_ns / 1e6 / (double)P.n_par : 0, (unsigned long long)P.drops_early, (unsigned long long)P.n_again,
                (unsigned long long)P.n_cond, P.n_par ? (double)P.n_inpass / (double)P.n_par : 0,
                P.n_par ? (double)P.n_qcut / (double)P.n_par : 0, (double)P.n_pre / (double)nf, (double)P.pre_ns / 1e6 / (double)nf,
+               (double)P.n_pre_par / (double)nf,
                (unsigned long long)P.n_pipe, P.n_par ? (double)P.ch0_draws / (double)P.n_par : 0,
                P.n_par ? (double)P.ch0_pub_ns / 1e6 / (double)P.n_par : 0, P.n_par ? (double)P.ch0_rdy_ns / 1e6 / (double)P.n_par : 0,
                (unsigned long long)P.n_head, P.n_head ? (double)P.head_ndraws / (double)P.n_head : 0,
@@ -937,7 +1047,7 @@ void vk_exec_par_log(void) {
     }
     P.pre_texlock_ns = P.pre_snap_ns = P.pre_q_ns = P.pre_lock_ns = P.pre_up_n = P.pre_up_ns = 0;
     P.walk_ns = P.rec_ns = P.max_rec_ns = P.first_ns = P.n_par = P.n_chunks = P.n_draws = P.drops_early = P.w_subs = P.n_cond = P.n_again = 0;
-    P.n_inpass = P.n_qcut = P.n_pre = P.pre_ns = P.n_pipe = P.ch0_draws = P.ch0_pub_ns = P.ch0_rdy_ns = 0;
+    P.n_inpass = P.n_qcut = P.n_pre = P.n_pre_par = P.pre_ns = P.n_pipe = P.ch0_draws = P.ch0_pub_ns = P.ch0_rdy_ns = 0;
     P.n_head = P.head_ndraws = P.head_ns = 0;
     memset(P.n_serial, 0, sizeof P.n_serial);
 }

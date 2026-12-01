@@ -10,12 +10,12 @@
 
 ## Requirements
 
-- **Your own game copy:** *Mario Kart World* version 1.8.0 or 1.0.0 (`exefs/` and `romfs/`, decrypted, or a `.nup` file), dumped from your own Nintendo Switch 2; a console dump with the 1.8.0 update in `updates/` is used as it is. Nothing of the game is in this release or repository.
+- **Your own game copy:** *Mario Kart World* version 1.8.0 or 1.0.0 (`exefs/` and `romfs/`, decrypted, or a `.nup` file), dumped from your own Nintendo Switch 2; a console dump with the 1.8.0 update in `updates/` is used as it is (1.8.0 is built; to build 1.0.0, choose a folder without `updates/` in it). Nothing of the game is in this release or repository.
 - **A jailbroken PS5:** running a payload loader (`etaHEN` or `elfldr`), `kstuff`, and **ShadowMountPlus 1.7 Beta 5** or newer to register homebrew titles in `/data/homebrew/`.
 - **No PC needed:** the placeholder can build the game on the PS5 itself from your dump (internal storage or a USB drive): start it, press **Triangle**, pick the dump. About 17 minutes on a base PS5; see [installation.md](https://github.com/exploitizm/mkw-pit-stop/blob/main/docs/ps5/installation.md).
 - **Or a PC with about 30 GB free** to build the title from your dump, on the same network as the PS5:
   - **Windows 10 or 11 (64-bit):** nothing to install; the Windows builder carries its own Python, zig and glslc. No WSL needed.
-  - **Linux x86-64 or WSL2:** Python 3, with `clang` and `lld` (18 or newer).
+  - **Linux x86-64 or WSL2:** nothing to install; the Linux builder carries its own Python 3.14, zig and glslc. Run it with that Python (`setup/python/bin/python3`), not the system's.
 
 ## Install on Windows (no WSL)
 
@@ -36,18 +36,43 @@ If the PS5 stays on **Waiting for connection**, check the IP and that the PC and
 
 ## Install on Linux or WSL2
 
-1. Download `mkw-pit-stop-<version>-ps5-builder-linux-x86_64.tar.zst` from this release, verify it against `SHA256SUMS`, and unpack it (`tar --zstd -xf mkw-pit-stop-*.tar.zst`).
-2. Run `prepare_ps5.py` pointing at your *Mario Kart World* dump (a folder or a `.nup` file):
+1. **On the PS5:** put the placeholder title on it and launch it, as in step 1 for Windows. Leave its **Game files missing** screen open.
+2. Download `mkw-pit-stop-<version>-ps5-builder-linux-x86_64.tar.zst` from this release, verify it against `SHA256SUMS`, and unpack it (`tar --zstd -xf mkw-pit-stop-*.tar.zst`).
+3. From the unpacked folder, build and send with the builder's own Python, pointing at your *Mario Kart World* dump (a folder or a `.nup` file) and the IP from the PS5 screen:
    ```sh
-   python3 prepare_ps5.py --source /path/to/your/mkw-dump --out ./PPSA99193
+   ./setup/python/bin/python3 prepare_ps5.py --source /path/to/your/mkw-dump --out ./PPSA99193 --send 192.168.1.50
    ```
-   The first run finds the dump's version by `exefs/main`'s build ID (1.8.0 `d00e4f399e411d06`, preferred, or 1.0.0 `9e244438c3d8ef1c`), generates and compiles the game's C code for the PS5 (`ps5-high144`), links and signs `eboot.bin` against the bundled runtime and RADV driver, downloads NVIDIA's `nvdisasm` and `ptxas` (pinned by SHA-256) to build the SM86 shader specification on your machine, translates the game's 11,561 shaders to `spirv/`, and copies `exefs/` and `romfs/` into `PPSA99193/`.
-3. Copy `PPSA99193` to `/data/homebrew/PPSA99193` on your PS5 over FTP or USB, or pass `--deploy <PS5_IP>` to upload, verify by SHA-256, and refresh ShadowMountPlus's registered `sce_sys`.
-4. Launch **Mario Kart World: Pit Stop** (`PPSA99193`) from the PS5 home screen. Press **Options + touchpad click** at any time in game to open the **Pit Stop** settings overlay.
+   The first run finds the dump's version by `exefs/main`'s build ID (1.8.0 `d00e4f399e411d06`, preferred, or 1.0.0 `9e244438c3d8ef1c`), generates and compiles the game's C code for the PS5 (`ps5-high144`), links and signs `eboot.bin` against the bundled runtime and RADV driver, downloads NVIDIA's `nvdisasm` and `ptxas` (pinned by SHA-256) to build the SM86 shader specification on your machine, translates the game's 11,561 shaders, and packs the RomFS and the shaders into `romfs.nup` and `spirv.nup`. It then sends the title to the PS5's receiver, or over the PS5's FTP server when the receiver does not answer; `--usb /path/to/drive` writes it to an exFAT drive instead. Don't copy `PPSA99193` by hand: its loose `spirv/` folder (about 46,000 files) is the translator's working copy, which the title does not read.
+4. When the PS5 shows **Transfer complete!**, press **Cross** and launch **Mario Kart World: Pit Stop** (`PPSA99193`) again. Press **Options + touchpad click** at any time in game to open the **Pit Stop** settings overlay.
 
 ## Updating
 
-Unpack the new builder over your folder (or pass the same `--work` directory) and build again (**Build for PS5** on Windows, `prepare_ps5.py` on Linux): steps whose inputs have not changed (such as `romfs/` and unchanged shaders) are skipped, and only updated parts are rebuilt and uploaded. Saves and `mkw.ini` settings on the console are kept.
+A working title starts the game and does not listen for the PC, so it has to be put back on the receiver screen first.
+Your game files (`romfs.nup`, `exefs`, `spirv.nup`), saves and `mkw.ini` stay on the console throughout, and only the
+new game code and changed shaders are sent.
+
+**With an FTP server running on the PS5** (ftpsrv or etaHEN's): close Pit Stop on the PS5 and build again on the PC
+(step 2). When the title's receiver does not answer, the builder installs over FTP instead, sending only what changed.
+The receiver is still the better way when you can open it: it checks every file's SHA-256 and shows the progress on the TV.
+
+1. **Open the receiver screen on the PS5**, one of these ways:
+   - **Title built with this release or newer:** hold **L1 + R1** while you launch **Mario Kart World: Pit Stop**. It
+     shows **Ready to receive an update** with the console's IP. (Pressed by mistake? Press **Cross** to close it.)
+   - **Title built with an older release** (it has no L1 + R1 option): upload this release's placeholder over it.
+     Unzip `mkw-pit-stop-<version>-ps5-placeholder-PPSA99193.zip` and upload its `PPSA99193` folder onto
+     `/data/homebrew/PPSA99193` with your FTP client, replacing files. This replaces `eboot.bin`, `sce_sys`,
+     `sce_module` and `licenses`, and leaves your game files, saves and settings alone. Launch the title: it shows
+     **Game files out of date or missing**.
+   - **Installed from ProsperoStore:** update it in the store. The update installs the new placeholder; the game
+     files, saves and `mkw.ini` it put aside (in `prosperostore/previous/PPSA99193`) move back on the title's first
+     start, which then shows **Game files out of date or missing**.
+2. **On the PC:** unpack the new builder over your old builder folder (or pass the same `--work` directory), so its
+   build cache is reused, and build again: **Build for PS5** on Windows, `./setup/python/bin/python3 prepare_ps5.py --send <PS5_IP>` on Linux.
+   Steps whose inputs have not changed are skipped.
+3. When the PS5 shows **Transfer complete!**, press **Cross** and launch the title again.
+
+**Title on a USB drive:** no receiver screen is needed. Plug the drive into the PC and build to it again (**To a USB
+drive**): only the files that changed are copied.
 
 ## Known issues
 

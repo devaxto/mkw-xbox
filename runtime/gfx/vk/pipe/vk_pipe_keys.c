@@ -142,6 +142,36 @@ void keys_open(void) {
 static double now_ms(void) { return (double)plat_now_ns() / 1e6; }
 
 // Caller holds P.lock.
+// MKW_SPIRV_RELEASE (default 1 on the PS5, 0 elsewhere): the records' shaders are read quietly while the prewarm
+// builds their pipelines (gfx_shader_spirv_quiet), so gfx_shader_spirv_release frees their SPIR-V after it; a later
+// pipeline of one reads it back from the pack (gfx_shader.c spirv_reload), on a pool worker unless the draw builds
+// synchronously. The PS5's C heap is direct memory, the pool a long session runs out of, and the heap profile of a
+// Knockout Tour (MKW_HEAP_PROFILE, koHP5 27/11/2026) found 482 MiB of it in the SPIR-V of the 4,694 shaders the
+// records name, kept for the whole run: the release had logged "released 0 MiB", as only the pairs prewarm's reads
+// were quiet. Elsewhere memory is plentiful and the records' shaders, drawn in earlier runs, stay, as before.
+static int records_quiet(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = cfg_get("MKW_SPIRV_RELEASE");
+#ifdef MKW_PS5_NATIVE
+        v = e && *e ? atoi(e) != 0 : 1;
+#else
+        v = e && *e ? atoi(e) != 0 : 0;
+#endif
+    }
+    return v;
+}
+static int records_released_ok;   // the prewarm ended with every record built: no quiet read can still be running
+
+// A prebuild job no draw waits for reads its shaders quietly (records_quiet); one a draw asked for is a real use.
+static VkPipeline build_job(Job *j) {
+    int quiet = records_quiet() && j->prebuild && !j->demanded;
+    if (quiet) gfx_shader_spirv_quiet(1);
+    VkPipeline pipe = create_graphics(&j->s, &j->k, j->l, j->fs_off);
+    if (quiet) gfx_shader_spirv_quiet(0);
+    return pipe;
+}
+
 static void prebuild_report(void) {
     rt_log("vk_pipeline: prebuild done: %u built, %u failed, %u asked for by a draw first; %.0f ms after the device was "
            "ready", K.built, K.failed, K.promoted, now_ms() - K.t0);
@@ -207,7 +237,7 @@ static void pipe_worker(void *arg) {
             }
         }
         plat_mutex_unlock(&P.lock);
-        VkPipeline pipe = create_graphics(&j->s, &j->k, j->l, j->fs_off);
+        VkPipeline pipe = build_job(j);
         plat_mutex_lock(&P.lock);
         if (pipe || !j->p->fast) j->p->info.pipeline = pipe;   // a failed optimised build keeps the fast-linked one
         if (pipe && j->p->fast) P.g.swaps++;
@@ -621,7 +651,7 @@ static void warm_builder(void *arg) {
         j->next = j->prev = NULL;
         j->low = 0;                    // not on a pool thread: promote() has nothing to raise
         plat_mutex_unlock(&P.lock);
-        VkPipeline pipe = create_graphics(&j->s, &j->k, j->l, j->fs_off);
+        VkPipeline pipe = build_job(j);
         plat_mutex_lock(&P.lock);
         if (pipe || !j->p->fast) j->p->info.pipeline = pipe;   // a failed optimised build keeps the fast-linked one
         if (pipe && j->p->fast) P.g.swaps++;
@@ -674,9 +704,19 @@ static void prewarm_run(void) {
     }
     double t0 = now_ms();
     K.warm = 1;
-    if (!ensure_init() || !K.path[0]) return;
+    // the boot's wait is device + pairs + records: the pack's programs load beside the device, which needs the driver
+    // from the disk (pack-boot2, 18/11/2026, file cache cold: 7.2 s of the 11.3 s wait)
+    PlatThread *pre = gfx_shader_preload_start();
+    int ok = ensure_init() && K.path[0];
+    if (ok)
+        rt_log("vk_pipeline: prewarm: device ready in %.0f ms, %.0f ms after process start", now_ms() - t0,
+               (double)plat_process_uptime_ns() / 1e6);
+    gfx_shader_preload_join(pre);
     char mark[sizeof K.path + 16];
-    if (!prewarm_mark(mark, sizeof mark)) return;
+    if (!ok || !prewarm_mark(mark, sizeof mark)) {
+        if (pre) gfx_shader_spirv_release();   // no prewarm reads what the preload loaded
+        return;
+    }
     pairs_prewarm();   // vk_pipe_pairs.c: every program pair of the game copy, before the records of earlier runs
     if (!K.file_n) {
         rt_log("vk_pipeline: prewarm: no pipeline keys (%s)", K.path);
@@ -702,6 +742,7 @@ static void prewarm_run(void) {
     for (size_t i = 0; i < m; i++)
         if (!u || memcmp(ids[u - 1], ids[i], 32)) memcpy(ids[u++], ids[i], 32);
     int cpus = (int)plat_cpu_count();
+    if (records_quiet()) gfx_shader_spirv_quiet(1);   // the loads, unions and integer variants below are not draws
     gfx_shader_prewarm((const uint8_t(*)[32])ids, u, sh);
     double t1 = now_ms();
 
@@ -749,6 +790,7 @@ static void prewarm_run(void) {
     }
     K.loading = 0;
     plat_mutex_unlock(&P.lock);
+    if (records_quiet()) gfx_shader_spirv_quiet(0);
     free(ids), free(sh);
 
     PlatThread *t[64];
@@ -784,6 +826,7 @@ static void prewarm_run(void) {
     if (stalled)
         rt_log("vk_pipeline: prewarm: no pipeline finished in %u ms; the game starts, %u pipelines still building in the "
                "background", PREWARM_STALL_MS, K.left);
+    records_released_ok = !stalled && !K.left;
     rt_log("vk_pipeline: prewarm: %zu records in %s: %u pipelines built, %u failed, %u already built, %u dropped "
            "(shader not loaded); shaders %.0f ms, pipelines %.0f ms on %d threads, total %.0f ms",
            n, K.path, K.built, K.failed, known, dropped, t1 - t0, now_ms() - t1, nt, now_ms() - t0);
@@ -795,7 +838,15 @@ static void prewarm_run(void) {
 
 void vk_pipeline_prewarm(void) {
     prewarm_run();
-    pairs_release();   // after the records too: their shaders, drawn in earlier runs, stay
+    if (!records_quiet()) {
+        pairs_release();   // after the records too: their shaders, drawn in earlier runs, stay
+    } else if (records_released_ok) {
+        gfx_shader_spirv_release();   // the records' shaders too (records_quiet), and the pairs prewarm's
+        pairs_release();              // (frees nothing more: its reads were quiet as well)
+    } else {
+        // a stalled build may still be reading quietly: releasing now could free SPIR-V it reads
+        rt_log("vk_pipeline: prewarm left builds running: the SPIR-V of the records stays (MKW_SPIRV_RELEASE)");
+    }
 }
 
 // ensure_init's hook: without a prewarm (MKW_PIPE_PREBUILD=0, or the device came up first elsewhere) the records
@@ -836,6 +887,9 @@ static VkPipeline compute_create(const GfxShader *cs, const Layout *l, uint32_t 
     }
     if (vk_ctx()->has_exec_stats) ci.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
     if (vk_ctx()->has_exec_stats && cfg_get("MKW_SPEC_ISA")) ci.flags |= VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR;
+#ifdef VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME
+    if (vk_ctx()->use_desc_buf) ci.flags |= VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
+#endif
     VkPipeline pipe = VK_NULL_HANDLE;
     if (vkCreateComputePipelines(P.device, P.cache, 1, &ci, NULL, &pipe) != VK_SUCCESS) pipe = VK_NULL_HANDLE;
     else if (vk_ctx()->has_exec_stats) log_stats(pipe, &(VkPipeState){.vs = cs});
@@ -859,11 +913,19 @@ static Layout *compute_layout(const GfxShader *cs, Bindings *B, const char **why
     return l;
 }
 
+// A compute pipeline's key: zeroed first, as its padding is hashed (the prewarm's and a dispatch's must match)
+typedef struct { const GfxShader *cs; uint32_t compute; } CsKey;
+static uint64_t cs_key(CsKey *k, const GfxShader *cs, uint32_t first) {
+    memset(k, 0, sizeof *k);
+    k->cs = cs, k->compute = 1 + first;
+    return key_hash(k, sizeof *k);
+}
+
 VkPipeline vk_pipeline_compute_first(const GfxShader *cs, uint32_t first, const VkPipeInfo **info) {
     if (info) *info = NULL;
     if (!cs || !ensure_init()) return VK_NULL_HANDLE;
-    struct { const GfxShader *cs; uint32_t compute; } k = {cs, 1 + first};
-    uint64_t h = key_hash(&k, sizeof k);
+    CsKey k;
+    uint64_t h = cs_key(&k, cs, first);
     plat_mutex_lock(&P.lock);
     Pipe *p = pipe_find(&k, sizeof k, h);
     if (p) {
@@ -875,9 +937,17 @@ VkPipeline vk_pipeline_compute_first(const GfxShader *cs, uint32_t first, const 
         VkPipeline pipe = VK_NULL_HANDLE;
         if (!why) {
             uint64_t p0 = perf_begin();
+            double t0 = now_ms();
             pipe = compute_create(cs, l, first);
             perf_end(PERF_PIPE, p0);
             if (!pipe) why = "pipeline creation failed";
+            // the dispatch waits for it: one the prewarm missed (an integer-image variant, or no pipeline-pairs.bin)
+            static uint32_t at_dispatch;
+            if (++at_dispatch <= 32 || !(at_dispatch & (at_dispatch - 1))) {
+                const uint8_t *key = gfx_shader_key(cs);
+                rt_log("vk_pipeline: compute pipeline cs %02x%02x%02x%02x (split %u) built at its dispatch in %.1f ms "
+                       "(%u so far)", key[0], key[1], key[2], key[3], first, now_ms() - t0, at_dispatch);
+            }
         }
         if (why) {
             P.stats.failures++;
@@ -895,3 +965,27 @@ VkPipeline vk_pipeline_compute_first(const GfxShader *cs, uint32_t first, const 
 
 
 VkPipeline vk_pipeline_compute(const GfxShader *cs, const VkPipeInfo **info) { return vk_pipeline_compute_first(cs, 0, info); }
+
+// The prewarm's compute pipeline (vk_pipe_pairs.c): as vk_pipeline_compute_first, with the driver's build outside
+// P.lock so the prewarm's threads build in parallel. Until 18/11/2026 no compute pipeline was built before the game:
+// each was made on the drawing thread at its first dispatch, which waited for it. 0 when it could not be built.
+// Caller holds P.lock (released during the build).
+int vk_pipeline_compute_warm(const GfxShader *cs, uint32_t first) {
+    CsKey k;
+    uint64_t h = cs_key(&k, cs, first);
+    if (pipe_find(&k, sizeof k, h)) return 1;
+    const char *why = NULL;
+    Bindings B = {0};
+    Layout *l = compute_layout(cs, &B, &why);
+    if (why) return 0;
+    plat_mutex_unlock(&P.lock);
+    VkPipeline pipe = compute_create(cs, l, first);
+    plat_mutex_lock(&P.lock);
+    if (!pipe) return 0;
+    if (pipe_find(&k, sizeof k, h)) {   // a dispatch built it while the lock was free
+        vkDestroyPipeline(P.device, pipe, NULL);
+        return 1;
+    }
+    P.stats.compute++;
+    return pipe_add(&k, sizeof k, h, pipe, l, &B, VK_PIPELINE_BIND_POINT_COMPUTE, 0) != NULL;
+}

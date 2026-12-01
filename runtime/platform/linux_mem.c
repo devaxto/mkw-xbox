@@ -190,6 +190,26 @@ int plat_mem_reserve(uint64_t addr, uint64_t n, int watch) {
     return ok;
 }
 
+void plat_mem_name(const void *p, size_t n, const char *name) {
+#ifndef PR_SET_VMA
+#define PR_SET_VMA 0x53564d41
+#define PR_SET_VMA_ANON_NAME 0
+#endif
+    // The kernel copies the name; a kernel without CONFIG_ANON_VMA_NAME refuses it and the range stays "anon".
+    if (p && n) prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, (unsigned long)(uintptr_t)p, (unsigned long)n, name);
+}
+
+int64_t plat_mem_resident(const void *p, size_t n) {
+    unsigned char v[4096];   // 16 MiB of pages per call
+    int64_t in = 0;
+    for (size_t off = 0; off < n; off += sizeof v * 4096) {
+        size_t len = n - off < sizeof v * 4096 ? n - off : sizeof v * 4096;
+        if (mincore((char *)p + off, len, v)) return -1;
+        for (size_t i = 0; i < (len + 4095) / 4096; i++) in += (v[i] & 1) * 4096;
+    }
+    return in;
+}
+
 void *plat_mem_alloc(size_t n) {
     void *p = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     return p == MAP_FAILED ? NULL : p;
@@ -300,6 +320,8 @@ PlatEarlyResult plat_mem_early_protect(uint64_t addr, size_t n, int on, int rest
     return on ? PLAT_EARLY_FAILED : PLAT_EARLY_OK;
 }
 
+int plat_mem_drop(uint64_t addr, uint64_t n) { return madvise((void *)(uintptr_t)addr, n, MADV_DONTNEED) == 0; }
+
 int plat_mem_protect(uint64_t addr, uint64_t n, int prot) {
     if (prot == PLAT_PROT_RW && linux_prot_watch_on()) {
         for (uint64_t p = addr, end = addr + n; p < end; p += PG) {
@@ -389,6 +411,8 @@ static int mem_state_unlocked(uint64_t addr, uint64_t limit, uint64_t *end) {
     return v == PS_FREE ? PLAT_MEM_FREE : v == PS_RESERVED ? PLAT_MEM_RESERVED : v - PS_NONE;
 }
 
+// MKW_SNAP_SCOPED (memory.c mem_written_any): no peek here, so always "may be written" (the caller queries).
+int plat_mem_written_any(uint64_t addr, uint64_t n) { (void)addr, (void)n; return 1; }
 uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t max, int reset) {
     if (!max || !n) return 0;
     if (linux_prot_watch_on()) return prot_watch_written(addr, n, pages, max, reset, NULL);
@@ -450,7 +474,7 @@ static int (*watch_fn)(uint64_t addr, uint64_t rip);   // plat_mem_watch_hook: w
 static void (*crash_fn)(const PlatCrash *c);
 
 void plat_mem_watch_hook(int (*fn)(uint64_t addr, uint64_t rip)) { watch_fn = fn; }
-void plat_mem_lazy_hook(int (*fn)(uint64_t addr)) { (void)fn; }   // Linux commits on touch
+void plat_mem_lazy_hook(int (*fn)(uint64_t addr, int write)) { (void)fn; }   // Linux commits on touch
 
 _Thread_local int plat_fault_write;        // platform.h
 _Thread_local uint64_t plat_fault_pc, plat_fault_ret;
@@ -628,6 +652,8 @@ void plat_crash_hook(void (*fn)(const PlatCrash *c)) {
     crash_fn = fn;
     fault_install();
 }
+
+int plat_shadow_stack(void) { return -1; }
 
 void plat_reexec(void) {
     static char args[16384];

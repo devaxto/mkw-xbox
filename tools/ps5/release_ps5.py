@@ -81,6 +81,22 @@ PS5_SOURCES = [
 SOURCES = list(dict.fromkeys(dist.SOURCES + PS5_SOURCES))
 
 
+def content_version(version: str) -> str:
+    """param.json's contentVersion for a release: 0.2.1 -> 01.002.001.
+
+    ProsperoStore offers an update when the release's contentVersion is higher than the installed one
+    (darkxex/ps5-homebrew-catalog docs/versioning.md), and the title's own was 01.000.000 in every release up to 0.2.0.
+    The first field is the major version plus one, so 0.x releases stay above those installs.
+    """
+    parts = version.split("-")[0].split(".")
+    if len(parts) != 3 or not all(x.isdigit() for x in parts):
+        raise ValueError(f"release version must be MAJOR.MINOR.PATCH, not {version!r}")
+    major, minor, patch = (int(x) for x in parts)
+    if major > 98 or minor > 999 or patch > 999:
+        raise ValueError(f"release version {version!r} does not fit contentVersion NN.NNN.NNN")
+    return f"{major + 1:02d}.{minor:03d}.{patch:03d}"
+
+
 def sha256(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
@@ -289,8 +305,14 @@ def stage_ps5_bundle(bundle: Path, target_os: str, version: str, include_radv: b
     sce_sys.mkdir(exist_ok=True)
     param_src = title / "ps5/sce_sys/param.json"
     if param_src.is_file():
-        param = param_src.read_text(encoding="utf-8").replace('"Mario Kart World PS5"', '"Mario Kart World: Pit Stop"')
-        (sce_sys / "param.json").write_text(param, encoding="utf-8")
+        param = json.loads(param_src.read_text(encoding="utf-8"))
+        loc = param.setdefault("localizedParameters", {}).setdefault("en-US", {})
+        if loc.get("titleName") == "Mario Kart World PS5":
+            loc["titleName"] = "Mario Kart World: Pit Stop"
+        # the same value in the placeholder (linked from this bundle) and in the title the builder makes from it, so a
+        # store sees one version whichever of the two is in the folder
+        param["contentVersion"] = content_version(version)
+        (sce_sys / "param.json").write_text(json.dumps(param, indent=2) + "\n", encoding="utf-8")
     icon = ROOT / "docs/images/icon0.png"
     if icon.is_file():
         shutil.copy2(icon, sce_sys / "icon0.png")
@@ -334,7 +356,7 @@ def build_placeholder_title(bundle: Path, out_title: Path, version: str) -> None
         (out_title / "pitstop-game.id").unlink(missing_ok=True)
 
 
-def build_console_builder_placeholder(out_title: Path, version: str) -> None:
+def build_console_builder_placeholder(bundle: Path, out_title: Path, version: str) -> None:
     """The placeholder with "Build on this PS5": ps5build/placeholder.py links clang, lld and shaderc into it and
     writes its kit (builder/kit/), as tested on the console; then the release's own licences replace the developer
     bundle's, with the console builder's parts in them (release_notices.parts(console_builder=True))."""
@@ -346,6 +368,11 @@ def build_console_builder_placeholder(out_title: Path, version: str) -> None:
     subprocess.run(["uv", "run", str(ROOT / "ps5build/placeholder.py"), "--out", str(out_title),
                     "--version", version, "--release"], check=True)
     release_notices.stage(out_title, release_notices.parts(console_builder=True))
+    # the release's param.json (contentVersion stamped, so ProsperoStore sees the update) and icon, from the bundle the
+    # builder packages carry, in place of the developer title's
+    for name in ("param.json", "icon0.png"):
+        if (bundle / "sce_sys" / name).is_file():
+            shutil.copy2(bundle / "sce_sys" / name, out_title / "sce_sys" / name)
     for name in ("mkw.sym", "seq_nodes.tsv", "seq_nodes-180.tsv", "pitstop-game.id"):
         if (out_title / name).exists():
             sys.exit(f"release_ps5: the placeholder has {name}")
@@ -433,7 +460,8 @@ def _write_zip(src_dir: Path, root_arcname: str, out_zip: Path) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--version", default="0.1.0", help="release version, e.g. 0.1.0")
-    ap.add_argument("--changelog-section", default="ps5-0.1.0", help="CHANGELOG.md section name (default: ps5-0.1.0)")
+    ap.add_argument("--changelog-section", help="CHANGELOG.md section name (default: ps5-<version>; a fixed ps5-0.1.0 "
+                    "default gave the first 0.2.0 pack 0.1.0's notes)")
     ap.add_argument("--target", choices=("all", "linux", "windows", "placeholder"), default="all",
                     help="which release asset(s) to build (default: all)")
     ap.add_argument("--include-radv", action="store_true",
@@ -471,7 +499,7 @@ def main() -> int:
             if args.no_console_builder:
                 build_placeholder_title(placeholder_bundle, ph_stage, args.version)
             else:
-                build_console_builder_placeholder(ph_stage, args.version)
+                build_console_builder_placeholder(placeholder_bundle, ph_stage, args.version)
             errors = check_no_game_ps5(ph_stage, allow_placeholder_eboot=True)
             if errors:
                 for err in errors:
@@ -510,7 +538,7 @@ def main() -> int:
             print(f"{win_zip}: {win_zip.stat().st_size / 2**20:.1f} MiB (clean)")
 
     notes_path = OUT / f"notes-ps5-{args.version}.md"
-    subprocess.run([sys.executable, str(ROOT / "tools/build/notes.py"), "--version", args.changelog_section,
+    subprocess.run([sys.executable, str(ROOT / "tools/build/notes.py"), "--version", args.changelog_section or f"ps5-{args.version}",
                     "--template", str(ROOT / "docs/ps5/release-template-ps5.md"), "--out", str(notes_path)], check=True)
     artifacts.append(notes_path)
 

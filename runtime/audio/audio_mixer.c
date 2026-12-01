@@ -18,11 +18,7 @@
 #include <string.h>
 
 #ifdef MKW_PS5_NATIVE
-#include <stdbool.h>
-#include <stdint.h>
-typedef void (*Ps5AudioPullFn)(int16_t *out_lr, uint32_t frames, void *userdata);
-extern bool audio_start(Ps5AudioPullFn pull, void *userdata);
-extern void audio_stop(void);
+#include "platform/ps5_audio.h"
 #else
 #include <SDL3/SDL.h>
 #endif
@@ -98,6 +94,7 @@ static float background_gain(void) {
         seen = ver;
         on = cfg_int("MKW_BACKGROUND_MUTE") != 0;
     }
+    if (gfx_window_focus_held()) return 0.0f;   // a plugin's overlay covers the game (MkwPluginApi.focus_set)
     return on && !gfx_window_focused() ? 0.0f : 1.0f;
 }
 static unsigned audio_revision(const AudioRenderer *r) { unsigned byte = r->revision >> 24; return byte >= '0' ? byte - '0' : 0; }
@@ -185,24 +182,49 @@ static void underrun_note(Mixer *m) {
 }
 
 #ifdef MKW_PS5_NATIVE
-static void ps5_pull(int16_t *out_lr, uint32_t frames, void *userdata) {
-    float tmp[2 * 512];
-    uint32_t off = 0;
-    while (off < frames) {
-        uint32_t n = frames - off;
-        if (n > 512) n = 512;
-        ring_pull((Mixer *)userdata, tmp, n, n);
-        for (uint32_t i = 0; i < n * 2; i++) {
-            float s = tmp[i];
-            if (s > 1.0f) s = 1.0f;
-            else if (s < -1.0f) s = -1.0f;
-            out_lr[off * 2 + i] = (int16_t)(s * 32767.0f);
+static int16_t s16(float s) { return (int16_t)((s > 1.0f ? 1.0f : s < -1.0f ? -1.0f : s) * 32767.0f); }
+
+// ps5_audio.c's thread: the ring's frames (m->ch channels) as out_ch s16 channels. 5.1 goes to the 8-channel port as
+// FL FR FC LFE BL BR with the side pair silent, or to a stereo port downmixed (ITU-R BS.775, without the LFE, scaled
+// so that full centre and rear on top of a full front do not clip).
+static void ps5_pull(int16_t *out, uint32_t frames, int out_ch, void *userdata) {
+    Mixer *m = userdata;
+    float tmp[6 * 256];
+    for (uint32_t off = 0; off < frames;) {
+        uint32_t n = frames - off > 256 ? 256 : frames - off;
+        ring_pull(m, tmp, n, n);
+        int16_t *o = out + (size_t)off * (size_t)out_ch;
+        for (uint32_t i = 0; i < n; i++) {
+            const float *f = tmp + (size_t)i * (size_t)m->ch;
+            if (m->ch == 6 && out_ch == 8) {
+                for (int c = 0; c < 6; c++) o[8 * i + c] = s16(f[c]);
+                o[8 * i + 6] = o[8 * i + 7] = 0;
+            } else if (m->ch == 6) {
+                const float k = 1.0f / (1.0f + 2 * 0.7071f);
+                o[2 * i] = s16(k * (f[0] + 0.7071f * (f[2] + f[4])));
+                o[2 * i + 1] = s16(k * (f[1] + 0.7071f * (f[2] + f[5])));
+            } else {
+                o[2 * i] = s16(f[0]), o[2 * i + 1] = s16(f[1]);
+            }
         }
         off += n;
     }
 }
 
-int audio_output_channels(void) { return 2; }   // what the game is told: AudioOut opens stereo s16 (ps5_pull)
+// What the game is told and the mixer mixes: MKW_AUDIO_CHANNELS=6 is 5.1, auto and 2 stereo. The console offers no
+// query of the HDMI sink's channels (its 8-channel port opens whatever the output), so auto stays stereo here.
+// Decided once: the game asks before and after the renderer opens its output.
+int audio_output_channels(void) {
+    static _Atomic int ch;
+    int n = atomic_load(&ch);
+    if (n) return n;
+    const char *e = cfg_value("MKW_AUDIO_CHANNELS");
+    n = !strcmp(e, "6") ? 6 : 2;
+    int was = 0;
+    if (atomic_compare_exchange_strong(&ch, &was, n))
+        rt_log("audio: PS5 %s output (MKW_AUDIO_CHANNELS=%s)", n == 6 ? "5.1" : "stereo", e);
+    return atomic_load(&ch);
+}
 
 static void output_open(Mixer *m, int rate) {
     m->ch = audio_output_channels();
@@ -212,12 +234,14 @@ static void output_open(Mixer *m, int rate) {
         return;
     }
     if (rate != 48000) rt_log("audio: PS5 output is 48000 Hz (mixer requested %d Hz)", rate);
-    if (!audio_start(ps5_pull, m)) {
-        rt_log("audio: PS5 audio_start failed: mixing without sound");
+    int out = ps5_audio_open(m->ch == 6 ? 8 : 2, ps5_pull, m);
+    if (!out) {
+        rt_log("audio: PS5 AudioOut not opened: mixing without sound");
         return;
     }
     m->device_ok = 1;
-    rt_log("audio: PS5 AudioOut opened, 48000 Hz stereo s16, prefill %d ms", m->prefill * 5);
+    rt_log("audio: PS5 AudioOut opened, 48000 Hz %s s16, mixing %d channels, prefill %d ms",
+           out == 8 ? "7.1 (5.1 content)" : "stereo", m->ch, m->prefill * 5);
 }
 // sceAudioOut drains at the system's own 48 kHz clock, the renderer's clock (audren.c): no rate to match (#544's
 // SDL stream resampling has no PS5 counterpart).
@@ -479,7 +503,7 @@ void audio_mixer_close(AudioRenderer *r) {
     Mixer *m = r->mixer;
     if (!m) return;
 #ifdef MKW_PS5_NATIVE
-    if (m->device_ok) audio_stop();
+    if (m->device_ok) ps5_audio_close();
 #else
     if (m->stream) {   // destroying the stream closes the device and waits for the callback to finish
         SDL_DestroyAudioStream(m->stream);

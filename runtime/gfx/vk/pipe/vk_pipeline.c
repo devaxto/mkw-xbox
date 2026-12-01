@@ -211,13 +211,27 @@ int ensure_init(void) {
     P.dyn_vi = dv_on && c->has_vertex_input_dynamic_state && PROC(set_vi, "vkCmdSetVertexInputEXT");
     if (!dv_on && c->has_vertex_input_dynamic_state)
         rt_log("vk_pipeline: dynamic vertex input off (%s)", dv && *dv ? "MKW_VK_DYN_VERTEX=0" : "Intel's older Windows driver draws nothing with it");
+    // Ellesmere's legacy AMD Windows driver stipples transparent UI with dynamic alpha-to-coverage, even when the
+    // command sets it false. On RX 570, baking only this state fixes the character-select capture (zero VVL errors,
+    // byte-identical to baking all optional EDS3 states). Keep a2c in the pipeline key: enabled coverage still works.
+    // MKW_VK_DYN_A2C=0/1 selects static/dynamic explicitly, including testing a newer driver.
+    int legacy_a2c = 0;
+#ifdef _WIN32
+    legacy_a2c = c->props.vendorID == 0x1002 && c->props.deviceID == 0x67df &&
+                 vk_caps.driver_id == VK_DRIVER_ID_AMD_PROPRIETARY;
+#endif
+    const char *da = cfg_get("MKW_VK_DYN_A2C");
+    int da_on = da && *da ? strcmp(da, "0") != 0 : !legacy_a2c;
     if (c->has_eds3) {
         P.dyn_clamp = e3.extendedDynamicState3DepthClampEnable && P.f_depth_clamp && PROC(set_clamp, "vkCmdSetDepthClampEnableEXT");
         P.dyn_poly = e3.extendedDynamicState3PolygonMode && PROC(set_poly, "vkCmdSetPolygonModeEXT");
         P.dyn_blend_en = e3.extendedDynamicState3ColorBlendEnable && PROC(set_blend_en, "vkCmdSetColorBlendEnableEXT");
         P.dyn_blend_eq = e3.extendedDynamicState3ColorBlendEquation && PROC(set_blend_eq, "vkCmdSetColorBlendEquationEXT");
         P.dyn_wmask = e3.extendedDynamicState3ColorWriteMask && PROC(set_wmask, "vkCmdSetColorWriteMaskEXT");
-        P.dyn_a2c = e3.extendedDynamicState3AlphaToCoverageEnable && PROC(set_a2c, "vkCmdSetAlphaToCoverageEnableEXT");
+        P.dyn_a2c = da_on && e3.extendedDynamicState3AlphaToCoverageEnable && PROC(set_a2c, "vkCmdSetAlphaToCoverageEnableEXT");
+        if (!da_on && e3.extendedDynamicState3AlphaToCoverageEnable)
+            rt_log("vk_pipeline: alpha-to-coverage baked into pipelines (%s)",
+                   da && *da ? "MKW_VK_DYN_A2C=0" : "AMD Ellesmere Windows driver");
     }
 #undef PROC
     static const VkDynamicState core[] = {
@@ -527,7 +541,7 @@ int vk_pipeline_vertex_input_dynamic(void) { return ensure_init() && P.dyn_vi; }
 PFN_vkCmdPushDescriptorSetKHR vk_pipeline_push_fn(void) { return ensure_init() ? P.push : NULL; }
 PFN_vkCmdPushDescriptorSetWithTemplateKHR vk_pipeline_push_tpl_fn(void) { return ensure_init() && P.tpl ? P.tpl_push : NULL; }
 PFN_vkUpdateDescriptorSetWithTemplate vk_pipeline_update_tpl_fn(void) { return ensure_init() && P.tpl ? P.tpl_update : NULL; }
-int vk_pipeline_draw_cache(void) { return ensure_init() && P.draw_cache; }
+int vk_pipeline_draw_cache(void) { return ensure_init() && P.draw_cache && !vk_ctx()->use_desc_buf; }
 
 // ---- SPIR-V rewrites: vk_spirv_patch.c
 
@@ -584,7 +598,11 @@ Pipe *pipe_add(const void *key, size_t size, uint64_t h, VkPipeline pipeline, co
     p->info.set_layout1 = l ? l->set1 : VK_NULL_HANDLE;
     p->info.push1 = l ? l->push1 : 0;
     p->info.n_sets = l && l->set1 ? 2 : 1;
-    if (l) p->info.tpl[0] = l->tpl[0], p->info.tpl[1] = l->tpl[1];
+    if (l) {
+        p->info.tpl[0] = l->tpl[0], p->info.tpl[1] = l->tpl[1];
+        p->info.db_size[0] = l->db_size[0], p->info.db_size[1] = l->db_size[1];
+        p->info.db_off = l->db_off;
+    }
     p->lay = l;
     Pipe **head = &pipes[h % PIPE_BUCKETS];
     p->next = *head;
@@ -802,6 +820,9 @@ static VkPipeline create_mesh(const VkPipeState *s, const GKey *k, const Layout 
                                        .stageCount = n, .pStages = st, .pViewportState = &vp, .pRasterizationState = &rs,
                                        .pMultisampleState = &ms, .pDepthStencilState = &ds, .pColorBlendState = &cb,
                                        .pDynamicState = &dy, .layout = l->layout};
+#ifdef VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME
+    if (vk_ctx()->use_desc_buf) pi.flags |= VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
+#endif
     uint64_t p0 = perf_begin();
     VkResult r = vkCreateGraphicsPipelines(P.device, P.cache, 1, &pi, NULL, &pipe);
     perf_end(PERF_PIPE, p0);
@@ -1068,6 +1089,9 @@ VkPipeline create_graphics(const VkPipeState *s, const GKey *k, const Layout *l,
     if (k->fbl & 2) pi.flags |= VK_PIPELINE_CREATE_DEPTH_STENCIL_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
     if (vk_ctx()->has_exec_stats) pi.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
     if (vk_ctx()->has_exec_stats && cfg_get("MKW_SPEC_ISA")) pi.flags |= VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR;
+#ifdef VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME
+    if (vk_ctx()->use_desc_buf) pi.flags |= VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
+#endif
     uint64_t p0 = perf_begin();
     VkResult r = vkCreateGraphicsPipelines(P.device, P.cache, 1, &pi, NULL, &pipe);
     perf_end(PERF_PIPE, p0);   // counts on the render thread only, so background builds stay out of it
@@ -1251,7 +1275,21 @@ static void autosave_once(void) {
     if (!P.ready) return;
     uint64_t now = plat_now_ms();
     if (*(volatile uint32_t *)&K.pend_n && now - last_keys >= 2000) last_keys = now, keys_flush();
-    if (now - last_ms < 20000) return;
+    // MKW_PIPE_AUTOSAVE_S (perf-deck, default 20; 0 = never while running): each save copies the whole driver cache
+    // (92 MB on the Deck after a few races) under the driver's cache lock and writes it out, ~1 s hitches there.
+    static int64_t ivl = -1;
+    if (ivl < 0) {
+        const char *e = cfg_get("MKW_PIPE_AUTOSAVE_S");
+        char *end = NULL;
+        long s = e && *e ? strtol(e, &end, 10) : 20;
+        if (e && *e && (*end || s < 0)) {   // atoi made a typo ("off") mean 0, the save turned off silently
+            rt_log("vk_pipeline: MKW_PIPE_AUTOSAVE_S='%s' is not a number of seconds: default 20", e);
+            s = 20;
+        }
+        ivl = (int64_t)s * 1000;
+        if (ivl != 20000) rt_log("vk_pipeline: autosave %s (MKW_PIPE_AUTOSAVE_S)", ivl > 0 ? e : "off while running");
+    }
+    if (ivl <= 0 || now - last_ms < (uint64_t)ivl) return;
     // Not in a race (#533, perf-deck: 0.3-1.1 s hitches mid-race on the Deck): the copy holds the driver's cache lock,
     // which the replay's fast links wait on. The keys above still go every 2 s; the cache follows at the next menu.
     if (race_scene_on()) return;
@@ -1307,6 +1345,7 @@ void vk_pipeline_shutdown(void) {
                 if (l->half[h]) vkDestroyPipelineLayout(P.device, l->half[h], NULL);
             vkDestroyDescriptorSetLayout(P.device, l->set, NULL);
             if (l->set1) vkDestroyDescriptorSetLayout(P.device, l->set1, NULL);
+            free(l->db_off);
             free(l);
         }
         layouts[i] = NULL;

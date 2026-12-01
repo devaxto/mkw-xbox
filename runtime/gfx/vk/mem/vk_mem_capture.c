@@ -1,6 +1,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "cfg.h"
 #include "nvn_api.h"
 #include "vk_mem_internal.h"
 
@@ -19,8 +20,19 @@
 // - Read-trapped pages hold the shadow's bytes already: left out. Pages of untracked memory (no write watch): the pool
 //   leaves the list and is read as before.
 // MKW_SHADOW_SUBMIT (a measurement, default 0; "ab"): 1 captures. fe2 (06/11/2026): no fewer dark trees (55 in 770
-// frames with it, 46 in 1,030 without) and 2.3 ms a submit on the game thread (685 pools, 3.5 MB each). Switching in the A/B blocks drops
-// every pool at the edge: a block's first syncs may see the bytes older captures hold.
+// frames with it, 46 in 1,030 without) and 2.3 ms a submit on the game thread (685 pools, 3.5 MB each). With
+// MKW_SHADOW=0 and MKW_SHADOW_UNC=1 (PS5 profile), only the 3 CPU_UNCACHED|GPU_UNCACHED pools (~38 MiB) are captured
+// (~0.08-0.13 ms a submit on the game thread), eliminating dynamic SSBO/skinning overwrites between submit and replay.
+// Switching in the A/B blocks drops every pool at the edge: a block's first syncs may see the bytes older captures hold.
+// MKW_CAP_FROM_INIT (default 1; 0: as before): with MKW_SHADOW_UNC, a pool the captures cover gets its shadow when the
+// game makes it (vk_memory.c vk_pool_init, the game's thread, while its bytes are the game's current ones) and is
+// captured from then on, and stays on the list while idle (cap_keep). Before, a lazy pool was copied from guest memory
+// at the replay's first use of it, two presents behind, and so was a pool coming back after CAP_IDLE submits off the
+// list: MKW moves its per-frame data to another pool every so many frames, and those first frames drew with the next
+// frames' data, the countdown's and the finish line's cyan bands (every 30 frames in the countdown, 0-151 odd frames a
+// 150 s Grand Prix, 25/11/2026). The rule from PS5_Longshot's design notes (GPL-3.0, the idea only; heydemoura/
+// PS5_Longshot 2e18628 docs/design.md section 4, rule 2): nothing the replay reads comes from live guest memory, and pools
+// are captured from their creation, not their first GPU use.
 #define CAP_IDLE 64
 
 typedef struct { PoolRec *pool; uint64_t addr, n; uint8_t *data; } CapRun;
@@ -29,8 +41,9 @@ typedef struct { uint64_t sub; CapRun *runs; int nruns; } CapPack;
 // The list and the captures have a lock of their own: under shadow_lock the game thread waited for every shadow sync
 // of the replay, 0.19 ms per submit with nothing to capture (fe1, 06/11/2026).
 uint64_t vk_replay_submit;
-static int mode = -1, active;                  // active: the last submit captured
-static PlatMutex cap_lock = PLAT_MUTEX_INIT;   // innermost: after shadow_lock and gen_lock
+static int mode = -1, active;                      // active: the last submit captured
+static PlatMutex cap_run_lock = PLAT_MUTEX_INIT;   // outermost (before pool_lock): a present's gfx_held_force can race another thread's submit
+static PlatMutex cap_lock = PLAT_MUTEX_INIT;       // innermost: after shadow_lock and gen_lock
 static PoolRec **list;                         // cap_lock: captured pools
 static int nlist, clist;
 static volatile int32_t nlist_v;               // nlist, read without the lock
@@ -107,6 +120,27 @@ void cap_activate(PoolRec **rs, int n) {
     plat_mutex_unlock(&cap_lock);
 }
 
+int cap_from_init(const PoolRec *r) {
+    static int on = -1;
+    if (on < 0) {
+        on = cfg_get("MKW_CAP_FROM_INIT") ? cfg_bool("MKW_CAP_FROM_INIT") : 1;
+        on = on && rt_knob("SHADOW_SUBMIT", "0") == 1;   // (an "ab" capture drops every pool at the blocks' edges)
+        if (on) rt_log("mem: pools the submit captures cover are shadowed and captured from their creation (MKW_CAP_FROM_INIT)");
+    }
+    return on && shadow_unc_pool(r);
+}
+
+void cap_adopt(PoolRec *r) {
+    plat_mutex_lock(&cap_lock);
+    if (!r->cap_on) {
+        if (nlist == clist) vk_mem_grow((void **)&list, &clist, sizeof *list);
+        list[nlist++] = r;
+        r->cap_on = 1, r->cap_keep = 1, r->cap_from = UINT64_MAX, r->cgen = r->sgen;   // shadow_pool copied up to sgen
+        __atomic_store_n(&nlist_v, nlist, __ATOMIC_RELAXED);
+    }
+    plat_mutex_unlock(&cap_lock);
+}
+
 static void capture_run(PoolRec *r, uint64_t a, uint64_t b, CapRun **runs, int *nruns, int *cruns, uint64_t *bytes) {
     if (*nruns == *cruns) vk_mem_grow((void **)runs, cruns, sizeof **runs);
     uint8_t *d = malloc(b - a);
@@ -139,8 +173,8 @@ static void capture_pool(PoolRec *r, CapRun **runs, int *nruns, int *cruns, uint
     if (run) capture_run(r, run, hi, runs, nruns, cruns, bytes);
 }
 
-void vk_mem_shadow_capture(uint64_t sub) {
-    if (!shadow_on) return;
+uint64_t vk_mem_shadow_capture(uint64_t sub) {
+    if (!__atomic_load_n(&shadow_live, __ATOMIC_ACQUIRE)) return sub;
     if (mode < 0) {
         mode = rt_knob("SHADOW_SUBMIT", "0");
         rt_log("mem: the CPU's writes captured at each submit %s (MKW_SHADOW_SUBMIT)",
@@ -149,12 +183,20 @@ void vk_mem_shadow_capture(uint64_t sub) {
     uint64_t t0 = qpc();
     int on = RT_KNOB_ON(mode);
     __atomic_store_n(&active, on, __ATOMIC_RELAXED);
-    if (!on && !__atomic_load_n(&nlist_v, __ATOMIC_RELAXED)) return;
+    if (!on && !__atomic_load_n(&nlist_v, __ATOMIC_RELAXED)) return sub;
+    plat_mutex_lock(&cap_run_lock);
+    // Each capture holds only the pages stamped since the one before (capture_pool), so the packs must be applied in
+    // the order they were taken. A caller that read its submit number before another thread's capture took the lock
+    // files its newer bytes under that later number instead: sorted by the older one, cap_apply would write the
+    // earlier capture's bytes over them.
+    static uint64_t last_sub;
+    if (sub < last_sub) sub = last_sub;
+    last_sub = sub;
     plat_mutex_lock_shared(&pool_lock);   // the records live while it is held (vk_pool_fini takes it exclusively)
     plat_mutex_lock(&cap_lock);
     int n = 0;
     for (int i = 0; i < nlist;)
-        if (!on || (list[i]->touch_sub && sub > list[i]->touch_sub + CAP_IDLE)) list_drop(i), c_dropped++;
+        if (!on || (list[i]->touch_sub && !list[i]->cap_keep && sub > list[i]->touch_sub + CAP_IDLE)) list_drop(i), c_dropped++;
         else i++;
     if (nlist > csnap) {
         csnap = nlist * 2;
@@ -185,12 +227,16 @@ void vk_mem_shadow_capture(uint64_t sub) {
                 if (list[k] == snap[i]) { list_drop(k); break; }
     if (nruns) {
         if (npacks == cpacks) vk_mem_grow((void **)&packs, &cpacks, sizeof *packs);
-        packs[npacks++] = (CapPack){sub, runs, nruns};
+        packs[npacks++] = (CapPack){sub, runs, nruns};   // (in capture order, and sub never goes back: last_sub)
     }
-    c_subs++, c_pools += (uint64_t)n, c_bytes += bytes, c_ns += qpc() - t0;
+    uint64_t cap_dt = qpc() - t0;
+    c_subs++, c_pools += (uint64_t)n, c_bytes += bytes, c_ns += cap_dt;
+    perf_ledger(PERF_LG_CAPTURE, cap_dt);
     if (c_subs >= 1500) log_locked();   // ~5 s of race; shadow_log only runs at a few frames
     plat_mutex_unlock(&cap_lock);
     plat_mutex_unlock_shared(&pool_lock);
+    plat_mutex_unlock(&cap_run_lock);
+    return sub;
 }
 
 static void log_locked(void) {   // cap_lock held; c_applied is the replay's, read as it is

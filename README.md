@@ -42,14 +42,14 @@ Early, and moving fast. On 18/11/2026 on a base PS5:
 - **Pit Stop in-game overlay.** Press **Options + touchpad click** at any time to open **Pit Stop**, a controller-first
   settings menu with quick rows (**Master volume**, **Vibration strength**, **Performance HUD**), every settings
   category and live DualSense button remapping, saved to `/app0/mkw.ini`.
-- **Known issues ([docs/project/roadmap.md](docs/project/roadmap.md)):**
+- **Known issues ([docs/ps5/roadmap.md](docs/ps5/roadmap.md)):**
   - *Long sessions:* free memory falls race after race as the game keeps earlier courses' data; when it runs low,
     textures can come out corrupted or missing. Restart the title after a few races if that happens.
   - *Sparse tiles:* from boot a few sparse texture tiles stay unloaded: minor texture corruption near the start line
     and a black-and-white race intro.
   - *Multiplayer:* the first race on a course can drop a player whose shaders are still compiling; later races work.
-    Split screen is held at 30 fps: 2 players run at full speed, 3 or 4 players at ~24 fps in slow motion (0.40x
-    measured at 60; see [Performance](#performance)).
+    Split screen is held at 30 fps: 2 players run at full speed, 3 or 4 players at ~23 fps in slight slow motion
+    (0.75-0.78x; see [Performance](#performance)).
   - *Menus:* mode, character and vehicle select screens still differ slightly from the console.
 
 ## What you need ("You bring")
@@ -63,7 +63,9 @@ Early, and moving fast. On 18/11/2026 on a base PS5:
 3. **A PC with about 30 GB free** on the same network as the PS5, to build the title from your dump:
    - **Windows 10 or 11 (64-bit):** nothing else to install, no WSL. The Windows builder carries its own Python, zig
      and glslc ([Windows steps](#installing-on-windows-no-wsl)).
-   - **Linux x86-64 or WSL2:** `clang`, `lld` and Python 3 ([Linux steps](#installing-and-updating-on-ps5-linux-or-wsl2)).
+   - **Linux x86-64 or WSL2:** nothing else to install either. The Linux builder carries its own Python 3.14, zig and
+     glslc ([Linux steps](#installing-and-updating-on-ps5-linux-or-wsl2)). Building from a source checkout instead
+     needs Python 3.14 or newer and [uv](https://docs.astral.sh/uv/) ([Building from source](#building-from-source)).
 
 ## Installing on Windows (no WSL)
 
@@ -99,36 +101,58 @@ The placeholder of step 1 is not needed for this; if it is installed, remove `/d
 only one copy of the title is registered. Building again updates only what changed on the drive.
 
 If the PS5 stays on **Waiting for connection**, check the address and that both are on the same network; a failed
-build is explained in `logs/setup.log` beside `mkw.exe`. To update, unpack the new builder and build again.
+build is explained in `logs/setup.log` beside `mkw.exe`.
+
+**Updating:** hold **L1 + R1** while you launch the title on the PS5: it opens the receiver screen (**Ready to receive
+an update**) instead of the game. Then unpack the new builder over the old folder and build again; only the new game
+code and changed shaders are sent, and your game files, saves and settings stay. A title built before this option
+existed needs the new release's placeholder uploaded over it by FTP once instead (or the update from ProsperoStore);
+the release notes' **Updating** section has the steps. On a USB drive, just build to the drive again.
 
 ## Installing and updating on PS5 (Linux or WSL2)
 
 Because `eboot.bin` links the recompiled game code and `spirv/` holds the game's translated shaders, **no ready-to-run
 `eboot.bin` or `spirv/` is distributed**. You build the `PPSA99193` title folder on your PC from the game-free release
-builder and your own dump:
+builder and your own dump. The builder carries its own Python 3.14 (with the modules it needs), zig and glslc: run it
+with that Python, `setup/python/bin/python3`, not your system's `python3`, which may be older or lack the modules.
 
-1. Download `mkw-pit-stop-<version>-ps5-builder-linux-x86_64.tar.zst` from [**Releases**](https://github.com/exploitizm/mkw-pit-stop/releases), check its digest against
-   `SHA256SUMS`, and unpack it on Linux or WSL2:
+1. **Put the placeholder title on the PS5**, as in [Windows step 1](#installing-on-windows-no-wsl): upload the
+   `PPSA99193` folder from `mkw-pit-stop-<version>-ps5-placeholder-PPSA99193.zip` to `/data/homebrew/` and launch
+   **Mario Kart World: Pit Stop**. It shows **Game files missing** and `Console IP: <address> (port 19913)`; leave that
+   screen open.
+2. **Unpack the builder.** Download `mkw-pit-stop-<version>-ps5-builder-linux-x86_64.tar.zst` from
+   [**Releases**](https://github.com/exploitizm/mkw-pit-stop/releases), check its digest against `SHA256SUMS`, and
+   unpack it on Linux or WSL2:
    ```sh
    tar --zstd -xf mkw-pit-stop-*-ps5-builder-linux-x86_64.tar.zst
    cd mkw-pit-stop-*
    ```
-2. Run `prepare_ps5.py` pointing at your *Mario Kart World* dump (a folder or a `.nup` file):
+3. **Build and send**, pointing at your *Mario Kart World* dump (a folder or a `.nup` file) and the address from the
+   PS5 screen:
    ```sh
-   python3 prepare_ps5.py --source /path/to/your/mkw-dump --out ./PPSA99193
+   ./setup/python/bin/python3 prepare_ps5.py --source /path/to/your/mkw-dump --out ./PPSA99193 --send 192.168.1.50
    ```
-   The script finds your dump's version (1.8.0 or 1.0.0), translates the AArch64 ExeFS to C (`ps5-high144`), compiles and links
-   `eboot.bin` against the prebuilt runtime and PS5 RADV archive, downloads NVIDIA's `nvdisasm` and `ptxas` (pinned by
-   SHA-256) to generate the SM86 instruction spec locally, translates all 11,561 shaders into `PPSA99193/spirv/`, and
-   stages `exefs/` and `romfs/` into `PPSA99193/`.
-3. Transfer `PPSA99193` to `/data/homebrew/PPSA99193` on your PS5 via FTP or USB — or pass `--deploy <PS5_IP>` to
-   upload, verify every file by SHA-256, and refresh ShadowMountPlus's registered `param.json` and `icon0.png` in
-   `/user/app/PPSA99193/sce_sys`.
-4. Launch **Mario Kart World: Pit Stop** from the PS5 home screen.
+   The script finds your dump's version (1.8.0 or 1.0.0), translates the AArch64 ExeFS to C (`ps5-high144`), compiles
+   and links `eboot.bin` against the prebuilt runtime and PS5 RADV archive, downloads NVIDIA's `nvdisasm` and `ptxas`
+   (pinned by SHA-256) to generate the SM86 instruction spec locally, and translates all 11,561 shaders. The RomFS goes
+   into one `romfs.nup` and the shaders into one `spirv.nup`, which the title reads in place. It then sends the title
+   to the PS5's receiver, which checks every file by SHA-256 and shows the progress on the TV. When the receiver does
+   not answer and the PS5 runs an FTP server (ftpsrv or etaHEN's, port 2121 or 1337), it installs over FTP instead.
+   Without the network, `--usb /path/to/drive` copies the title to `homebrew/PPSA99193` on an exFAT drive (about
+   25 GB free), where ShadowMountPlus finds it.
+4. **Start the game.** When the PS5 shows **Transfer complete!**, press **Cross** and launch **Mario Kart World: Pit
+   Stop** again.
 
-**Updating:** unpack the newer builder and run `prepare_ps5.py` with the same `--work` and `--out` directories. Steps
-whose inputs did not change (such as `romfs/` and unchanged shaders) are skipped, and your saves (`profile/`) and
-settings (`mkw.ini`) on the console are kept.
+Don't copy `PPSA99193` to the PS5 by hand: it also holds the translator's loose `spirv/` folder (about 46,000 files)
+that the title never reads, since it reads `spirv.nup`. `--send` and `--usb` leave that folder out. If you do copy by
+hand, leave out `spirv/`. How the placeholder, the receiver and the `.nup` packages work is in
+[docs/ps5/ps5.md](docs/ps5/ps5.md#pit-stop-placeholder-and-pc-builder).
+
+**Updating:** hold **L1 + R1** while you launch the title on the PS5, so it opens the receiver screen instead of the
+game (a title built before this option existed: upload the new placeholder over it by FTP first). Then unpack the
+newer builder and run `./setup/python/bin/python3 prepare_ps5.py --send <PS5_IP>` with the same `--work` and `--out`
+directories. Steps whose inputs did not change (such as the RomFS and unchanged shaders) are skipped, and your saves
+(`profile/`) and settings (`mkw.ini`) on the console are kept.
 
 ## Pit Stop settings overlay
 
@@ -167,6 +191,11 @@ From upstream [mkw-recomp](https://github.com/adriadam10/mkw-recomp):
 ## Building from source
 
 ### PS5 native target (`PPSA99193`)
+
+From a source checkout, the tools need Python 3.14 or newer and the modules pinned in `uv.lock` (`lz4`, `capstone`,
+`pyelftools`, `zstandard` and others): run `uv sync` once, then run each tool with `uv run python` in place of the
+`python3` below (or activate `.venv`). An older Python stops at the first f-string with a backslash
+(`recomp/patches.py`), and a Python without the modules at `import lz4`.
 
 See [docs/ps5/ps5.md](docs/ps5/ps5.md) and [tools/ps5/README.md](tools/ps5/README.md) for the pinned `PS5_VulkanTemplate`,
 `PS5_Vulkan`, `PS5_Mesa` and `PS5_PayloadSDK` checkouts:
@@ -214,8 +243,9 @@ build/mkw
 | `.github/` | CI, issue and pull request templates |
 
 At the root: `pyproject.toml` and `uv.lock` (the Python environment of the tools), `Makefile` (shortcuts for the
-release and CI flows), `.gitignore`, `LICENSE`,
-`CONTRIBUTING.md`, `CHANGELOG.md` (each release's changes, its notes), `AGENTS.md` (a guide for coding agents).
+release and CI flows), `.gitignore`, `.gitattributes` (the lists every pull request appends to merge as a
+union), `LICENSE`, `CONTRIBUTING.md`, `CHANGELOG.md` (each release's changes, its notes), `AGENTS.md` (a guide for
+coding agents).
 
 ## Performance
 
@@ -224,15 +254,34 @@ frame generation off):
 
 | Date | Frame rate setting | Average frame time | Typical frame | 1% low | Race speed |
 |---|---|---|---|---|---|
+| 24/11/2026 | 60 fps (the default) | 17.0 ms (58.8 fps) | 16.7 ms (at the cap) | 43.1 fps | 0.98x |
+| 22/11/2026 | 60 fps (the default) | 17.1 ms (58.5 fps) | 16.8 ms | 42.1 fps | 0.97x |
 | 20/11/2026 | 60 fps (the new default) | 17.0–17.4 ms (57–59 fps) | 16.7 ms (at the cap) | 35–41 fps | 0.95–0.98x |
 | 16/11/2026 | 30 fps (the previous default) | 33.3 ms | 33.3 ms | | 1.00x |
+
+The 24/11 row is one run of `main` at `ps5-0.2.1-31-g23b2024` (with the memory fixes for issue 11: shadow maps,
+texture pressure eviction and cold memory packing): 0.1% low 21.9 fps, worst frame 63.7 ms, 38 of 12,348 frames over
+33.3 ms. The 22/11 row is one run of `main` at `v0.1.17-153-g30b6f62` (after the 0.1.17 merge and the partial texture
+re-uploads): 0.1% low 25.8 fps, worst frame 77.6 ms, 21 of 12,279 frames over 33.3 ms.
 
 The new default is untested on the console as it ships: these numbers come from benchmark races with the runtime's
 performance logging on (`MKW_TRACE=perf`, which costs a little), set to 60 fps by hand. Menus, time trials, long
 sessions and other courses have not been played at the new default yet.
 
-**Split screen** (22/11/2026, the same benchmark with the split-screen cap off, i.e. at 60 fps, one build for all four runs,
-`ps5-0.1.0-12-g77aae4a`; every player is driven by the script):
+**Split screen** as it ships, held at 30 fps (24/11/2026, the same benchmark and build as the 1-player row above,
+`ps5-0.2.1-31-g23b2024`; every player is driven by a script):
+
+| Players | Average frame time | Typical frame | 1% low | 0.1% low | Worst frame | Race speed |
+|---|---|---|---|---|---|---|
+| 2 | 33.4 ms (30.0 fps) | 33.3 ms (at the cap) | 25.9 fps | 15.7 fps | 80 ms | 1.00x |
+| 3 | 43.0 ms (23.3 fps) | 43.6 ms | 17.3 fps | 13.3 fps | 87 ms | 0.78x |
+| 4 | 44.1 ms (22.7 fps) | 44.8 ms | 16.9 fps | 11.1 fps | 105 ms | 0.75x |
+
+At 30 fps the game counts every frame as 1/30 s, so 3 and 4 players, whose frames take ~43-44 ms, run at about three
+quarters of real time.
+
+Before the cap (22/11/2026, the split-screen cap off, i.e. at 60 fps, one build for all four runs,
+`ps5-0.1.0-12-g77aae4a`):
 
 | Players | Average frame time | Typical frame | 1% low | 0.1% low | Worst frame | Race speed |
 |---|---|---|---|---|---|---|
@@ -242,14 +291,12 @@ sessions and other courses have not been played at the new default yet.
 | 4 | 41.9 ms (23.9 fps) | 42.7 ms | 19.2 fps | 14.2 fps | 99 ms | 0.40x |
 
 At 60 fps the game counts every frame as 1/60 s, so frames slower than that make the race slow motion: 2 players ran
-at about three quarters of real time, 3 and 4 at under half. Three players cost the same as four. So split screen on
-the PS5 is now held at 30 fps (`split_fps = 30` in the PS5 profile; `same` follows the frame rate setting), where a
-frame has 33.3 ms at full speed. Measured with the cap: 2 players 33.35 ms (30.0 fps), 1% low 27.3 fps, race speed
-1.00x. 3 and 4 players are not measured with it yet: at ~42 ms a frame they would still run at about 0.8x.
+at about three quarters of real time, 3 and 4 at under half. So split screen on the PS5 is now held at 30 fps
+(`split_fps = 30` in the PS5 profile; `same` follows the frame rate setting), where a frame has 33.3 ms at full speed.
 
 About 2% of race frames take over 20 ms: they are where a course streams in new textures, and they set the 1% lows
 and the slight slow motion. What was measured and what is left is in
-[docs/project/roadmap.md](docs/project/roadmap.md) and [docs/ps5/ps5.md](docs/ps5/ps5.md#frame-rate); PC numbers are in
+[docs/ps5/roadmap.md](docs/ps5/roadmap.md) and [docs/ps5/ps5.md](docs/ps5/ps5.md#frame-rate); PC numbers are in
 [docs/project/performance.md](docs/project/performance.md).
 
 ## Reporting bugs

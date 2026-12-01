@@ -160,8 +160,10 @@ uint32_t plat_process_id(void) { return (uint32_t)getpid(); }
 void catchReturnFromMain(int status);
 
 void rt_log_flush(void) __attribute__((weak));   // core/boot/main.c: the log lines still queued for the log thread
+void pgo_exit(void) __attribute__((weak));   // core/diag/pgo.c: an instrumented build's counters (--pgo-gen-runtime)
 
 _Noreturn void plat_exit(int code) {
+    if (pgo_exit && code == 0) pgo_exit();   // before the flush: its "wrote" line goes out with the rest
     if (rt_log_flush) rt_log_flush();
     fflush(stdout);
     fflush(stderr);

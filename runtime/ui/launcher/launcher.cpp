@@ -26,7 +26,8 @@
 // MKW_LAUNCHER_EXIT_AFTER_SETUP=1 quits when that setup ends, after saving the page as <shot out>-end.png (its result
 // is in the log); MKW_LAUNCHER_SHOT then takes its shot without quitting. During a shot the update check runs only
 // with MKW_UPDATE_AS (tools/prepare/update.py: compare as that version). MKW_LAUNCHER_UPDATE=1 takes the update offered
-// at once, as its button does; MKW_LAUNCHER_BACKUP=1 and MKW_LAUNCHER_UNDO=1 press the Tools page's Back up and Undo
+// at once, as its button does, and MKW_LAUNCHER_RESTART=1 its Restart with it once it is set up beside;
+// MKW_LAUNCHER_BACKUP=1 and MKW_LAUNCHER_UNDO=1 press the Tools page's Back up and Undo
 // update once (Undo confirmed too; MKW_LAUNCHER_UNDO=ask leaves its dialog open, for a shot). The last run's notice (launcher_lastrun.h) is read during a shot only with
 // MKW_LAUNCHER_LASTRUN=1.
 #include <SDL3/SDL.h>
@@ -49,11 +50,13 @@
 #include "ui/launcher/launcher_players.h"
 #include "ui/launcher/launcher_setup.h"
 #include "ui/launcher/launcher_tools.h"
+#include "ui/launcher/launcher_console.h"
 #include "ui/launcher/launcher_finddumps.h"
 #include "ui/launcher/launcher_lastrun.h"
 #include "ui/launcher/launcher_update.h"
 #include "ui/launcher/mods.h"
 #include "ui/launcher/mods_browse.h"
+#include "ui/launcher/mod_page.h"
 #include "ui/menu/menu_look.h"
 #include "ui/menu/option_rows.h"
 #include "ui/menu/settings_tabs.h"
@@ -62,9 +65,13 @@ extern "C" {
 #include "cfg.h"
 #include "gamelib.h"
 #include "input.h"
+#ifdef __linux__
+#include "linux_power.h"
+#endif
 #include "platform/platform.h"
 #include "sysinfo.h"
 #include "ui_text.h"
+#include "vk_gpu_check.h"
 void rt_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 extern const char rt_port_version[];
 void app_icon_set(SDL_Window *w);   // build/obj/rt/app_icon.c, drawn by tools/build/icon.py
@@ -104,6 +111,9 @@ static struct {
     int ps5_use_usb;                // 1: Build for PS5 writes to ps5_usb instead of sending over the network
     int ps5_on_console;             // 1: the copy is already on the PS5, in ps5_console_dir (ps5-console.txt)
     char ps5_console_dir[512];
+    int wz_page;                    // the PS5 setup wizard's page (WZ_CONNECT...): one question at a time
+    int wz_found_once;              // the console search ran once by itself, at the wizard's first page
+    int wz_checked_once;            // the saved address was checked once by itself
     char shortcut_note[1200];       // what the shortcut button did
     // the last setup's record (read_setup_info): the game version, the port version, the copy and how its RomFS is kept
     char game_version[32], setup_port[48], setup_source[1024], setup_mode[8];
@@ -207,7 +217,16 @@ static bool pad_power(int i, InputPower *w, char *text, int size) {
     snprintf(w->name, sizeof w->name, "%s", n ? n : "");
     int pct = -1;
     SDL_PowerState st = SDL_GetGamepadPowerInfo(g, &pct);
-    input_power_from_sdl(st, pct, SDL_GetGamepadID(g), w);
+#ifdef __linux__
+    int xi = 0;   // this pad's order among Xbox-named pads: other makes in earlier slots shift no index
+    for (int j = 0; j < i; j++) {
+        const char *m = L.pad_open[j] ? SDL_GetGamepadName(L.pad_open[j]) : nullptr;
+        if (linux_power_is_xbox(m)) xi++;
+    }
+#else
+    int xi = i;
+#endif
+    input_power_from_sdl(st, pct, SDL_GetGamepadID(g), xi, w);
     input_power_text(w, text, size);
     return true;
 }
@@ -218,17 +237,57 @@ static const char *repo(void) {
     return r && *r ? r : "adriadam10/mkw-recomp";
 }
 
-// The Vulkan devices for the Screen tab's GPU row: an instance only to list them.
+// Whether a GPU here can run the game (vk_gpu_check.h): the setup takes many minutes and the game's window used to
+// close at its first frame with "no usable Vulkan device" in the log only. Debian 11's and Ubuntu 20.04's own Mesa
+// (20.3, 21.2) offer Vulkan 1.2 on AMD and Intel (containers of both, 18/11/2026); Mesa's RADV and ANV have 1.3 since
+// 22.0, NVIDIA's driver since 510. Checked again when the Screen tab's GPU (MKW_GPU_INDEX, MKW_GPU_NAME) changes.
+static VkGpuReport g_gpu;
+static char g_gpu_key[96] = "\x01";   // the GPU settings the report was made with ("\x01": not made yet)
 
+// The GPU settings as pick_device reads them (cfg_get: MKW_GPU_NAME has no settings row).
+static void gpu_key(char *out, size_t cap) {
+    const char *i = cfg_get("MKW_GPU_INDEX"), *n = cfg_get("MKW_GPU_NAME");
+    snprintf(out, cap, "%s|%s", i ? i : "", n ? n : "");
+}
+
+// The Vulkan devices for the Screen tab's GPU row and the check above: an instance only to list them. No instance at
+// all (no Vulkan driver): a report of no devices.
 static void list_gpus(void) {
+    gpu_key(g_gpu_key, sizeof g_gpu_key);
     VkApplicationInfo ai = {VK_STRUCTURE_TYPE_APPLICATION_INFO};
     ai.apiVersion = VK_API_VERSION_1_3;
     VkInstanceCreateInfo ci = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ci.pApplicationInfo = &ai;
     VkInstance inst;
-    if (vkCreateInstance(&ci, nullptr, &inst) != VK_SUCCESS) return;
-    settings_list_gpus(inst);
-    vkDestroyInstance(inst, nullptr);
+    memset(&g_gpu, 0, sizeof g_gpu);
+    g_gpu.best = -1;
+    if (vkCreateInstance(&ci, nullptr, &inst) == VK_SUCCESS) {
+        settings_list_gpus(inst);
+        vk_gpu_report(inst, &g_gpu);
+        vkDestroyInstance(inst, nullptr);
+    }
+    if (g_gpu.best >= 0 && g_gpu.gpu[g_gpu.best].type != VK_PHYSICAL_DEVICE_TYPE_CPU)
+        rt_log("launcher: the game would run on %s", g_gpu.gpu[g_gpu.best].name);
+    else if (g_gpu.best >= 0) rt_log("launcher: only a software renderer can run the game: %s", g_gpu.gpu[g_gpu.best].name);
+    else rt_log("launcher: no GPU here can run the game (%d listed)", g_gpu.n);
+    for (int i = 0; i < g_gpu.n; i++)
+        if (g_gpu.gpu[i].why != VK_GPU_OK)
+            rt_log("launcher:   %s (Vulkan %u.%u, %s): %s%s", g_gpu.gpu[i].name, VK_API_VERSION_MAJOR(g_gpu.gpu[i].api),
+                   VK_API_VERSION_MINOR(g_gpu.gpu[i].api), g_gpu.gpu[i].driver[0] ? g_gpu.gpu[i].driver : "driver unknown",
+                   g_gpu.gpu[i].why == VK_GPU_OLD   ? "Vulkan below 1.3"
+                   : g_gpu.gpu[i].why == VK_GPU_EXT ? "missing extension "
+                   : g_gpu.gpu[i].why == VK_GPU_QUEUE ? "no graphics and compute queue"
+                                                      : "not the one MKW_GPU_INDEX or MKW_GPU_NAME names",
+                   g_gpu.gpu[i].why == VK_GPU_EXT ? g_gpu.gpu[i].ext : "");
+}
+
+// The GPU the game would use cannot run it (none, or only a CPU renderer): the main page's warning and the files
+// page's card. The report is made again when the GPU settings change.
+static bool gpu_bad(void) {
+    char key[sizeof g_gpu_key];
+    gpu_key(key, sizeof key);
+    if (strcmp(key, g_gpu_key)) list_gpus();
+    return g_gpu.best < 0 || g_gpu.gpu[g_gpu.best].type == VK_PHYSICAL_DEVICE_TYPE_CPU;
 }
 
 static void parse_test(void) {
@@ -392,7 +451,8 @@ static bool pad_row(float w, float hgt) {
         if (ImGui::IsItemHovered()) {
             ImGui::BeginTooltip();
             for (int i = 0; pad_power(i, &w, power, sizeof power); i++)
-                ImGui::Text(menu_text(UI_MENU_PAD_PLAYER), i + 1, w.name), ImGui::SameLine(), ImGui::TextDisabled("%s", power);
+                ImGui::Text(menu_text(UI_MENU_PAD_PLAYER), i + 1, w.name), ImGui::SameLine(0, 8 * s),
+                    ImGui::TextDisabled("%s", power);
             ImGui::EndTooltip();
         }
     } else {
@@ -491,17 +551,21 @@ static void make_shortcut(void) {
     rt_log("launcher: desktop shortcut %s %s", ok ? "made:" : "failed", ok ? made : "");
 }
 
+static const UiTextId kStepText[SETUP_STEPS] = {UI_LAUNCH_STEP_CHECK, UI_LAUNCH_STEP_EXEFS, UI_LAUNCH_STEP_ROMFS,
+                                                UI_LAUNCH_STEP_GENERATE, UI_LAUNCH_STEP_COMPILE, UI_LAUNCH_STEP_SHADERS,
+                                                UI_LAUNCH_STEP_WARM, UI_LAUNCH_STEP_CLEANUP};
+
 // The update offered (launcher_update.h) as a card in the accent: the release, the version in use and the download's
-// size, with Update and a link to the release's notes; then the download's progress; a failed download in red with its
-// reason and Try again. Once downloaded it is installed and the program starts again. A failed check shows nothing.
+// size, with Update and a link to the release's notes; then the download's progress, and its setup beside the version
+// played (Play stays the first button and works all along, #429); once set up, Restart with it. A failed download in
+// red with its reason and Try again. A failed check shows nothing.
 static void update_card(float w) {
     UpdateState u = update_state();
-    if (u.phase == UPDATE_READY) {
-        if (update_apply(L.exe_dir)) L.relaunch = 1, L.result = LAUNCHER_QUIT;
-        return;
-    }
     bool failed = u.phase == UPDATE_FAILED && u.tag[0];
-    if (u.phase != UPDATE_OFFER && u.phase != UPDATE_FETCHING && !failed) return;
+    if (u.phase == UPDATE_READY || u.phase == UPDATE_PREPARING) u.phase = UPDATE_PREPARING;   // READY: starting it
+    if (u.phase != UPDATE_OFFER && u.phase != UPDATE_FETCHING && u.phase != UPDATE_PREPARING &&
+        u.phase != UPDATE_PREPARED && !failed)
+        return;
     char text[700];
     ImGui::PushID("update");   // its Try again and the failed setup's share a page (files) and a label
     card_begin(w);
@@ -515,12 +579,27 @@ static void update_card(float w) {
         snprintf(text, sizeof text, menu_text(UI_LAUNCH_UPDATE_DETAIL), rt_port_version,
                  (int)((u.bytes + (1 << 19)) >> 20));
         ImGui::TextColored(col4(LOOK_HEADING), "%s", text);
-        if (accent_button(menu_text(UI_LAUNCH_UPDATE_NOW)) || getenv("MKW_LAUNCHER_UPDATE")) update_fetch_start(L.exe_dir);
+        if (ImGui::Button(menu_text(UI_LAUNCH_UPDATE_NOW)) || getenv("MKW_LAUNCHER_UPDATE")) update_fetch_start(L.exe_dir);
         ImGui::SameLine();
         if (ImGui::Button(menu_text(UI_LAUNCH_WHATS_NEW))) {
             snprintf(text, sizeof text, "https://github.com/%s/releases/tag/%s", repo(), u.tag);
             SDL_OpenURL(text);
         }
+    } else if (u.phase == UPDATE_PREPARING) {
+        snprintf(text, sizeof text, menu_text(UI_LAUNCH_UPDATE_PREPARING), u.tag);
+        ImGui::TextWrapped("%s", text);
+        snprintf(text, sizeof text, "%s", u.step >= 0 ? menu_text(kStepText[u.step]) : "");
+        ImGui::ProgressBar(u.total > 0 ? (float)u.done / (float)u.total : 0, ImVec2(w - 2 * card_pad(), 0), text);
+    } else if (u.phase == UPDATE_PREPARED) {
+        snprintf(text, sizeof text, menu_text(UI_LAUNCH_UPDATE_PREPARED), u.tag);
+        ImGui::TextUnformatted(text);
+        if (u.error[0]) {
+            snprintf(text, sizeof text, menu_text(UI_LAUNCH_UPDATE_PREPARE_FAILED), u.error);
+            ImGui::TextColored(col4(LOOK_HEADING), "%s", text);
+        }
+        bool press = ImGui::Button(menu_text(UI_LAUNCH_UPDATE_RESTART)) || getenv("MKW_LAUNCHER_RESTART");
+        if (press && update_apply(L.exe_dir))
+            L.relaunch = 1, L.result = LAUNCHER_QUIT;
     } else {
         snprintf(text, sizeof text, menu_text(UI_LAUNCH_UPDATE_FETCHING), u.tag);
         ImGui::TextUnformatted(text);
@@ -646,14 +725,21 @@ static void steam_art_draw(void) {
 
 // Add to Steam's result in words ("" while it has none): added, added with Steam to restart, or why it failed.
 static void steam_note(const ToolState &job, char *note, size_t cap, bool *failed) {
-    int users = 0, running = 0;
+    int users = 0, running = 0, skipped = 0;
     *failed = job.job == JOB_STEAM && job.phase == TOOL_FAILED;
     note[0] = 0;
-    if (job.job == JOB_STEAM && job.phase == TOOL_DONE && sscanf(job.line, "%d %d", &users, &running) == 2)
-        snprintf(note, cap, "%s", menu_text(running ? UI_TOOLS_STEAM_RESTART : UI_TOOLS_STEAM_DONE));
-    else if (*failed)
+    if (job.job == JOB_STEAM && job.phase == TOOL_DONE && sscanf(job.line, "%d %d %d", &users, &running, &skipped) >= 2) {
+        if (skipped) {
+            *failed = true;
+            snprintf(note, cap, menu_text(running ? UI_TOOLS_STEAM_PARTIAL_RESTART : UI_TOOLS_STEAM_PARTIAL),
+                     users, users + skipped);
+        } else {
+            snprintf(note, cap, "%s", menu_text(running ? UI_TOOLS_STEAM_RESTART : UI_TOOLS_STEAM_DONE));
+        }
+    } else if (*failed) {
         snprintf(note, cap, menu_text(UI_TOOLS_FAILED),
                  !strncmp(job.line, "nosteam", 7) ? menu_text(UI_TOOLS_STEAM_NONE) : job.line);
+    }
 }
 
 // The card's Add to Steam was pressed this start: the card stays, with its result, until the start screen closes.
@@ -736,6 +822,38 @@ static void state_line(bool ok, const char *text) {
     ImGui::TextColored(col4(ok ? LOOK_OK : LOOK_WARN), "%s", text);
 }
 
+// gpu_bad's card on the files page: why each GPU cannot run the game, what to install, and that the setup can go on
+// (what it prepares does not depend on the driver).
+static void gpu_card(float w) {
+    card_begin(w);
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + w - 32 * L.scale);
+    ImGui::TextColored(col4(LOOK_WARN), "%s", menu_text(UI_LAUNCH_GPU_NONE));
+    if (!g_gpu.n) ImGui::TextWrapped("%s", menu_text(UI_LAUNCH_GPU_NO_DRIVER));
+    bool driver = !g_gpu.n || g_gpu.best >= 0;   // what to install: a driver's fault, not only the GPU setting's
+    for (int i = 0; i < g_gpu.n; i++) {
+        const VkGpuInfo &g = g_gpu.gpu[i];
+        char line[600], have[200];
+        snprintf(have, sizeof have, "Vulkan %u.%u%s%s", VK_API_VERSION_MAJOR(g.api), VK_API_VERSION_MINOR(g.api),
+                 g.driver[0] ? ", " : "", g.driver);
+        if (i == g_gpu.best) snprintf(line, sizeof line, menu_text(UI_LAUNCH_GPU_SOFTWARE), g.name);
+        else if (g.why == VK_GPU_OLD) snprintf(line, sizeof line, menu_text(UI_LAUNCH_GPU_OLD), g.name, have);
+        else if (g.why == VK_GPU_EXT) snprintf(line, sizeof line, menu_text(UI_LAUNCH_GPU_EXT), g.name, have, g.ext);
+        else if (g.why == VK_GPU_QUEUE) snprintf(line, sizeof line, menu_text(UI_LAUNCH_GPU_QUEUE), g.name);
+        else if (g.why == VK_GPU_SKIPPED) snprintf(line, sizeof line, menu_text(UI_LAUNCH_GPU_SKIPPED), g.name);
+        else continue;   // a usable one other than best: not the case gpu_bad shows
+        driver |= g.why == VK_GPU_OLD || g.why == VK_GPU_EXT;
+        ImGui::Bullet();
+        ImGui::TextWrapped("%s", line);
+    }
+#ifdef _WIN32
+    if (driver) ImGui::TextWrapped("%s", menu_text(UI_LAUNCH_GPU_HELP_WIN));
+#else
+    if (driver) ImGui::TextWrapped("%s", menu_text(UI_LAUNCH_GPU_HELP));
+#endif
+    ImGui::PopTextWrapPos();
+    card_end(LOOK_WARN, with_alpha(LOOK_WARN, 22));
+}
+
 // Where the game will read its files (main.c portable_paths, handed over by launcher_set_romfs and _exefs).
 static char g_romfs[PLAT_PATH_MAX * 2], g_exefs[PLAT_PATH_MAX * 2];
 
@@ -772,14 +890,12 @@ static void files_state_text(bool ready, char *out, size_t cap) {
     else snprintf(out, cap, "%s", menu_text(ready ? UI_LAUNCH_FILES_READY : UI_LAUNCH_FILES_MISSING));
 }
 
-// The game files' state at the lower left, a dot in its colour; it opens the Game files page.
-static bool status_link(bool ready) {
+// A state at the lower left, a dot in its colour (ready: the good one, else the warning's); a link to the Game files page.
+static bool state_link(const char *id, const char *text, bool ready) {
     float s = L.scale, lh = ImGui::GetTextLineHeight(), r = lh * 0.24f, chev = 4 * s;
-    char text[160];
-    files_state_text(ready, text, sizeof text);
     float tw = ImGui::CalcTextSize(text).x;
     ImVec2 a = ImGui::GetCursorScreenPos(), size(r * 2 + 10 * s + tw + 12 * s + chev, lh);
-    Hot h = hot_button("##status", size);
+    Hot h = hot_button(id, size);
     if (h.cursor) focus_ring(a, ImVec2(a.x + size.x, a.y + size.y));
     ImDrawList *dl = ImGui::GetWindowDrawList();
     ImU32 c = ready ? mix(LOOK_HEADING, LOOK_TEXT, h.t) : LOOK_WARN;
@@ -800,7 +916,7 @@ static bool status_link(bool ready) {
 // (launcher_backdrop.cpp): the player's splash.png, or the logo's flag.
 static void page_main(float w, float h) {
     float s = L.scale, left = 96 * s, cw = 440 * s, edge = 56 * s, lh = ImGui::GetTextLineHeight();
-    bool files = rt_game_present() && !files_gone(), ready = files && update_state().phase != UPDATE_FETCHING;
+    bool files = rt_game_present() && !files_gone(), ready = files;   // the update never touches the files played
     // the column's height, to centre it: logo and title, the gap, Play, the controllers, the menu, the gap and Quit
     float mark = 84 * s, items = item_height(), gap = 12 * s;
     float play_h = fmaxf(52.0f, 76 * s), pad_h = fmaxf(36.0f, 48 * s);
@@ -897,7 +1013,13 @@ static void page_main(float w, float h) {
         update_card(uw);
     }
     ImGui::SetCursorScreenPos(ImVec2(left, h - 48 * s - lh));
-    if (status_link(files)) L.page = PAGE_FILES;
+    char state[160];
+    files_state_text(files, state, sizeof state);
+    if (state_link("##status", state, files)) L.page = PAGE_FILES;
+    if (gpu_bad()) {   // above it: the files page says why and what to install
+        ImGui::SetCursorScreenPos(ImVec2(left, h - 48 * s - lh * 2 - 10 * s));
+        if (state_link("##gpu", menu_text(UI_LAUNCH_GPU_NONE), false)) L.page = PAGE_FILES;
+    }
     // the project's GitHub page and Discord server above the version, as their marks (brand names: nothing to
     // translate), GitHub on the right as the text link was
     {
@@ -1011,10 +1133,6 @@ static void page_settings(float w, float h) {
 }
 
 // ---- the game files page: the player's copy, how the RomFS is kept, the setup and its progress
-static const UiTextId kStepText[SETUP_STEPS] = {UI_LAUNCH_STEP_CHECK, UI_LAUNCH_STEP_EXEFS, UI_LAUNCH_STEP_ROMFS,
-                                                UI_LAUNCH_STEP_GENERATE, UI_LAUNCH_STEP_COMPILE, UI_LAUNCH_STEP_SHADERS,
-                                                UI_LAUNCH_STEP_WARM, UI_LAUNCH_STEP_CLEANUP};
-
 static const UiTextId kPs5StepText[SETUP_PS5_STEPS] = {
     UI_LAUNCH_STEP_CHECK,    UI_LAUNCH_STEP_NUP,     UI_LAUNCH_STEP_EXEFS, UI_LAUNCH_STEP_ROMFS, UI_LAUNCH_STEP_GENERATE,
     UI_LAUNCH_STEP_COMPILE, UI_LAUNCH_STEP_LINK, UI_LAUNCH_STEP_SHADERS, UI_LAUNCH_STEP_DEPLOY};
@@ -1133,6 +1251,23 @@ static void step_mark(ImDrawList *dl, ImVec2 c, float r, bool done, bool now) {
 
 // The setup's steps, one per line: its mark, its name and, for the one under way, a bar to the right edge with the
 // count after it (a band going along the bar while the step has no count yet).
+// What each PS5 build step does, for a player who has never built anything (the wizard's build page, under the step
+// that runs): why it takes long and what it makes.
+static const char *const kPs5StepExplain[SETUP_PS5_STEPS] = {
+    "Checking your dump: which Mario Kart World version it is, and that it is complete.",
+    "Unpacking your .nup or .nx file into folders. Only the first time: later builds reuse it.",
+    "Copying the game's program files (exefs) into the PS5 title.",
+    "Packing the game's ~206,000 data files into one file, romfs.nup, which the PS5 reads directly. About 23 GB: a few "
+    "minutes the first time, skipped after.",
+    "Turning the game's Switch 2 program into C code for the PS5. This is a recompilation: nothing is emulated.",
+    "Compiling that code for the PS5's processor. The longest step of a first build: 10 to 20 minutes, depending on "
+    "this PC.",
+    "Linking the game code with Pit Stop's runtime into eboot.bin, the program the PS5 starts.",
+    "Translating the game's 11,561 graphics shaders for the PS5's GPU. The first time, NVIDIA's shader tools are "
+    "downloaded (checked by their SHA-256) to read them.",
+    "Sending the title to your PS5, or copying it to the USB drive. Files already there are skipped.",
+};
+
 static void setup_progress(const SetupState &st) {
     float s = L.scale, lh = ImGui::GetTextLineHeight(), row = lh + 14 * s, r = lh * 0.48f;
     ImDrawList *dl = ImGui::GetWindowDrawList();
@@ -1166,10 +1301,26 @@ static void setup_progress(const SetupState &st) {
             dl->AddRectFilled(ImVec2(fmaxf(a.x, x0), a.y), ImVec2(fminf(b.x, x0 + band), b.y), LOOK_ACCENT, 5 * s);
         }
     }
+    // what the running PS5 step does, in plain words (the wizard is for players who never built anything)
+    if (st.running && st.mode == SETUP_MODE_PS5 && st.step >= 0 && st.step < SETUP_PS5_STEPS) {
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + r * 2 + 14 * s);
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + fminf(ImGui::GetContentRegionAvail().x, 900 * s));
+        ImGui::TextColored(col4(LOOK_DIM), "%s", kPs5StepExplain[st.step]);
+        ImGui::PopTextWrapPos();
+    }
     // The running step's own line (a PS5 send: checking files, then the transfer's size, speed and time left)
     if (st.running && st.note[0]) {
         ImGui::SetCursorPosX(ImGui::GetCursorPosX() + r * 2 + 14 * s);
         ImGui::TextColored(col4(LOOK_HEADING), "%s", st.note);
+    }
+    // What the builder found (prepare_ps5.py 'info'): the dump, what the PS5 holds, a first install or an upgrade.
+    // The plan of the send in the heading colour, the rest dim; kept once the build ends, so it can be read then.
+    if (st.info_count) ImGui::Spacing();
+    for (int i = 0; i < st.info_count; i++) {
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + r * 2 + 14 * s);
+        ImGui::PushStyleColor(ImGuiCol_Text, col4(!strcmp(st.info_key[i], "plan") ? LOOK_HEADING : LOOK_DIM));
+        ImGui::TextWrapped("%s", st.info[i]);
+        ImGui::PopStyleColor();
     }
 }
 
@@ -1225,7 +1376,9 @@ static bool romfs_card(const char *id, bool on, UiTextId title, UiTextId note, f
 // Where the game is installed: Choose game folder (the launcher reopens with it), then under the buttons why the folder
 // chosen cannot be used and that the environment fixes it.
 static void game_dir_button(const SetupState &st, float act_h) {
-    ImGui::BeginDisabled(st.running || update_state().phase == UPDATE_FETCHING || cfg_from_env("MKW_GAME_DIR"));
+    int up = update_state().phase;   // the update's tools are writing beside the game folder
+    ImGui::BeginDisabled(st.running || up == UPDATE_FETCHING || up == UPDATE_READY || up == UPDATE_PREPARING ||
+                         cfg_from_env("MKW_GAME_DIR"));
     if (ImGui::Button(menu_text(UI_LAUNCH_PICK_GAME_DIR), ImVec2(0, act_h))) {
         L.picking = 1;
         SDL_ShowOpenFolderDialog(picked, &L.directory_restart, L.win, cfg_game_dir(), false);
@@ -1438,34 +1591,296 @@ static void setup_failed_card(const SetupState &st) {
     card_end(LOOK_BAD, with_alpha(LOOK_BAD, 22));
 }
 
-// The game files page. Not set up: what the setup needs and its three steps, which is the start screen then. Set up:
-// what is installed, and the steps folded under Set up again. A setup under way or finished shows its steps' progress
-// first, a failed one its reason with Try again above them.
-static void page_files(float w, float h) {
-    const float act_h = item_height();   // the page's buttons: a target easy to hit, as the main page's
-    float bottom = panel_begin("##files", UI_LAUNCH_FILES, w, h);
-    ImGui::BeginChild("##files_body", ImVec2(0, -bottom), ImGuiChildFlags_NavFlattened);
-    bool ready = rt_game_present();
-    SetupState st = setup_state();
-    ImGui::BeginDisabled(L.picking);
-    char state[160];
-    files_state_text(ready, state, sizeof state);
-    state_line(ready && !files_gone(), state);
-    if (const char *gone = ready ? files_gone() : nullptr) {   // where they were, and what brings them back
-        char help[PLAT_PATH_MAX * 2 + 400];
-        snprintf(help, sizeof help, menu_text(UI_LAUNCH_FILES_GONE_HELP), gone);
-        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + fminf(ImGui::GetContentRegionAvail().x, 620 * L.scale));
-        ImGui::TextWrapped("%s", help);
-        ImGui::PopTextWrapPos();
+// ---- The PS5 setup wizard (the PS5 builder package's start screen): one question a page, each saying in plain words
+// what it is for, so a player who never built anything gets through it. The console first: everything after depends on
+// it (a first install, an upgrade, or no receiver and the FTP server instead: launcher_console.h). Asked of a player
+// who had built 1.8.0 from a renamed folder and saw "missing exefs/main" on the TV, with nothing on the PC saying why.
+enum { WZ_CONNECT, WZ_DUMP, WZ_REVIEW, WZ_BUILD, WZ_PAGES };
+
+static void wz_text(const char *text, ImU32 colour = LOOK_TEXT) {
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + fminf(ImGui::GetContentRegionAvail().x, 900 * L.scale));
+    ImGui::PushStyleColor(ImGuiCol_Text, col4(colour));
+    ImGui::TextWrapped("%s", text);
+    ImGui::PopStyleColor();
+    ImGui::PopTextWrapPos();
+}
+
+static void wz_heading(int page, const char *title) {
+    static const char *const names[WZ_PAGES] = {"Your PS5", "Your game dump", "Ready to build", "Building"};
+    char crumbs[200] = "";
+    for (int i = 0; i < WZ_PAGES; i++) {
+        size_t n = strlen(crumbs);
+        snprintf(crumbs + n, sizeof crumbs - n, "%s%s%s%s", i ? "   >   " : "", i == page ? "[" : "", names[i],
+                 i == page ? "]" : "");
     }
-    update_card(fminf(ImGui::GetContentRegionAvail().x, 620 * L.scale));   // a folder not set up starts on this page
-    if (L.updated[0]) {
-        char note[300];
-        snprintf(note, sizeof note, menu_text(UI_LAUNCH_UPDATED), L.updated);
-        ImGui::TextColored(col4(LOOK_OK), "%s", note);
-    }
-    if (!cfg_last_save_ok()) ImGui::TextColored(col4(LOOK_BAD), "%s", menu_text(UI_MENU_SAVE_FAILED));
+    ImGui::TextColored(col4(LOOK_DIM), "%s", crumbs);
     ImGui::Dummy(ImVec2(0, 4 * L.scale));
+    step_head(page + 1, false, title);
+}
+
+// The dump's version, as the search for copies found it ("" when the search did not see this one: the build checks it)
+static const char *wz_dump_version(void) {
+    static FoundDump f[FOUND_MAX];
+    int n = finddumps_list(f, FOUND_MAX, nullptr);
+    for (int i = 0; i < n; i++)
+        if (!strcmp(f[i].path, L.source) && strcmp(f[i].version, "?")) return f[i].version;
+    return "";
+}
+
+static bool wz_console_ok(const ConsoleState &c) {
+    return !c.checking && c.checked_ip[0] && !strcmp(c.checked_ip, L.ps5_ip) && strcmp(c.kind, "none") && c.kind[0];
+}
+
+static void wz_console_card(const ConsoleState &c) {
+    if (c.checking) {
+        ImGui::TextColored(col4(LOOK_DIM), "Asking %s...", c.checked_ip);
+        return;
+    }
+    if (!c.checked_ip[0] || strcmp(c.checked_ip, L.ps5_ip)) return;
+    bool none = !strcmp(c.kind, "none"), ftp = !strcmp(c.kind, "ftp");
+    ImU32 edge = none ? LOOK_BAD : ftp ? LOOK_WARN : LOOK_OK;
+    card_begin(fminf(ImGui::GetContentRegionAvail().x, 960 * L.scale));
+    ImGui::TextColored(col4(edge), "%s", none ? "Not found" : ftp ? "Found your PS5 (FTP)" : "Connected to Pit Stop");
+    for (int i = 0; i < c.line_count; i++) wz_text(c.lines[i]);
+    for (int i = 0; i < c.game_count; i++) {
+        char g[200];
+        snprintf(g, sizeof g, "On the PS5: Mario Kart World %s in %s", c.game_version[i],
+                 strcmp(c.game_dir[i], ".") ? c.game_dir[i] : "the title folder");
+        wz_text(g, LOOK_HEADING);
+    }
+    if (none)
+        wz_text("Check that:\n"
+                "  - Mario Kart World: Pit Stop is open on the PS5 and shows the console's IP (on a working install, "
+                "hold L1 + R1 while it starts), or an FTP server runs on the PS5 (ftpsrv or etaHEN's);\n"
+                "  - the PS5 and this PC are on the same network;\n"
+                "  - the address is the one the PS5 shows (Settings > Network > Connection Status).",
+                LOOK_DIM);
+    card_end(edge, with_alpha(edge, 22));
+}
+
+static void wz_page_connect(const ConsoleState &c, float act_h) {
+    wz_heading(WZ_CONNECT, "Connect to your PS5");
+    wz_text("Pit Stop builds the PS5 title here on your PC from your own copy of the game, then sends it to the "
+            "console. First, find your PS5:");
+    wz_text("On the PS5, start Mario Kart World: Pit Stop and leave it on its screen. A new install shows \"Game files "
+            "missing\" with the console's IP; on an install that already works, hold L1 + R1 while it starts to get "
+            "the same screen. (Without it, an FTP server running on the PS5 also works.)",
+            LOOK_DIM);
+    ImGui::Dummy(ImVec2(0, 6 * L.scale));
+    if (!L.wz_found_once) {
+        L.wz_found_once = 1;
+        console_find_start(L.exe_dir);
+        if (L.ps5_ip[0] && !L.wz_checked_once) L.wz_checked_once = 1, console_check_start(L.exe_dir, L.ps5_ip);
+    }
+    ImGui::BeginDisabled(c.finding);
+    if (ImGui::Button(c.finding ? "Looking on your network..." : "Find my PS5", ImVec2(0, act_h)))
+        console_find_start(L.exe_dir);
+    ImGui::EndDisabled();
+    for (int i = 0; i < c.found_count; i++) {
+        char label[300];
+        snprintf(label, sizeof label, "%s   \xc2\xb7   %s##wzfound%d", c.found[i].ip, c.found[i].what, i);
+        if (ImGui::Selectable(label, !strcmp(L.ps5_ip, c.found[i].ip))) {
+            snprintf(L.ps5_ip, sizeof L.ps5_ip, "%s", c.found[i].ip);
+            console_check_start(L.exe_dir, L.ps5_ip);
+        }
+    }
+    if (!c.finding && L.wz_found_once && !c.found_count)
+        ImGui::TextColored(col4(LOOK_DIM), "Nothing found on this PC's network yet: type the PS5's IP below.");
+    ImGui::Dummy(ImVec2(0, 4 * L.scale));
+    ImGui::TextColored(col4(LOOK_DIM), "%s", menu_text(UI_LAUNCH_PS5_IP));
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(fminf(ImGui::GetContentRegionAvail().x * 0.5f, 320 * L.scale));
+    bool enter = ImGui::InputTextWithHint("##wz_ip", "192.168.1.50", L.ps5_ip, sizeof L.ps5_ip,
+                                          ImGuiInputTextFlags_CharsNoBlank | ImGuiInputTextFlags_EnterReturnsTrue);
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!L.ps5_ip[0] || c.checking);
+    if (ImGui::Button("Check", ImVec2(0, ImGui::GetFrameHeight())) || (enter && L.ps5_ip[0]))
+        console_check_start(L.exe_dir, L.ps5_ip);
+    ImGui::EndDisabled();
+    wz_console_card(c);
+    ImGui::Dummy(ImVec2(0, 8 * L.scale));
+    // no network: the title written to a USB drive, which ShadowMountPlus finds on the PS5 (prepare_ps5.py --usb)
+    bool usb = L.ps5_use_usb != 0;
+    if (ImGui::Checkbox("No network? Write the title to a USB drive instead##wzusb", &usb)) L.ps5_use_usb = usb;
+    if (L.ps5_use_usb) {
+        ImGui::TextColored(col4(L.ps5_usb[0] ? LOOK_TEXT : LOOK_DIM), "%s", L.ps5_usb[0] ? L.ps5_usb : "No drive chosen yet");
+        ImGui::SameLine();
+        if (ImGui::Button("Choose drive", ImVec2(0, ImGui::GetFrameHeight()))) {
+            L.picking = 1;
+            SDL_ShowOpenFolderDialog(picked, (void *)L.ps5_usb, L.win, L.ps5_usb[0] ? L.ps5_usb : nullptr, false);
+        }
+        wz_text("The title goes to homebrew\\PPSA99193 on the drive (exFAT, about 25 GB free). Plug it into the PS5 "
+                "and ShadowMountPlus finds it. Remove /data/homebrew/PPSA99193 from the PS5 first if it is there, so "
+                "only one copy is registered.",
+                LOOK_DIM);
+    }
+}
+
+static void wz_page_dump(const ConsoleState &c, float act_h) {
+    wz_heading(WZ_DUMP, "Choose your game dump");
+    wz_text("Your own copy of Mario Kart World, dumped from your Switch 2 (decrypted): a folder with exefs and romfs in "
+            "it, or a .nup or .nx file. Nothing of the game comes with Pit Stop: it is built from your copy. Version "
+            "1.8.0 is preferred; 1.0.0 works too.");
+    ImGui::Dummy(ImVec2(0, 6 * L.scale));
+    ImGui::TextColored(col4(L.source[0] ? LOOK_TEXT : LOOK_DIM), "%s", L.source[0] ? L.source : menu_text(UI_LAUNCH_NO_SOURCE));
+    if (ImGui::Button(menu_text(UI_LAUNCH_PICK), ImVec2(0, act_h))) {
+        L.picking = 1;
+        SDL_ShowOpenFolderDialog(picked, nullptr, L.win, nullptr, false);
+    }
+    ImGui::SameLine();
+    static const SDL_DialogFileFilter kPack[] = {{"Switch 2 package (.nup, .nx)", "nup;nx"}};
+    if (ImGui::Button(menu_text(UI_LAUNCH_PICK_NUP), ImVec2(0, act_h))) {
+        L.picking = 1;
+        SDL_ShowOpenFileDialog(picked, nullptr, L.win, kPack, 1, nullptr, false);
+    }
+    found_copies();
+    if (!L.source[0]) return;
+    ImGui::Dummy(ImVec2(0, 6 * L.scale));
+    const char *v = wz_dump_version();
+    char line[400];
+    if (v[0]) snprintf(line, sizeof line, "This dump is Mario Kart World %s.", v);
+    else snprintf(line, sizeof line, "Its version is checked when the build starts.");
+    wz_text(line, LOOK_HEADING);
+    wz_text("A dump that holds the 1.8.0 update in updates\\ builds 1.8.0. To build 1.0.0 from it, choose a folder "
+            "without updates\\ in it.",
+            LOOK_DIM);
+    if (!L.ps5_use_usb && wz_console_ok(c) && v[0]) {
+        bool same = false;
+        for (int i = 0; i < c.game_count; i++) same = same || !strcmp(c.game_version[i], v);
+        if (same) snprintf(line, sizeof line, "Your PS5 has %s already: only the new game code and changed shaders go.", v);
+        else if (c.game_count)
+            snprintf(line, sizeof line, "Your PS5 has Mario Kart World %s; this builds %s, so its game files (about 23 "
+                     "GB) are sent too. Your saves and settings stay.", c.game_version[0], v);
+        else snprintf(line, sizeof line, "Your PS5 has no game files yet: all of them are sent (about 23 GB).");
+        wz_text(line, same ? LOOK_OK : LOOK_TEXT);
+    }
+}
+
+static void wz_page_review(const ConsoleState &c, float act_h) {
+    wz_heading(WZ_REVIEW, "Ready to build");
+    char line[1400];
+    const char *v = wz_dump_version();
+    snprintf(line, sizeof line, "Your dump: %s%s%s%s", L.source, v[0] ? " (Mario Kart World " : "", v,
+             v[0] ? ")" : "");
+    wz_text(line);
+    if (L.ps5_use_usb) snprintf(line, sizeof line, "The title goes to: the USB drive %s", L.ps5_usb);
+    else
+        snprintf(line, sizeof line, "The title goes to: your PS5 at %s%s", L.ps5_ip,
+                 !strcmp(c.kind, "ftp") ? ", over its FTP server" : "");
+    wz_text(line);
+    ImGui::Dummy(ImVec2(0, 6 * L.scale));
+    bool upgrade = !L.ps5_use_usb && wz_console_ok(c) && c.game_count > 0;
+    wz_text(upgrade
+                ? "This is an update. Steps that did not change since the last build are skipped, and only the new "
+                  "game code and changed shaders are sent: usually a few hundred MB. Your game files, saves and "
+                  "settings on the PS5 stay."
+                : "What happens: this PC builds the title (15 to 30 minutes the first time, depending on the PC; much "
+                  "less after), then about 23 GB go to the PS5. You can follow every step on the next page, and on "
+                  "the TV while Pit Stop's screen is open.",
+            LOOK_HEADING);
+    if (!strcmp(c.kind, "ftp") && !L.ps5_use_usb)
+        wz_text("Close Mario Kart World: Pit Stop on the PS5 before the send starts: its files are replaced while the "
+                "build sends them.",
+                LOOK_WARN);
+    ImGui::Dummy(ImVec2(0, 6 * L.scale));
+    if (ImGui::CollapsingHeader("Advanced##wzadv")) {
+        bool on = L.ps5_on_console != 0;
+        if (ImGui::Checkbox("My game files are already on the PS5 in another folder##wzon", &on)) L.ps5_on_console = on;
+        if (L.ps5_on_console) {
+            ImGui::SetNextItemWidth(fminf(ImGui::GetContentRegionAvail().x, 420 * L.scale));
+            ImGui::InputTextWithHint("##wz_console_dir", "/data/mkw", L.ps5_console_dir, sizeof L.ps5_console_dir);
+            wz_text("The folder on the PS5 with exefs and romfs (or romfs.nup) in it, or in its updates\\<version>. "
+                    "Only the game code and shaders are sent then.",
+                    LOOK_DIM);
+        }
+    }
+    ImGui::Dummy(ImVec2(0, 6 * L.scale));
+    bool ok = L.source[0] && (L.ps5_use_usb ? L.ps5_usb[0] != 0 : L.ps5_ip[0] != 0) &&
+              (!L.ps5_on_console || L.ps5_console_dir[0] == '/');
+    ImGui::BeginDisabled(!ok);
+    if (accent_button(menu_text(UI_LAUNCH_PS5_BUILD), ImVec2(0, act_h))) {
+        save_ps5_ip();
+        save_ps5_usb();
+        save_ps5_console();
+        setup_ps5_start(L.exe_dir, L.source, L.ps5_ip, L.ps5_use_usb ? L.ps5_usb : nullptr, ps5_console_arg());
+        L.wz_page = WZ_BUILD;
+    }
+    ImGui::EndDisabled();
+}
+
+static void wz_page_build(const SetupState &st, float act_h) {
+    wz_heading(WZ_BUILD, st.running ? "Building" : st.finished > 0 ? "Done" : st.finished < 0 ? "The build stopped"
+                                                                                            : "Building");
+    if (st.finished < 0) setup_failed_card(st);
+    if (st.finished > 0) {
+        card_begin(fminf(ImGui::GetContentRegionAvail().x, 960 * L.scale));
+        ImGui::TextColored(col4(LOOK_OK), "%s", menu_text(UI_LAUNCH_PS5_DONE));
+        wz_text(L.ps5_use_usb
+                    ? "Plug the drive into the PS5 and start Mario Kart World: Pit Stop from the home screen."
+                    : "On the PS5: press Cross if it shows \"Transfer complete!\", then start Mario Kart World: Pit Stop "
+                      "again from the home screen.");
+        wz_text("In game, OPTIONS + touchpad opens the Pit Stop settings at any time.");
+        wz_text("To update later: hold L1 + R1 while Pit Stop starts on the PS5 (or just close it, if its FTP server "
+                "runs), then come back here with the new builder.",
+                LOOK_DIM);
+        card_end(LOOK_OK, with_alpha(LOOK_OK, 22));
+    }
+    if (st.running || st.finished) {
+        setup_progress(st);
+        if (st.running && ImGui::Button(menu_text(UI_LAUNCH_CANCEL), ImVec2(0, act_h))) setup_cancel();
+    }
+}
+
+static void ps5_wizard(const SetupState &st, float act_h) {
+    ConsoleState c = console_state();
+    static bool test_page = [] {   // (test) MKW_LAUNCHER_WZ_PAGE=0..3: that page, for a shot
+        const char *e = getenv("MKW_LAUNCHER_WZ_PAGE");
+        if (e && *e >= '0' && *e < '0' + WZ_PAGES) L.wz_page = *e - '0';
+        return true;
+    }();
+    (void)test_page;
+    if (st.running) L.wz_page = WZ_BUILD;   // a build under way is shown, whatever page the player was on
+    ImGui::BeginDisabled(L.picking);
+    switch (L.wz_page) {
+    case WZ_CONNECT: wz_page_connect(c, act_h); break;
+    case WZ_DUMP: wz_page_dump(c, act_h); break;
+    case WZ_REVIEW: wz_page_review(c, act_h); break;
+    default: wz_page_build(st, act_h); break;
+    }
+    // Back and Next, at the end of each page (Build for PS5 is the review page's own button)
+    ImGui::Dummy(ImVec2(0, 10 * L.scale));
+    ImGui::Separator();
+    ImGui::Dummy(ImVec2(0, 4 * L.scale));
+    bool can_next = L.wz_page == WZ_CONNECT ? (L.ps5_use_usb ? L.ps5_usb[0] != 0 : wz_console_ok(c) || L.ps5_ip[0])
+                  : L.wz_page == WZ_DUMP    ? L.source[0] != 0
+                                            : false;
+    if (L.wz_page != WZ_CONNECT) {   // the first page has nothing before it
+        ImGui::BeginDisabled(st.running);
+        if (ImGui::Button("Back##wzback", ImVec2(0, act_h))) L.wz_page = L.wz_page == WZ_BUILD ? WZ_REVIEW : L.wz_page - 1;
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+    }
+    if (L.wz_page < WZ_REVIEW) {
+        ImGui::BeginDisabled(!can_next);
+        if (accent_button("Next##wznext", ImVec2(0, act_h))) {
+            if (L.wz_page == WZ_CONNECT && !L.ps5_use_usb) save_ps5_ip();
+            L.wz_page++;
+        }
+        ImGui::EndDisabled();
+        if (L.wz_page == WZ_CONNECT && !L.ps5_use_usb && L.ps5_ip[0] && !wz_console_ok(c) && !c.checking) {
+            ImGui::SameLine();
+            ImGui::TextColored(col4(LOOK_DIM), "(not checked: you can go on, the build asks the PS5 again)");
+        }
+    }
+    if (L.wz_page == WZ_BUILD && st.finished && !st.running) {
+        ImGui::SameLine();
+        if (ImGui::Button("Start over##wzagain", ImVec2(0, act_h))) L.wz_page = WZ_CONNECT;
+    }
+    ImGui::EndDisabled();
+}
+
+// The files page under its state lines: a setup's failure, progress and steps (the desktop package's start screen).
+static void files_setup_body(const SetupState &st, bool ready, float act_h) {
     if (st.finished < 0) setup_failed_card(st);
     if (st.finished > 0)
         ImGui::TextColored(col4(LOOK_OK), "%s",
@@ -1495,6 +1910,39 @@ static void page_files(float w, float h) {
         ImGui::Dummy(ImVec2(0, 8 * L.scale));
         setup_steps(st, ready, act_h);
     }
+}
+
+// The game files page. Not set up: what the setup needs and its three steps, which is the start screen then. Set up:
+// what is installed, and the steps folded under Set up again. A setup under way or finished shows its steps' progress
+// first, a failed one its reason with Try again above them.
+static void page_files(float w, float h) {
+    const float act_h = item_height();   // the page's buttons: a target easy to hit, as the main page's
+    float bottom = panel_begin("##files", UI_LAUNCH_FILES, w, h);
+    ImGui::BeginChild("##files_body", ImVec2(0, -bottom), ImGuiChildFlags_NavFlattened);
+    bool ready = rt_game_present();
+    SetupState st = setup_state();
+    ImGui::BeginDisabled(L.picking);
+    char state[160];
+    files_state_text(ready, state, sizeof state);
+    state_line(ready && !files_gone(), state);
+    if (const char *gone = ready ? files_gone() : nullptr) {   // where they were, and what brings them back
+        char help[PLAT_PATH_MAX * 2 + 400];
+        snprintf(help, sizeof help, menu_text(UI_LAUNCH_FILES_GONE_HELP), gone);
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + fminf(ImGui::GetContentRegionAvail().x, 620 * L.scale));
+        ImGui::TextWrapped("%s", help);
+        ImGui::PopTextWrapPos();
+    }
+    if (gpu_bad()) gpu_card(fminf(ImGui::GetContentRegionAvail().x, 760 * L.scale));
+    update_card(fminf(ImGui::GetContentRegionAvail().x, 620 * L.scale));   // a folder not set up starts on this page
+    if (L.updated[0]) {
+        char note[300];
+        snprintf(note, sizeof note, menu_text(UI_LAUNCH_UPDATED), L.updated);
+        ImGui::TextColored(col4(LOOK_OK), "%s", note);
+    }
+    if (!cfg_last_save_ok()) ImGui::TextColored(col4(LOOK_BAD), "%s", menu_text(UI_MENU_SAVE_FAILED));
+    ImGui::Dummy(ImVec2(0, 4 * L.scale));
+    if (L.ps5_tools && L.tools) ps5_wizard(st, act_h);   // the PS5 builder package: one question at a time
+    else files_setup_body(st, ready, act_h);
     ImGui::EndDisabled();
     ImGui::EndChild();
     // Not set up: this page is the start screen (decided 06/11/2026), its bottom button quits; set up, it goes back.
@@ -1572,7 +2020,33 @@ static bool confirm_modal(const char *id, char *subject, size_t cap, UiTextId as
     return done;
 }
 
+// A mod's options page (mod_page.cpp), in the Mods panel: the mod's title at the right of the heading, what its
+// plugin draws, Back to the list. MKW_LAUNCHER_MOD_PAGE=<mod> opens it once (tests, shots).
+static bool page_mod_options(float w, float h) {
+    static int test_opened = 0;
+    if (!test_opened) {
+        test_opened = 1;
+        if (const char *t = getenv("MKW_LAUNCHER_MOD_PAGE")) {
+            mods_refresh(L.exe_dir);
+            const char *title = t;
+            for (int i = 0; i < mods_count(); i++)
+                if (!strcmp(mods_at(i)->name, t)) title = mods_at(i)->title;
+            mod_page_open(t, title);
+        }
+    }
+    if (!mod_page_is_open()) return false;
+    float bottom = panel_begin("##mods", UI_LAUNCH_MODS, w, h, mod_page_title());
+    ImGui::BeginChild("##mod_page_body", ImVec2(0, -bottom), ImGuiChildFlags_NavFlattened);
+    mod_page_draw(L.scale);
+    ImGui::EndChild();
+    bool leave = panel_back_row() || (back_pressed() && !ImGui::IsAnyItemActive());
+    ImGui::End();
+    if (leave) mod_page_close();
+    return true;
+}
+
 static void page_mods(float w, float h) {
+    if (page_mod_options(w, h)) return;
     float bottom = panel_begin("##mods", UI_LAUNCH_MODS, w, h);
     ImGui::BeginChild("##mods_body", ImVec2(0, -bottom), ImGuiChildFlags_NavFlattened);
     bool ready = rt_game_present();
@@ -1652,8 +2126,17 @@ static void page_mods(float w, float h) {
         ImGui::PushID(i);   // same labels every row (checkbox title can repeat too): unique IDs per row
         bool on = m->enabled;
         if (ImGui::Checkbox(m->title, &on)) mods_toggle(m->name, on);
-        ImGui::SameLine(ImGui::GetContentRegionAvail().x - ImGui::CalcTextSize(menu_text(UI_MOD_DELETE)).x -
-                        ImGui::GetStyle().FramePadding.x * 2);
+        // Options (a plugin's page: mod_page.cpp) and Delete at the right
+        const ImGuiStyle &rs = ImGui::GetStyle();
+        float del_w = ImGui::CalcTextSize(menu_text(UI_MOD_DELETE)).x + rs.FramePadding.x * 2;
+        float opt_w = m->has_plugin ? ImGui::CalcTextSize(menu_text(UI_MOD_OPTIONS)).x + rs.FramePadding.x * 2 +
+                                          rs.ItemSpacing.x
+                                    : 0;
+        ImGui::SameLine(ImGui::GetContentRegionAvail().x - del_w - opt_w);
+        if (m->has_plugin) {
+            if (ImGui::Button(menu_text(UI_MOD_OPTIONS))) mod_page_open(m->name, m->title);
+            ImGui::SameLine();
+        }
         bool can_delete = !delete_cooldown;
         if (!can_delete) ImGui::BeginDisabled();
         if (ImGui::Button(menu_text(UI_MOD_DELETE)))
@@ -1687,6 +2170,7 @@ static void page_mods(float w, float h) {
         ImGui::PushTextWrapPos(0);
         if (m->warn_graphics) ImGui::TextColored(ImVec4(0.95f, 0.75f, 0.35f, 1), "%s", menu_text(UI_MOD_WARN_GRAPHICS));
         if (m->warn_shaders) ImGui::TextColored(ImVec4(0.95f, 0.75f, 0.35f, 1), "%s", menu_text(UI_MOD_WARN_SHADERS));
+        if (m->has_plugin) ImGui::TextColored(ImVec4(0.95f, 0.75f, 0.35f, 1), "%s", menu_text(UI_MOD_PLUGIN));
         ImGui::PopTextWrapPos();
         ImGui::Separator();
         ImGui::PopID();
@@ -1791,7 +2275,7 @@ static void page_mods(float w, float h) {
             ImGui::TextUnformatted(c->inner);
             ImGui::PopTextWrapPos();
             ImGui::Indent(16.0f);
-            for (int k = 0; k <= c->nmods; k++) {
+            for (int k = 0; k < c->nmods + c->has_original; k++) {
                 const char *name = k < c->nmods ? c->mods[k] : "vanilla";
                 if (k) ImGui::SameLine();
                 bool sel = !strcmp(c->winner, name);
@@ -1915,16 +2399,20 @@ static void page_tools(float w, float h) {
         tools_group(UI_TOOLS_UPDATES);
         UpdateState u = update_state();
         snprintf(text, sizeof text, menu_text(UI_TOOLS_VERSION), rt_port_version);
-        if (u.phase == UPDATE_OFFER || u.phase == UPDATE_FETCHING) snprintf(note, sizeof note, menu_text(UI_LAUNCH_UPDATE_TITLE), u.tag);
-        else snprintf(note, sizeof note, "%s", u.phase == UPDATE_CHECKING ? menu_text(UI_TOOLS_CHECKING) : "");
-        tools_row(text, note);
+        if (u.phase == UPDATE_FAILED) snprintf(note, sizeof note, menu_text(UI_TOOLS_FAILED), u.error);
+        else if (u.phase == UPDATE_CHECKING) snprintf(note, sizeof note, "%s", menu_text(UI_TOOLS_CHECKING));
+        else if (u.phase == UPDATE_CURRENT) snprintf(note, sizeof note, "%s", menu_text(UI_TOOLS_UPDATE_CURRENT));
+        else if (u.tag[0]) snprintf(note, sizeof note, menu_text(UI_LAUNCH_UPDATE_TITLE), u.tag);
+        else note[0] = 0;
+        tools_row(text, note, u.phase == UPDATE_FAILED);
         if (ImGui::Button(menu_text(UI_LAUNCH_WHATS_NEW), ImVec2(0, act_h))) {
             snprintf(note, sizeof note, "https://github.com/%s/releases", repo());
             SDL_OpenURL(note);
         }
         ImGui::SameLine();
-        ImGui::BeginDisabled(u.phase == UPDATE_CHECKING || u.phase == UPDATE_FETCHING);
-        if (ImGui::Button(menu_text(UI_TOOLS_CHECK), ImVec2(0, act_h))) update_check_start(L.exe_dir);
+        bool busy = u.phase == UPDATE_FETCHING || u.phase == UPDATE_READY || u.phase == UPDATE_PREPARING;
+        ImGui::BeginDisabled(u.phase == UPDATE_CHECKING || u.phase == UPDATE_PREPARED || busy);
+        if (ImGui::Button(menu_text(UI_TOOLS_CHECK), ImVec2(0, act_h))) update_check_start(L.exe_dir, true);
         ImGui::EndDisabled();
         char kept[96];
         if (update_previous(L.exe_dir, kept, sizeof kept)) {
@@ -1932,7 +2420,7 @@ static void page_tools(float w, float h) {
             if (undo_why[0]) snprintf(note, sizeof note, menu_text(UI_TOOLS_FAILED), undo_why);
             else snprintf(note, sizeof note, "%s", menu_text(UI_TOOLS_UNDO_NOTE));
             tools_row(text, note, undo_why[0] != 0);
-            ImGui::BeginDisabled(u.phase == UPDATE_FETCHING || setup_state().running);
+            ImGui::BeginDisabled(busy || setup_state().running);
             if (ImGui::Button(menu_text(UI_TOOLS_UNDO), ImVec2(0, act_h)) || undo_test)
                 snprintf(undo_tag, sizeof undo_tag, "%s", kept);   // the dialog opens after the table (below)
             ImGui::EndDisabled();
@@ -1997,7 +2485,15 @@ static bool open_window(void) {
     // Hidden until its first frame is drawn (launcher_run): shown at once, it is black while the first frame is made.
     SDL_WindowFlags f = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_HIDDEN |
                         (background ? SDL_WINDOW_NOT_FOCUSABLE : 0) | (cfg_steam_console() && !L.shot_at ? SDL_WINDOW_FULLSCREEN : 0);
-    L.win = SDL_CreateWindow("Mario Kart World", (int)(1280 * ds), (int)(720 * ds), f);
+    // 1280 x 720 at the display's scale, but never past its usable area (#633: a 4K TV at Windows' 300 % made it
+    // 3840 x 2160 plus the title bar, cut at the screen's edges): at most 90 % of it, still 16:9.
+    int w = (int)(1280 * ds), h = (int)(720 * ds);
+    SDL_Rect usable;
+    if (SDL_GetDisplayUsableBounds(SDL_GetPrimaryDisplay(), &usable) && usable.w > 0 && usable.h > 0) {
+        float fit = SDL_min(0.9f * usable.w / w, 0.9f * usable.h / h);
+        if (fit < 1) w = (int)(w * fit), h = (int)(h * fit);
+    }
+    L.win = SDL_CreateWindow("Mario Kart World", w, h, f);
     if (L.win) app_icon_set(L.win);
     L.ren = L.win ? SDL_CreateRenderer(L.win, nullptr) : nullptr;
     if (!L.ren) {
@@ -2006,7 +2502,8 @@ static bool open_window(void) {
     }
     SDL_SetRenderVSync(L.ren, 1);
     // under 960 x 540 the column and the pages' two panes no longer fit side by side
-    SDL_SetWindowMinimumSize(L.win, (int)(960 * ds), (int)(540 * ds));
+    // (never above the window it opened with: a minimum past the screen would push it out again)
+    SDL_SetWindowMinimumSize(L.win, SDL_min((int)(960 * ds), w), SDL_min((int)(540 * ds), h));
     return true;
 }
 
@@ -2061,14 +2558,17 @@ static int steam_console(void) { return cfg_steam_console(); }
 static int last_run_fatal(void) {
     char p[PLAT_PATH_MAX * 2];
     snprintf(p, sizeof p, "%s/logs/mkw.log", cfg_game_dir());
-    FILE *f = fopen(p, "rb");
+    PlatFile *f = plat_file_open(p);
     if (!f) return 0;
     static char tail[65536];
-    fseek(f, 0, SEEK_END);
-    long n = ftell(f), from = n > (long)sizeof tail - 1 ? n - (long)sizeof tail + 1 : 0;
-    fseek(f, from, SEEK_SET);
-    size_t got = fread(tail, 1, sizeof tail - 1, f);
-    fclose(f);
+    PlatFileId id;
+    int64_t got = 0;
+    if (plat_file_id(f, &id)) {
+        uint64_t from = id.size > sizeof tail - 1 ? id.size - (sizeof tail - 1) : 0;
+        got = plat_file_pread(f, tail, sizeof tail - 1, from);
+    }
+    plat_file_close(f);
+    if (got <= 0) return 0;
     tail[got] = 0;
     return strstr(tail, "FATAL") != nullptr || strstr(tail, "fatal signal") != nullptr;
 }
@@ -2179,7 +2679,7 @@ extern "C" int launcher_run(void) {
         // update (asking for "copy" here would copy the whole RomFS over a linked one)
         setup_start(L.exe_dir, cfg_game_dir(), nullptr, -1);
     } else if (!L.shot_at || getenv("MKW_UPDATE_AS")) {
-        update_check_start(L.exe_dir);
+        update_check_start(L.exe_dir, false);
     }
     if (!L.shot_at || getenv("MKW_LAUNCHER_LASTRUN")) lastrun_start(L.exe_dir, cfg_game_dir());
     // MKW_LAUNCHER_FIND=1 (test): the search in a shot too, as at a plain start
@@ -2226,7 +2726,10 @@ extern "C" int launcher_run(void) {
                 continue;
             }
             if (e.type == SDL_EVENT_QUIT) L.result = LAUNCHER_QUIT;
-            if (e.type == SDL_EVENT_GAMEPAD_ADDED || e.type == SDL_EVENT_GAMEPAD_REMOVED) pads_refresh();
+            if (e.type == SDL_EVENT_GAMEPAD_ADDED || e.type == SDL_EVENT_GAMEPAD_REMOVED) {
+                pads_refresh();   // the main page's own list
+                input_hotplug();   // the settings' list (input.c) follows the same event, when it is running
+            }
             if (e.type == SDL_EVENT_JOYSTICK_ADDED && !SDL_IsGamepad(e.jdevice.which)) input_wheel_map();
             if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_F11 && !e.key.repeat)
                 SDL_SetWindowFullscreen(L.win, !(SDL_GetWindowFlags(L.win) & SDL_WINDOW_FULLSCREEN));

@@ -20,6 +20,7 @@
 #include "cfg.h"
 #include "hangwatch.h"
 #include "host.h"
+#include "prof.h"
 #include "nvn_api.h"
 #include "vk.h"
 #include "vk_sync_ts.h"
@@ -103,7 +104,7 @@ typedef struct {
     VkCommandBufferSubmitInfo cbi[2 + VK_SPLIT_EXTRA];
     VkSemaphoreSubmitInfo wait, sig[2];
     VkSubmitInfo2 si;
-    uint64_t fence, order_sig;
+    uint64_t fence, order_sig, at;   // at: when it was deferred (kern_now_ns), for the wait the perf line gives
 } PendPart;
 #define PEND_CAP 32
 static PendPart parts[PEND_CAP];   // queue lock
@@ -113,7 +114,8 @@ static PlatCond pend_cv = PLAT_COND_INIT;
 static PlatThread *submit_thread;
 static int submit_on = -1;
 static _Thread_local int in_flush, is_submitter;
-static uint64_t pend_by_thread, pend_by_other, pend_ns;   // queue lock: parts sent by each, time in vkQueueSubmit2
+static uint64_t pend_by_thread, pend_by_other, pend_ns, pend_wait_ns;   // queue lock: parts sent by each, time in
+                                                                         // vkQueueSubmit2, from deferral to it
 
 // What the submission side is doing, for the line a fence wait that reaches its limit logs (stall_log, #138): since
 // when a vkQueueSubmit2 has been running, and the completion thread waiting for the GPU or running a callback (which
@@ -144,6 +146,7 @@ void vk_sync_parts_flush(void) {
         PendPart *p = &parts[pend_head];
         uint64_t t0 = kern_now_ns();
         const char *prev = hang_mark_val("parts flush: vkQueueSubmit2", p->fence);
+        pend_wait_ns += t0 - p->at;
         VkResult r = queue_submit(q, &p->si);
         hang_mark(prev);
         if (r == VK_SUCCESS && p->order_sig) vk_sparse_order_submitted(p->order_sig);
@@ -170,11 +173,16 @@ static void submit_main(void *arg) {
     }
 }
 
+PlatThread *vk_sync_submit_thread(void) { return __atomic_load_n(&submit_thread, __ATOMIC_ACQUIRE); }
+
 // Queue lock held, the part's order taken: parts[] gets it, or the queue now when it is full.
 static void part_defer(const VkSubmitInfo2 *si, const VkCommandBufferSubmitInfo *cbi, int ncbi,
                        const VkSemaphoreSubmitInfo *sig, uint64_t fence, uint64_t order_sig) {
-    if (!submit_thread && !(submit_thread = plat_thread_new(submit_main, NULL, "vk submit")))
-        rt_fatal("vk: cannot start the submit thread");
+    if (!submit_thread) {
+        PlatThread *t = plat_thread_new(submit_main, NULL, "vk submit");
+        if (!t) rt_fatal("vk: cannot start the submit thread");
+        __atomic_store_n(&submit_thread, t, __ATOMIC_RELEASE);
+    }
     if (pend_n == PEND_CAP) vk_sync_parts_flush();
     PendPart *p = &parts[(pend_head + pend_n) % PEND_CAP];
     memcpy(p->cbi, cbi, sizeof *cbi * (size_t)ncbi);
@@ -185,6 +193,7 @@ static void part_defer(const VkSubmitInfo2 *si, const VkCommandBufferSubmitInfo 
     p->si.pSignalSemaphoreInfos = p->sig;
     p->fence = fence;
     p->order_sig = order_sig;
+    p->at = kern_now_ns();
     __atomic_store_n(&pend_n, pend_n + 1, __ATOMIC_RELEASE);
     plat_mutex_lock(&pend_mx);
     plat_cond_signal(&pend_cv);
@@ -313,12 +322,21 @@ static void completion_main(void *arg) {
             hang_mark("completion: running a side effect (slot_reap takes sp_lock)");
             __atomic_store_n(&comp_cb_fn, p.fn, __ATOMIC_RELAXED);
             __atomic_store_n(&comp_cb_since, (int64_t)kern_now_ns(), __ATOMIC_RELAXED);
-            if (vk_tl_on() > 0) {
-                uint64_t t0 = kern_now_ns();
-                p.fn(p.arg);
-                cb_note(p.fn, kern_now_ns() - t0);
-            } else {
-                p.fn(p.arg);
+            uint64_t cb0 = kern_now_ns();
+            p.fn(p.arg);
+            uint64_t cb_ns = kern_now_ns() - cb0;
+            if (vk_tl_on() > 0) cb_note(p.fn, cb_ns);
+            // MKW_TRACE=perf: a side effect of 2 ms or more runs before the fence's waiters are released (below), so
+            // the game's nvnSyncWait waits for it too: the stall trace of 28/11/2026 had this thread 45 ms in side
+            // effects through a 79 ms frame
+            if ((rt_trace & RT_TRACE_PERF) && cb_ns >= 2000000) {
+                static volatile int32_t n_slow;
+                if (plat_inc32(&n_slow) <= 200) {
+                    char d[160];
+                    prof_pc_describe((uint64_t)(uintptr_t)p.fn, d, sizeof d);
+                    rt_log("vk: completion side effect %s took %.1f ms (fence %llu, %d more queued)", d, cb_ns / 1e6,
+                           (unsigned long long)p.fence, qn);
+                }
             }
             hang_mark(NULL);
             __atomic_store_n(&comp_cb_since, 0, __ATOMIC_RELAXED);
@@ -478,9 +496,10 @@ static void ss_log(void) {
         vk_queue_lock();
         if (pend_by_thread || pend_by_other)
             rt_log("perf: parts sent by the submit thread %llu, by others taking the queue lock %llu, vkQueueSubmit2 "
-                   "%.1f ms per s (MKW_SUBMIT_THREAD)", (unsigned long long)pend_by_thread,
-                   (unsigned long long)pend_by_other, pend_ns * 1e3 / (double)span);
-        pend_by_thread = pend_by_other = pend_ns = 0;
+                   "%.1f ms per s, %.1f us a part from its deferral to it (MKW_SUBMIT_THREAD)",
+                   (unsigned long long)pend_by_thread, (unsigned long long)pend_by_other, pend_ns * 1e3 / (double)span,
+                   pend_wait_ns / 1e3 / (double)(pend_by_thread + pend_by_other));
+        pend_by_thread = pend_by_other = pend_ns = pend_wait_ns = 0;
         vk_queue_unlock();
         if (plat_lock_report(0, buf, sizeof buf)) rt_log("perf: lock waits since the last line (MKW_LOCK_PROF):%s", buf);
         if (plat_lock_report(1, buf, sizeof buf))

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pytest
 import os
 import struct
 import sys
@@ -97,9 +98,12 @@ def test_elf64_symbol_and_ar_readers(tmp_path: Path) -> None:
     assert "ps5_localeconv" in syms
 
 
-def test_copy_to_usb_updates_in_place(tmp_path: Path, capsys) -> None:
+def test_copy_to_usb_updates_in_place(tmp_path: Path, capsys, monkeypatch) -> None:
     """--usb writes DRIVE/homebrew/PPSA99193 (where ShadowMountPlus looks), copies only what changed, removes another
     build's leftovers in exefs/ and spirv/, and keeps the player's mkw.ini and saves on the drive."""
+    # The drive is a temporary folder: on Windows that is NTFS, which copy_to_usb rightly refuses (the PS5 reads exFAT
+    # and FAT32); its filesystem check is not what this tests.
+    monkeypatch.setattr(prepare_ps5, "drive_filesystem", lambda drive: "exFAT")
     stage, drive = tmp_path / "stage", tmp_path / "drive"
     for rel, data in {"eboot.bin": "e1", "exefs/main": "m", "spirv/a.spv": "s"}.items():
         (stage / rel).parent.mkdir(parents=True, exist_ok=True)
@@ -178,3 +182,61 @@ def test_nup_writer_keeps_only_what_is_asked(tmp_path: Path) -> None:
     assert nup_writer.write_nup(src, out, keep=lambda n: n.endswith((".spv", ".res.json"))) == 3
     with nup_reader.NupReader(out) as r:
         assert sorted(r.romfs) == ["a.cs.spv", "a.res.json", "a.spv"]
+
+
+def test_content_version() -> None:
+    # every release before 0.2.1 shipped 01.000.000: each new one must compare higher, as ProsperoStore compares them
+    assert release_ps5.content_version("0.2.1") == "01.002.001"
+    assert release_ps5.content_version("0.10.0") == "01.010.000"
+    assert release_ps5.content_version("1.0.0") == "02.000.000"
+    assert release_ps5.content_version("0.2.1-rc1") == "01.002.001"
+    assert "01.000.000" < release_ps5.content_version("0.2.1") < release_ps5.content_version("0.10.0")
+    for bad in ("0.2", "ps5-0.2.1", "0.2.1000"):
+        with pytest.raises(ValueError):
+            release_ps5.content_version(bad)
+
+
+def test_game_staged_where_the_title_looks(tmp_path: Path) -> None:
+    """The game goes to the title folder or its updates/<version>/ (ps5_recv.c ps5_game_dir), never the dump's own
+    path (base/, updates.old/917504: "missing exefs/main" on the console, 23/11/2026); copies an earlier build staged
+    elsewhere go, so they are not sent or copied to a drive again, and the title's other files stay."""
+    assert prepare_ps5.title_game_rel(tmp_path / "dump/base/exefs") == Path()
+    assert prepare_ps5.title_game_rel(tmp_path / "dump/exefs") == Path()
+    assert prepare_ps5.title_game_rel(tmp_path / "dump/base/Updates/917504/exefs") == Path("updates/917504")
+    out = tmp_path / "PPSA99193"
+    for rel in ("updates.old/917504", "base", "updates/917504", ""):
+        (out / rel / "exefs").mkdir(parents=True)
+        (out / rel / "exefs/main").write_bytes(b"m")
+        (out / rel / "romfs.nup").write_bytes(b"n")
+    (out / "spirv/exefs").mkdir(parents=True)
+    (out / "eboot.bin").write_bytes(b"e")
+    prepare_ps5.drop_other_games(out, out / "updates/917504")
+    assert sorted(p.relative_to(out).as_posix() for p in out.rglob("*") if p.is_file()) == [
+        "eboot.bin", "updates/917504/exefs/main", "updates/917504/romfs.nup"]
+    assert (out / "spirv/exefs").is_dir()
+    prepare_ps5.drop_other_games(out, out)
+    assert sorted(p.relative_to(out).as_posix() for p in out.rglob("*") if p.is_file()) == ["eboot.bin"]
+
+
+def test_info_lines_say_first_install_or_upgrade(tmp_path: Path) -> None:
+    """What the launcher shows before a build: the dump's version and the ones not built, what the PS5 holds and
+    whether this is a first install or an upgrade (prepare_ps5.py 'info' lines)."""
+    v180 = next(v for v in prepare_ps5.VERSIONS if v.name == "1.8.0")
+    v100 = next(v for v in prepare_ps5.VERSIONS if v.name == "1.0.0")
+    assert prepare_ps5.dump_line(tmp_path / "d.nup", tmp_path / "d.nup", v180, True) == (
+        f"Your dump: Mario Kart World 1.8.0 (build id {v180.main_build_id}) from the .nup file {tmp_path / 'd.nup'}")
+    assert "no answer yet" in prepare_ps5.console_line(None, v180, "192.168.1.5")
+    up = {"has_game_code": 1, "port_version": "ps5-0.2.1", "games": [{"dir": "updates/917504",
+                                                                        "build_id": v180.main_build_id}]}
+    line = prepare_ps5.console_line(up, v180, "h")
+    assert line.startswith("Upgrade: the PS5 runs Pit Stop ps5-0.2.1 and holds Mario Kart World 1.8.0 in updates/917504")
+    other = prepare_ps5.console_line(up, v100, "h")
+    assert other.startswith("The PS5 runs Pit Stop ps5-0.2.1") and "This build is 1.0.0, so its game files are sent" in other
+    fresh = prepare_ps5.console_line({"has_game_code": 0, "games": []}, v100, "h")
+    assert fresh.startswith("First install: the PS5 runs the Pit Stop placeholder")
+    old = prepare_ps5.console_line({"has_game_code": 0, "game_files_ready": 1}, v100, "h")   # no "games": older title
+    assert old.startswith("Upgrade: the PS5 runs the Pit Stop placeholder with its game files in place")
+    assert prepare_ps5.plan_line(44, 23 << 30, 0, 0, "the PS5") == "First install: 44 files, 23.0 GB, go to the PS5"
+    assert prepare_ps5.plan_line(3, 230 << 20, 41, 23 << 30, "the PS5") == (
+        "Upgrade: 3 of 44 files changed, 230 MB to send; 23.0 GB on the PS5 stay")
+    assert prepare_ps5.plan_line(0, 0, 44, 1, "E:\\") == "Nothing changed: all 44 files on E:\\ are up to date"

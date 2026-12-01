@@ -4,21 +4,40 @@ the tool processes tied to this one, and the memory that sizes the parallel jobs
 Why apart: prepare.py holds the steps; this is what they run with. Not run on its own.
 """
 
+import faulthandler
 import json
 import os
+import platform
+import re
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/build"))
 import build  # (mem_total_gb, windows_memory_gb)
 
+DARWIN = sys.platform == "darwin"
+
+
+# Seconds without an event before logs/setup.log gets every thread's Python stack (prepare.py sets it once the log is
+# open): restarted at each event, so only a setup that stopped moving dumps. A fixed two-minute repeat wrote ~1 000
+# lines of stacks into a healthy 12-minute setup (0.1.14's release check), which read like an error.
+STALL_S = 0
+
 
 def emit(*words: object) -> None:
-    """One event for the start screen (stdout) and the same line for logs/setup.log (stderr)."""
-    print(*words, flush=True)
+    """One event for the start screen (stdout) and the same line for logs/setup.log (stderr). A start screen that is
+    gone (the player closed the game while an update was set up beside it, prepare.py --next) does not stop the setup:
+    its events go on to the log alone, and the next start resumes from the state."""
+    try:
+        print(*words, flush=True)
+    except OSError:  # BrokenPipeError on Linux, EINVAL on Windows
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
     print(*words, file=sys.stderr)
+    if STALL_S:
+        faulthandler.dump_traceback_later(STALL_S, repeat=True, file=sys.stderr)
 
 
 class Failed(Exception):
@@ -42,6 +61,10 @@ def package_dir(game: Path) -> Path:
 
 def default_cc(game: Path, target: str) -> list[str]:
     zig = package_dir(game) / "zig" / ("zig.exe" if os.name == "nt" else "zig")
+    if not zig.is_file() and DARWIN:
+        dev_zig = Path(__file__).resolve().parents[2] / "build/macos-cache/zig-universal/zig"
+        if dev_zig.is_file():
+            zig = dev_zig
     if zig.is_file():
         # zig finds its lib/ from the path it reads as its own executable (/proc/self/exe); when that path is not the
         # package's (a launcher or sandbox that copies or wraps the binary) every zig cc fails with "unable to find zig
@@ -51,7 +74,13 @@ def default_cc(game: Path, target: str) -> list[str]:
             raise Failed(f"{lib} is incomplete: extract the release again")
         os.environ["ZIG_LIB_DIR"] = str(lib)
         use_own_zig_cache(game)
-        return [str(zig), "cc", "-target", "x86_64-windows-gnu" if target == "windows" else f"{build.ARCH}-linux-gnu"]
+        if target == "windows":
+            triple = "x86_64-windows-gnu"
+        elif DARWIN and target == "linux":
+            triple = "x86_64-linux-gnu"
+        else:
+            triple = f"{build.ARCH}-linux-gnu"
+        return [str(zig), "cc", "-target", triple]
     return ["clang"]
 
 
@@ -97,7 +126,13 @@ def crt_link(game: Path, cc: list[str], lib: Path, out: Path, obj: Path, inputs:
 
 
 def default_glslc(game: Path) -> str:
-    base = package_dir(game) / "glslc"
+    pkg = package_dir(game)
+    if DARWIN:
+        arch = "arm64" if platform.machine().lower() in ("arm64", "aarch64") else "x86_64"
+        arch_exe = pkg / "arch" / arch / "glslc/bin/glslc"
+        if arch_exe.is_file():
+            return str(arch_exe)
+    base = pkg / "glslc"
     exe = base / ("glslc.exe" if os.name == "nt" else "bin/glslc")
     return str(exe) if exe.is_file() else "glslc"
 
@@ -107,8 +142,34 @@ def tool_env(glslc: str) -> dict[str, str]:
     env = dict(os.environ)
     lib = Path(glslc).parent.parent / "lib"
     if os.name != "nt" and lib.is_dir():
-        env["LD_LIBRARY_PATH"] = f"{lib}:{env['LD_LIBRARY_PATH']}" if env.get("LD_LIBRARY_PATH") else str(lib)
+        var = "DYLD_LIBRARY_PATH" if DARWIN else "LD_LIBRARY_PATH"
+        env[var] = f"{lib}:{env[var]}" if env.get(var) else str(lib)
     return env
+
+
+def hold_lock(game: Path) -> object:
+    """<game>/setup.lock held until this process ends; a second setup of the folder waits for the first. Why: an update
+    set up in the background (prepare.py --next) may still run, its start screen closed, when the next start resumes
+    it or the player sets up again; two at once wrote the same setup-work. Returns the open file (keep it)."""
+    f = open(game / "setup.lock", "a+b")  # noqa: SIM115
+    waited = False
+    while True:
+        try:
+            if os.name == "nt":
+                import msvcrt  # noqa: PLC0415
+
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl  # noqa: PLC0415
+
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return f
+        except OSError:
+            if not waited:
+                print("setup: another setup of this folder is running: waiting for it", file=sys.stderr)
+                waited = True
+            time.sleep(2)
 
 
 def own_children() -> None:
@@ -141,15 +202,59 @@ def own_children() -> None:
     lim = Limits()
     ctypes.c_uint32.from_buffer(lim.basic, 16).value = 0x2000  # LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
     k32.SetInformationJobObject(wintypes.HANDLE(job), 9, ctypes.byref(lim), ctypes.sizeof(lim))
-    k32.AssignProcessToJobObject(wintypes.HANDLE(job), wintypes.HANDLE(k32.GetCurrentProcess()))
+    if k32.AssignProcessToJobObject(wintypes.HANDLE(job), wintypes.HANDLE(k32.GetCurrentProcess())):
+        global _JOB
+        _JOB = job
+
+
+_JOB = None  # own_children's job on Windows: children_cpu reads its accounting
+
+
+def children_cpu() -> float:
+    """CPU seconds of the finished tools so far: os.times' children on POSIX. On Windows those are 0, so the job's
+    total (every process it ever held, ended ones included) minus this process's own; 0 without the job."""
+    if os.name != "nt":
+        t = os.times()
+        return t.children_user + t.children_system
+    if _JOB is None:
+        return 0.0
+    import ctypes
+    from ctypes import wintypes
+
+    class Basic(ctypes.Structure):  # JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, times in 100 ns
+        _fields_ = [("user", ctypes.c_int64), ("kernel", ctypes.c_int64), ("period_user", ctypes.c_int64),
+                    ("period_kernel", ctypes.c_int64), ("faults", wintypes.DWORD), ("total", wintypes.DWORD),
+                    ("active", wintypes.DWORD), ("terminated", wintypes.DWORD)]  # fmt: skip
+
+    info = Basic()
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    if not k32.QueryInformationJobObject(wintypes.HANDLE(_JOB), 1, ctypes.byref(info), ctypes.sizeof(info), None):
+        return 0.0
+    own = os.times()
+    return max(0.0, (info.user + info.kernel) / 1e7 - own.user - own.system)
 
 
 def mem_available_gb() -> float:
-    """Memory free for new work now (MemAvailable on Linux, ullAvailPhys on Windows); 8 when unknown."""
+    """Memory free for new work now (MemAvailable on Linux, vm_stat on macOS, ullAvailPhys on Windows); 8 when unknown."""
     if os.name == "nt":
         try:
             return build.windows_memory_gb()[1]
         except OSError:
+            return 8.0
+    if DARWIN:
+        try:
+            out = subprocess.check_output(["vm_stat"], text=True)
+            m_page = re.search(r"page size of (\d+) bytes", out)
+            page_sz = int(m_page.group(1)) if m_page else 16384
+            pages = 0
+            for key in ("Pages free", "Pages inactive", "Pages speculative", "Pages purgeable"):
+                m = re.search(rf"^{key}:\s+(\d+)\.", out, re.M)
+                if m:
+                    pages += int(m.group(1))
+            if pages:
+                return pages * page_sz / 2**30
+            return build.mem_total_gb() * 0.6
+        except (OSError, ValueError):
             return 8.0
     try:
         with open("/proc/meminfo") as f:
@@ -161,11 +266,11 @@ def mem_available_gb() -> float:
     return 8.0
 
 
-def shader_jobs() -> int:
+def shader_jobs(share: float = 1.0) -> int:
     """Every core, as far as memory goes: a worker and its glslc take ~0.25 GB (four took 1.0 GB, 06/11/2026) and up
     to 0.75 GB on the largest programs (translate.py). Half the cores, as before, left 8 of 12 idle: 40 min."""
     cores = min(os.cpu_count() or 1, 61) if os.name == "nt" else os.cpu_count() or 1  # Windows' pool limit (#222)
-    return max(1, min(cores, int(mem_available_gb() / 0.75)))
+    return max(1, min(cores, int(mem_available_gb() * share / 0.75)))
 
 
 def mem_gb() -> float:
@@ -175,23 +280,28 @@ def mem_gb() -> float:
         return 8.0
 
 
-def run(cmd: list[str], env: dict[str, str] | None = None, progress_prefix: str = "") -> None:
+def run(
+    cmd: list[str],
+    env: dict[str, str] | None = None,
+    progress_prefix: str = "",
+    on_progress: Callable[[str], None] | None = None,
+) -> None:
     """A tool's run; its 'progress n total' lines (translate.py) pass through, the rest goes to stderr, and at its end
     "time: tool <name> <wall> s, cpu <s> s": a step's line alone did not say which of its tools took the time (the
-    shaders step is spec, extract, translate and pipeline_pairs). The CPU time of the children is 0 on Windows
-    (os.times)."""
-    t0, c0 = time.monotonic(), os.times()
+    shaders step is spec, extract, translate and pipeline_pairs); its CPU is that of every tool that ended meanwhile,
+    a step run beside included (children_cpu). on_progress takes the progress lines instead of the start screen (a step run beside, beside.py)."""
+    t0, c0 = time.monotonic(), children_cpu()
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", env=env)
     tail = []
     for line in p.stdout:
         if progress_prefix and line.startswith(progress_prefix):
-            emit(line.strip())
+            (on_progress or emit)(line.strip())
         else:
             sys.stderr.write(line)
             tail = (tail + [line.strip()])[-5:]
-    rc, c1 = p.wait(), os.times()
+    rc = p.wait()
     name = Path(cmd[1] if len(cmd) > 1 else cmd[0]).name
-    cpu = c1.children_user + c1.children_system - c0.children_user - c0.children_system
+    cpu = children_cpu() - c0
     print(f"time: tool {name} {time.monotonic() - t0:.1f} s, cpu {cpu:.1f} s", file=sys.stderr)
     if rc:
         raise Failed(f"{name} failed: {' / '.join(tail)}")

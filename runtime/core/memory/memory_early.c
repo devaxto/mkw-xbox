@@ -175,6 +175,27 @@ void mem_copy_out(void *dst, uint64_t a, uint64_t n) {
     }
 }
 
+// The same copy for a caller that must not wait (vk_usnap_take on the game's thread inside the submit, or on the
+// replay's when it lets a held submission go): a watched page that cannot be read through its protection is not read
+// the plain way, whose fault would wait for the page's GPU writer, which can be the very submission being taken (the
+// suspected cause of a hang with the held take, ucmp 21/11/2026; with this, none in uats-1/2). 0 when such a page was
+// left out.
+int mem_copy_out_try(void *dst, uint64_t a, uint64_t n) {
+    if (mem_early_on() <= 0 || !watched(a, n)) {
+        memcpy(dst, (const void *)(uintptr_t)a, n);
+        return 1;
+    }
+    for (uint64_t x = a, y; x < a + n; x = y) {
+        int w = __atomic_load_n(&trapped[x / PAGE], __ATOMIC_RELAXED) == 2;
+        for (y = (x & ~(PAGE - 1)) + PAGE; y < a + n && (__atomic_load_n(&trapped[y / PAGE], __ATOMIC_RELAXED) == 2) == w; y += PAGE) {}
+        if (y > a + n) y = a + n;
+        uint8_t *d = (uint8_t *)dst + (x - a);
+        if (!w) memcpy(d, (const void *)(uintptr_t)x, y - x);
+        else if (!plat_mem_peek(d, x, y - x)) return 0;
+    }
+    return 1;
+}
+
 void mem_early_set_done(uint64_t (*done)(void), int (*wait)(uint64_t, uint64_t), uint64_t (*queued)(void),
                         int (*issued_wait)(uint64_t, uint64_t)) {
     mem_fence_done = done, fence_wait = wait, mem_fence_queued = queued, fence_issued_wait = issued_wait;
@@ -224,6 +245,7 @@ void mem_early_wait(uint64_t fence) {
     }
     __atomic_add_fetch(&waits, 1, __ATOMIC_RELAXED);
     __atomic_add_fetch(&wait_ns, (int64_t)ns, __ATOMIC_RELAXED);
+    perf_ledger(PERF_LG_EARLY, ns);
     plat_mutex_lock(&wread_lock);   // after a wait of milliseconds: the lock costs nothing beside it
     int j = 0;
     while (j < WREAD_N && wread[j].n && wread[j].pc != wq.pc) j++;
@@ -402,6 +424,7 @@ void mem_early_watch(uint64_t a, uint64_t n, uint64_t fence, int kind) {
         uint8_t t = trapped[p / PAGE];
         if (t == 1) continue;   // the GPU's bytes of an earlier fence are still pending: a read trap already
         if (t == 3) mem_base_fill_locked(p), t = 0;   // a base's page: its bytes go to the base, then it is watched
+        if (t == 4) mem_spill_fill_locked(p, 2), t = 0;   // a spilled page: back from the file, then it is watched
         // With waits, only pages the GPU has written in earlier frames (a frame repeats the last one): a bound storage
         // buffer the shader only reads costs a fault per touch, by the game and by the shadow sync (ews1: ~270 a frame).
         if (wait_mode && !c->gpu_wrote[idx]) continue;
@@ -703,7 +726,18 @@ static void sibling_emu_init(void) {
     const char *max = cfg_get("MKW_EARLY_SIBLING_MAX"), *max_b = cfg_get("MKW_EARLY_SIBLING_MAX_B");
     if (max && *max) emu_max = atoi(max);
     if (max_b && *max_b) emu_max_b = atoi(max_b);
-    int ok = plat_code_init();
+    // A few tries: without the emulation every sibling-page read waits for the GPU, the whole session (fault_guard.c
+    // pread_all). Each failure says which step and errno.
+    int ok = 0, tries = 0;
+    while (!ok && tries++ < 5) {
+        ok = plat_code_init();
+        if (!ok) {
+            int err;
+            const char *why = plat_code_why(&err);
+            rt_log("mem: sibling-page reads: code-read check try %d failed at %s (errno %d)", tries, why, err);
+            if (tries < 5) plat_sleep_ms(2);
+        }
+    }
     rt_log("mem: sibling-page reads emulated%s (MKW_EARLY_SIBLING_EMU): the code-read check %s", sib_emu == 2 ? " in the B blocks" : "",
            ok ? "passed" : "failed, so they wait as before");
     if (!ok) sib_emu = 0;

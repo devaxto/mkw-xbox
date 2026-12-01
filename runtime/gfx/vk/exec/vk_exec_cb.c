@@ -10,10 +10,12 @@
 #include <string.h>
 
 #include "cfg.h"
+#include "hangwatch.h"
 #include "host.h"
 #include "nvn_api.h"
 #include "nvn_hmap.h"
 #include "tex.h"
+#include "vk_temporal.h"
 #include "vk.h"
 #include "vk_draw_internal.h"
 #include "vk_exec.h"
@@ -30,11 +32,13 @@ static void *grow(void *p, int *cap, size_t elem) {
 
 // ---- resources of one command buffer, freed by its completion callback
 
-typedef struct { VkBuffer buf; VmaAllocation alloc; uint8_t *map; uint64_t size, used; } Chunk;
-typedef struct { uint64_t addr, size; } Range;
+typedef struct { VkBuffer buf; VmaAllocation alloc; uint8_t *map; uint64_t size, used; VkDeviceAddress addr; } Chunk;
+typedef struct { uint64_t addr, size; int own; } Range;   // own: reported at the fence here (vk_exec_written.c)
 struct CbRes {
     Chunk *chunks;
     int nchunks, cchunks;
+    Chunk *db_chunks;
+    int ndb, cdb;
     VkDescriptorPool *pools;
     int npools, cpools;
     Range *written;
@@ -51,7 +55,8 @@ struct CbRes {
 static PlatMutex spare_lock = PLAT_MUTEX_INIT;
 static VkDescriptorPool spare_pool[SPARE_POOLS];
 static Chunk spare_chunk[SPARE_CHUNKS];
-static int nspare_pool, nspare_chunk;
+static Chunk spare_db[SPARE_CHUNKS];
+static int nspare_pool, nspare_chunk, nspare_db;
 static int cb_live_pools, cb_live_chunks;
 
 void vk_exec_cb_dpool_stats(int *live_pools, int *spare_pools, int *live_chunks, int *spare_chunks) {
@@ -61,10 +66,25 @@ void vk_exec_cb_dpool_stats(int *live_pools, int *spare_pools, int *live_chunks,
     if (spare_chunks) *spare_chunks = __atomic_load_n(&nspare_chunk, __ATOMIC_RELAXED);
 }
 
+static void written_one(void *ctx, int i) {
+    const CbRes *r = ctx;
+    if (r->written[i].own) vk_gpu_written(r->written[i].addr, r->written[i].size);
+}
+
 static void cb_done(void *arg) {   // completion thread
     CbRes *r = arg;
     VkCtx *c = vk_ctx();
-    for (int i = 0; i < r->nwritten; i++) vk_gpu_written(r->written[i].addr, r->written[i].size);
+    // MKW_WB_PAR: a callback with enough bytes to compare shares its ranges out (vk_wb_par.c)
+    uint64_t wbytes = 0;
+    int nown = 0;
+    for (int i = 0; i < r->nwritten; i++)
+        if (r->written[i].own) wbytes += r->written[i].size, nown++;
+    const char *hm = hang_mark("cb_done: write-backs");   // MKW_STALL_TRACE (hangwatch.c)
+    if (nown >= 4 && wbytes >= (256u << 10)) vk_wb_par(r->nwritten, written_one, r);
+    else
+        for (int i = 0; i < r->nwritten; i++)
+            if (r->written[i].own) vk_gpu_written(r->written[i].addr, r->written[i].size);
+    hang_mark("cb_done: pools and chunks");
     for (int i = 0; i < r->npools; i++) {
         vkResetDescriptorPool(c->device, r->pools[i], 0);
         plat_mutex_lock(&spare_lock);
@@ -80,7 +100,15 @@ static void cb_done(void *arg) {   // completion thread
         plat_mutex_unlock(&spare_lock);
         if (!kept) vmaDestroyBuffer(c->vma, r->chunks[i].buf, r->chunks[i].alloc), __atomic_sub_fetch(&cb_live_chunks, 1, __ATOMIC_RELAXED);
     }
-    free(r->written), free(r->wslot), free(r->pools), free(r->chunks), free(r);
+    for (int i = 0; i < r->ndb; i++) {
+        plat_mutex_lock(&spare_lock);
+        int kept = r->db_chunks[i].size == CHUNK_BYTES && nspare_db < SPARE_CHUNKS;
+        if (kept) spare_db[nspare_db++] = r->db_chunks[i];
+        plat_mutex_unlock(&spare_lock);
+        if (!kept) vmaDestroyBuffer(c->vma, r->db_chunks[i].buf, r->db_chunks[i].alloc);
+    }
+    free(r->written), free(r->wslot), free(r->pools), free(r->chunks), free(r->db_chunks), free(r);
+    hang_mark(hm);
 }
 
 CbRes *cb_res_new(VkExec *ex) {
@@ -117,7 +145,8 @@ uint8_t *scratch(VkExec *ex, uint64_t size, VkBuffer *buf, VkDeviceSize *off) {
         VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = n,
                                  .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                                           VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
-                                          VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+                                          VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                                          (vk_ctx()->use_desc_buf ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0)};
         VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
                                       .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT};
         VmaAllocationInfo info;
@@ -188,9 +217,18 @@ void note_written(VkExec *ex, uint64_t addr, uint64_t size) {
         memset(r->wslot, 0xff, sizeof *r->wslot * 2 * (size_t)r->cwritten);
         for (int i = 0; i < r->nwritten; i++) wslot_put(r, i);
     }
-    r->written[r->nwritten++] = (Range){addr, size};
+    int own = vk_exec_wshare_owner(ex->fence, addr, size);   // kept either way: the lookup above skips it next time
+    r->written[r->nwritten++] = (Range){addr, size, own};
     wslot_put(r, r->nwritten - 1);
-    vk_mem_gpu_pending(addr, size);
+    if (own) vk_mem_gpu_pending(addr, size);
+}
+
+void vk_exec_written_share(VkExec *ex) {
+    vk_exec_wshare_set(ex->fence);
+    CbRes *cur = vk_rt.cb_cur;
+    if (cur && vk_rt.cb_cur_fence == ex->fence)   // what this thread noted of the submission before its chunks
+        for (int i = 0; i < cur->nwritten; i++)
+            if (cur->written[i].own) vk_exec_wshare_owner(ex->fence, cur->written[i].addr, cur->written[i].size);
 }
 
 VkDescriptorSet alloc_set(VkExec *ex, VkDescriptorSetLayout layout) {
@@ -256,8 +294,71 @@ void vk_exec_cb_shutdown(void) {
     VkCtx *c = vk_ctx();
     for (int i = 0; i < nspare_pool; i++) vkDestroyDescriptorPool(c->device, spare_pool[i], NULL), __atomic_sub_fetch(&cb_live_pools, 1, __ATOMIC_RELAXED);
     for (int i = 0; i < nspare_chunk; i++) vmaDestroyBuffer(c->vma, spare_chunk[i].buf, spare_chunk[i].alloc), __atomic_sub_fetch(&cb_live_chunks, 1, __ATOMIC_RELAXED);
-    nspare_pool = nspare_chunk = 0;
+    for (int i = 0; i < nspare_db; i++) vmaDestroyBuffer(c->vma, spare_db[i].buf, spare_db[i].alloc);
+    nspare_pool = nspare_chunk = nspare_db = 0;
 }
+
+#ifdef VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME
+uint8_t *db_alloc(VkExec *ex, VkDeviceSize size, VkDeviceSize *off) {
+    VkCtx *vc = vk_ctx();
+    CbRes *r = cb_res(ex);
+    VkDeviceSize al = vc->db.align;
+    size = (size + al - 1) & ~(al - 1);
+    if (!size) size = al;
+    Chunk *ch = r->ndb ? &r->db_chunks[r->ndb - 1] : NULL;
+    if (!ch || ch->used + size > ch->size) {
+        if (r->ndb == r->cdb) r->db_chunks = grow(r->db_chunks, &r->cdb, sizeof *r->db_chunks);
+        ch = &r->db_chunks[r->ndb];
+        uint64_t n = size > CHUNK_BYTES ? size : CHUNK_BYTES;
+        int reused = 0;
+        if (n == CHUNK_BYTES) {
+            plat_mutex_lock(&spare_lock);
+            if (nspare_db) *ch = spare_db[--nspare_db], reused = 1;
+            plat_mutex_unlock(&spare_lock);
+        }
+        if (reused) {
+            ch->used = 0;
+            r->ndb++;
+        } else {
+            VkBufferCreateInfo bi = {
+                .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = n,
+                .usage = VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT |
+                         VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT |
+                         VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT};
+            VmaAllocationCreateInfo ai = {
+                .usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+                .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT};
+            VmaAllocationInfo info;
+            VkResult res = vmaCreateBuffer(vc->vma, &bi, &ai, &ch->buf, &ch->alloc, &info);
+            if (res != VK_SUCCESS) {
+                vk_mem_relieve(2 * n + (8ull << 20), "a descriptor buffer chunk");
+                res = vmaCreateBuffer(vc->vma, &bi, &ai, &ch->buf, &ch->alloc, &info);
+            }
+            if (res != VK_SUCCESS) {
+                vk_oom_census("descriptor buffer");
+                rt_fatal("vk: descriptor buffer chunk of %llu bytes failed (%d)", (unsigned long long)n, (int)res);
+            }
+            VkBufferDeviceAddressInfo di = {.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = ch->buf};
+            ch->addr = vkGetBufferDeviceAddress(vc->device, &di);
+            ch->map = info.pMappedData, ch->size = n, ch->used = 0;
+            r->ndb++;
+        }
+    }
+    if (B.db_bound_addr != ch->addr) {
+        VkDescriptorBufferBindingInfoEXT bbi = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_BUFFER_BINDING_INFO_EXT, .address = ch->addr,
+            .usage = VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT | VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT};
+        rec_bind_desc_bufs(vc->db.cmd_bind_bufs, ex->cb, 1, &bbi);
+        B.db_bound_addr = ch->addr;
+        B.db_last_layout[0] = B.db_last_layout[1] = VK_NULL_HANDLE;
+        B.db_bound_addr_set[0] = B.db_bound_addr_set[1] = 0;
+    }
+    *off = ch->used;
+    uint8_t *p = ch->map + ch->used;
+    ch->used += size;
+    return p;
+}
+#endif
 
 // ---- state recorded outside descriptors
 
@@ -266,9 +367,11 @@ void record_fixed(VkExec *ex) {
     if (ex->dirty & VK_EXEC_DIRTY_VIEWPORT) {
         float x = 0, y = 0, w = (float)ex->pass_w, h = (float)ex->pass_h;
         if (ex->has_vp) x = ex->vp[0][0], y = ex->vp[0][1], w = ex->vp[0][2], h = ex->vp[0][3];
+        if (ex->has_vp) vk_tmp_scale_rect(ex, &x, &y, &w, &h);   // a pass moved to the output's size (vk_temporal.c)
         if (w < 1) w = 1;
         if (h < 1) h = 1;
         VkViewport v = {x, y + h, w, -h, ex->depth_range[0], ex->depth_range[1]};   // the y flip: negative height
+        vk_tmp_viewport(ex, &v);   // the temporal upscalers' jitter on the scene's draws (vk_temporal.c)
         vkCmdSetViewportWithCount(cb, 1, &v);
         ex->recorded++;
     }

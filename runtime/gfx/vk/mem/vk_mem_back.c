@@ -21,6 +21,7 @@ VkBufferUsageFlags pool_usage(const VkCtx *c) {
     if (c->has_transform_feedback)
         u |= VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT | VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT;
     if (c->has_conditional_rendering) u |= VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT;
+    if (c->use_desc_buf) u |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     return u;
 }
 
@@ -69,7 +70,10 @@ static int placed_pool(VkCtx *c, PoolRec *r, uint64_t addr, uint64_t size) {
     }
     if (!why) {
         VkMemoryDedicatedAllocateInfo ded = {.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, .buffer = buf};
-        VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &ded, .allocationSize = n,
+        VkMemoryAllocateFlagsInfo afi = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, .pNext = &ded,
+                                         .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
+        VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                                   .pNext = c->use_desc_buf ? (void *)&afi : (void *)&ded, .allocationSize = n,
                                    .memoryTypeIndex = (uint32_t)type};
         if (vkAllocateMemory(c->device, &ai, NULL, &mem) != VK_SUCCESS) why = "no memory";
         else if (vkBindBufferMemory(c->device, buf, mem, 0) != VK_SUCCESS) why = "bind failed";
@@ -132,18 +136,86 @@ void vk_mem_shadow_shed(int on) {
 }
 
 // CPU-visible storage: the guest pages themselves become the buffer's memory (VK_EXT_external_memory_host).
+static int import_host(VkCtx *c, PoolRec *r, uint64_t addr, uint64_t size);
+
+// MKW_IMPORT_FAIL=N (a test): every Nth host memory import is refused as if the driver had, to check the shadow
+// fallback below on pools the driver would take (with MKW_SHADOW=0, the import mode Windows runs in).
+static int import_refused(void) {
+    static int every = -1;
+    static int32_t n;
+    if (every < 0) {
+        const char *e = cfg_get("MKW_IMPORT_FAIL");
+        every = e && *e ? atoi(e) : 0;
+        if (every > 0) rt_log("vk: every %d host memory imports refused (MKW_IMPORT_FAIL, a test)", every);
+    }
+    return every > 0 && plat_inc32(&n) % every == 0;
+}
+
+// CPU-visible storage: the guest pages themselves become the buffer's memory (VK_EXT_external_memory_host), or a
+// shadow copy of them (vk_mem_shadow.c).
+static int shadow_unc_mode(void);
+
+int shadow_unc_pool(const PoolRec *r) {
+    const uint32_t cache_mask = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_CPU_CACHED |
+                                NVN_MEMORY_POOL_FLAGS_GPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED;
+    const uint32_t unc_flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_UNCACHED;
+    return !shadow_on && shadow_unc_mode() && (r->flags & cache_mask) == unc_flags;
+}
+
 int import_pool(VkCtx *c, PoolRec *r, uint64_t addr, uint64_t size) {
     if (c->has_placed && placed_pool(c, r, addr, size)) return 1;
     // A pool whose copy does not fit (MKW: one of 2.4 GB, flags 0x24, over MKW_GPU_MEM_LIMIT; run77-run78 died on it)
     // is imported instead: the other paths check each pool's smap, so imported and shadowed pools mix.
     // (Importing every CPU_NO_ACCESS pool too was tried, run82-run86: the pinned pages count in the process's memory
     // and it died sooner, frame 97-103 against 130.)
-    if (shadow_on && !__atomic_load_n(&g_shadow_shed, __ATOMIC_ACQUIRE)) {
-        if (shadow_pool(c, r, addr, size)) return 1;
+    // MKW_SHADOW_UNC (default 0): when MKW_SHADOW=0, still shadow CPU_UNCACHED|GPU_UNCACHED pools (flags 0x12). The
+    // game puts its per-frame dynamic SSBO/skinning/transform ring buffers there (3 pools, ~38 MiB total in MKW 1.8.0)
+    // and rewrites them on the game thread while the GPU is still reading the previous frame's slice; paired with
+    // MKW_SHADOW_SUBMIT=1 this isolates those 3 pools from live CPU overwrites without paying the memory or sync cost
+    // of shadowing the other 1,000+ static/cached pools.
+    int shadow_unc = shadow_unc_mode();
+    const uint32_t cache_mask = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_CPU_CACHED |
+                                NVN_MEMORY_POOL_FLAGS_GPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED;
+    const uint32_t unc_flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_UNCACHED;
+    int is_unc = (r->flags & cache_mask) == unc_flags;
+    int want_shadow = (shadow_on && !__atomic_load_n(&g_shadow_shed, __ATOMIC_ACQUIRE)) || (shadow_unc && is_unc);
+    if (want_shadow) {
+        if (shadow_pool(c, r, addr, size)) {
+            if (!shadow_on) __atomic_store_n(&shadow_live, 1, __ATOMIC_RELEASE);
+            return 1;
+        }
         vk_mem_relieve(size + (16ull << 20), "a shadow pool");
-        if (shadow_pool(c, r, addr, size)) return 1;
+        if (shadow_pool(c, r, addr, size)) {
+            if (!shadow_on) __atomic_store_n(&shadow_live, 1, __ATOMIC_RELEASE);
+            return 1;
+        }
         rt_log("vk: pool %#llx+%#llx: imported instead", (unsigned long long)addr, (unsigned long long)size);
     }
+    if (import_host(c, r, addr, size)) return 1;
+    // In import mode (Windows), a pool the driver refuses to import gets a shadow copy instead, and the shadow syncs and
+    // write-backs start running for it (shadow_live). Without it the pool had no GPU storage: its addresses resolved as
+    // unbacked and a zero buffer was bound in their place, so whatever the game drew from them vanished, more of it at
+    // each course as new pools were refused (#438: RX 7600, AMD 26.x on Windows, 4 214 "no GPU storage" in one long
+    // session, each after "host memory import failed (-1000072003)", VK_ERROR_INVALID_EXTERNAL_HANDLE, on pools of
+    // 16-40 KiB flags 0x22 and 0x24, with VRAM to spare; #628 the same on an RX 5700 XT). RADV refuses the same pools
+    // in import mode (MKW_SHADOW=0): the tt8 capture replayed had 57 without storage and died at a counter report "in
+    // no memory pool"; with the fallback none, and the image the same as in the default shadow mode (0.0000, 6 frames;
+    // with MKW_IMPORT_FAIL=3 too), RX 6700 XT, 19/11/2026.
+    if (!shadow_on && shadow_pool(c, r, addr, size)) {
+        if (!__atomic_exchange_n(&shadow_live, 1, __ATOMIC_ACQ_REL))
+            rt_log("mem: shadow storage for the pools whose host memory import fails (first: %#llx+%#llx)",
+                   (unsigned long long)addr, (unsigned long long)size);
+        static int32_t nfall;
+        int32_t k = plat_inc32(&nfall);
+        if (k <= 4 || !(k & (k - 1)))
+            rt_log("vk: pool %#llx+%#llx: a shadow copy instead of the import (%d so far)", (unsigned long long)addr,
+                   (unsigned long long)size, k);
+        return 1;
+    }
+    return 0;
+}
+
+static int import_host(VkCtx *c, PoolRec *r, uint64_t addr, uint64_t size) {
     if (!c->has_emh) {
         rt_log("vk: pool %#llx+%#llx: no shadow and no VK_EXT_external_memory_host to import it", (unsigned long long)addr,
                (unsigned long long)size);
@@ -196,9 +268,12 @@ int import_pool(VkCtx *c, PoolRec *r, uint64_t addr, uint64_t size) {
     VkImportMemoryHostPointerInfoEXT im = {.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
                                            .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
                                            .pHostPointer = (void *)(uintptr_t)r->import_lo};
-    VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &im, .allocationSize = n,
+    VkMemoryAllocateFlagsInfo afi = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, .pNext = &im,
+                                     .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
+    VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                               .pNext = c->use_desc_buf ? (void *)&afi : (void *)&im, .allocationSize = n,
                                .memoryTypeIndex = (uint32_t)type};
-    if ((res = vkAllocateMemory(c->device, &ai, NULL, &r->mem)) != VK_SUCCESS ||
+    if ((res = import_refused() ? VK_ERROR_INVALID_EXTERNAL_HANDLE : vkAllocateMemory(c->device, &ai, NULL, &r->mem)) != VK_SUCCESS ||
         (res = vkBindBufferMemory(c->device, r->buf, r->mem, 0)) != VK_SUCCESS) {
         plat_mem_back_release(r->import_lo, n);
         rt_log("vk: pool %#llx+%#llx: host memory import failed (%d)", (unsigned long long)addr, (unsigned long long)size, (int)res);
@@ -394,6 +469,21 @@ void destroy_rec(VkCtx *c, PoolRec *r) {
     free(r->pseen);
     free(r->pt);
     free(r);
+}
+
+static int shadow_unc_mode(void) {
+    static int shadow_unc = -1;
+    if (shadow_unc < 0) {
+        const char *e = cfg_get("MKW_SHADOW_UNC");
+        if (!e || !*e || !strcmp(e, "0")) shadow_unc = 0;
+        else if (!strcmp(e, "1")) shadow_unc = 1;
+        else {
+            rt_log("mem: bad MKW_SHADOW_UNC='%s' (expected 0 or 1); using 0", e);
+            shadow_unc = 0;
+        }
+        if (shadow_unc) rt_log("mem: shadow storage for CPU_UNCACHED|GPU_UNCACHED pools only (MKW_SHADOW_UNC)");
+    }
+    return shadow_unc;
 }
 
 // Lazy pools (MKW_LAZY_POOLS, on by default): a CPU-visible pool gets its GPU storage (shadow copy or import) when

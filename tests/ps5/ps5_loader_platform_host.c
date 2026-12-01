@@ -9,12 +9,14 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #include <ps5platform/kernel.h>
 
 #include "guest_layout.h"
 #include "platform.h"
 #include "ps5_guest_memory.h"
+#include "ps5_memory.h"
 #include "prot_watch.h"
 #include "memory_int.h"
 #include "host.h"
@@ -35,9 +37,32 @@ static void *reserve_at(uint64_t address, size_t bytes, int protection) {
     return p;
 }
 
+static uintptr_t windows[8][2];   // the system-chosen reservations: a unit is filled there, so it may be stale first
+static int nwindows;
+static bool in_window(uintptr_t a) {
+    for (int i = 0; i < nwindows; i++)
+        if (a >= windows[i][0] && a < windows[i][1]) return true;
+    return false;
+}
+
 int32_t sceKernelReserveVirtualRange(void **address, size_t bytes, int flags, size_t alignment) {
     uint64_t at = (uintptr_t)*address;
     assert(!flags && alignment == UNIT && !(at % UNIT) && !(bytes % UNIT));
+    if (!at) {   // the system's choice (the zero pool's and the fill's windows), aligned as asked
+        uint8_t *q = mmap(NULL, bytes + UNIT, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        assert(q != MAP_FAILED);
+        uint8_t *a = (uint8_t *)(((uintptr_t)q + UNIT - 1) & ~(uintptr_t)(UNIT - 1));
+        if (a > q) munmap(q, (size_t)(a - q));
+        munmap(a + bytes, (size_t)(q + bytes + UNIT - (a + bytes)));
+        *address = a;
+        if (nwindows < 8) windows[nwindows][0] = (uintptr_t)a, windows[nwindows++][1] = (uintptr_t)a + bytes;
+        return 0;
+    }
+    for (int i = 0; i < nwindows; i++)   // a window reserved again in place
+        if (at == windows[i][0]) {
+            *address = reserve_at(at, bytes, PROT_NONE);
+            return 0;
+        }
     if (at == hint) {
         *address = reserve_at(unexpected, bytes, PROT_NONE);
         pending = true;
@@ -138,7 +163,8 @@ int32_t sceKernelMapDirectMemory(void **address, size_t bytes, int protection, i
     assert((uintptr_t)*address != unexpected && (!foreign || (uintptr_t)*address != sample));
     // Nothing stale may be seen at the guest address, even for an instant: the unit is filled before this map.
     const uint64_t *w = (const uint64_t *)(phys + offset);
-    for (size_t k = 0; k < UNIT / sizeof *w; ++k) assert(w[k] != STALE);
+    if (in_window((uintptr_t)*address)) ++private_maps;   // the fill window's slot: the map that writes first contents
+    for (size_t k = 0; !in_window((uintptr_t)*address) && k < UNIT / sizeof *w; ++k) assert(w[k] != STALE);
     void *p = mmap(*address, bytes, protection, MAP_SHARED | MAP_FIXED, phys_fd, offset);
     assert(p == *address);
     return 0;
@@ -226,6 +252,9 @@ static void check_early_page(uint64_t addr, uint32_t prot, int early) {
 
 PlatMutex frz_lock;
 _Thread_local int frz_held;
+unsigned rt_trace;   // memory_int.h: frz_take notes frz_lock's holder only with MKW_TRACE=perf (memory.c)
+void frz_note(uintptr_t site) { (void)site; }
+void frz_unnote(void) {}
 uint8_t *trapped;
 
 static uint64_t test_watch_addr;
@@ -248,6 +277,7 @@ int watched(uint64_t addr, uint64_t size) {
     return addr == test_watch_addr && size == 3 * PS5_KERNEL_PAGE_SIZE;
 }
 void mem_base_fill_locked(uint64_t addr) { (void)addr; abort(); }
+void mem_spill_fill_locked(uint64_t p, int why) { (void)p, (void)why; abort(); }   // no spill on the PS5
 void rt_fatal(const char *fmt, ...) {
     assert(expect_rollback_fatal && strstr(fmt, "rollback failed") && early_protect_calls == 4);
     const uint64_t addr = test_watch_addr;
@@ -395,7 +425,9 @@ static void test_pack(uint64_t addr) {
     char line[1024];
     plat_mem_pack_summary(line, sizeof line);                    // nothing yet: no pass ran
     assert(!line[0]);
-    assert(plat_mem_pack(&pp) == 2 * UNIT && allocations == 2);
+    // Two units' backing released; the pool gets back only the zero one's: with MKW_PACK_VERIFY the packed one's store
+    // slots (its blob and a whole copy) take more than the unit.
+    assert(plat_mem_pack(&pp) == UNIT && allocations == 2);
     plat_mem_pack_summary(line, sizeof line);
     assert(strstr(line, "1 units, 0.1 MiB") && strstr(line, "1 packed") && strstr(line, "1 zero released"));
     assert(strstr(line, "4 frozen units, skipped gpu 1") && strstr(line, "ratio 1 "));
@@ -417,7 +449,7 @@ static void test_pack(uint64_t addr) {
     assert(strstr(line, "young 1") && strstr(line, "(+1 known)"));
     // Released by the GPU: packs; a page decommitted while packed reads zero once committed again, the rest unpacks.
     plat_mem_gpu_import(addr + 3 * UNIT, UNIT, 0);
-    assert(plat_mem_pack(&pp) == UNIT && allocations == 2);
+    assert(plat_mem_pack(&pp) == 0 && allocations == 2);   // packed (backing released), nothing net with the copy
     assert(plat_mem_decommit(addr + 3 * UNIT + PAGE, PAGE) && plat_mem_commit(addr + 3 * UNIT + PAGE, PAGE));
     assert(plat_mem_back(addr + 3 * UNIT, UNIT) && allocations == 3);   // a runtime path unpacks too
     memset(want[3] + PAGE, 0, PAGE);
@@ -429,7 +461,7 @@ static void test_pack(uint64_t addr) {
     PlatPackParams young = pp;
     young.cold_ms = 0;
     plat_sleep_ns(3000000);   // the unpack times are made odd, up to 1 ms ahead
-    assert(plat_mem_pack(&young) >= UNIT);
+    plat_mem_pack(&young);   // with the verify copy, packing gives nothing net back (counted 0)
     plat_mem_pack_summary(line, sizeof line);
     assert(strstr(line, "1 packed"));
     assert(plat_mem_decommit(addr, 4 * UNIT));
@@ -440,6 +472,177 @@ static void test_pack(uint64_t addr) {
     plat_mem_frozen_ms_hook(NULL);
     puts("pack: compressible unit packed and read back, zero unit released, random and GPU units kept; zeroed page and "
          "whole decommit honoured");
+}
+
+// MKW_PACK and the write watch (issue 11, 0.3.0: menu text garbled after a Grand Prix): a unit whose pages the watch had
+// armed is packed, its region thawed, then unpacked by a read or by a write. Every later write to it must still show in
+// plat_mem_written: the unpack maps the unit read-write by the guest's modes, and an armed page left so takes writes
+// with no fault, so the texture there never learns of them.
+static void test_pack_watch(uint64_t addr) {
+    // plat_mem_written counts 4 KiB guest pages; the watch arms its own (16 KiB on the console).
+    const uint64_t wp = plat_mem_watch_page(), per = wp / PAGE, max = UNIT / PAGE;
+    assert(UNIT / wp >= 2);
+    static uint8_t text[UNIT];
+    uint64_t got[UNIT / PAGE];
+    fill_text(text, 3);
+    assert(plat_mem_commit(addr, UNIT) && plat_mem_back(addr, UNIT));
+    memcpy((void *)(uintptr_t)addr, text, UNIT);
+    pack_lo = addr, pack_hi = addr + UNIT;
+    plat_mem_frozen_hook(pack_frozen);
+    plat_mem_frozen_ms_hook(pack_frozen_ms);
+    for (int by_write = 0; by_write < 2; by_write++) {
+        plat_mem_written(addr, UNIT, got, max, 1);   // armed: every page read-only, nothing written
+        assert(plat_mem_written(addr, UNIT, got, max, 0) == 0);
+        assert(plat_mem_protect(addr, UNIT, PLAT_PROT_READ));   // frozen
+        pack_since = ((uint32_t)plat_now_ms() - 10000) | 1;
+        plat_sleep_ns(3000000);   // past the last unpack's time (odd, up to 1 ms ahead)
+        PlatPackParams pp = {.target_bytes = 64 * UNIT, .store_cap = 64ull << 20, .cold_ms = 0};
+        assert(plat_mem_pack(&pp) > 0);   // the unit less its blob's store slots
+        assert(plat_mem_protect(addr, UNIT, PLAT_PROT_RW));   // thawed while packed: no backing to protect
+        volatile uint8_t *g = (volatile uint8_t *)(uintptr_t)addr;
+        if (by_write) g[5] ^= 1;                                    // unpacked by a write to the first watch page
+        else assert(g[5] == text[5]);                               // unpacked by a read
+        assert(plat_mem_written(addr, UNIT, got, max, 0) == (by_write ? per : 0));
+        g[wp + 7] ^= 1;   // the second watch page, already backed: its write must reach the watch
+        uint64_t n = plat_mem_written(addr, UNIT, got, max, 0);
+        assert(n == (by_write ? 2 : 1) * per && got[n - per] == addr + wp);
+        if (by_write) g[5] ^= 1;
+        g[wp + 7] ^= 1;
+        assert(!memcmp((const void *)(uintptr_t)addr, text, UNIT));
+    }
+    plat_mem_frozen_hook(NULL);
+    plat_mem_frozen_ms_hook(NULL);
+    assert(plat_mem_decommit(addr, UNIT));
+    plat_mem_pack_collect();
+    puts("pack and write watch: an armed unit unpacked by a read or a write reports every later write");
+}
+
+static int feed_n;
+static uint64_t feed_at;
+static int feed_stub(uint64_t a) { return feed_n++, feed_at = a, 1; }
+
+// MKW_COLD_CENSUS: counts only. 8 text units, 2 zero and 2 unreadable text ones (PROT_NONE): the first walk sees the
+// text ones for the first time, the second finds them unchanged (<30 s), and after a write one of them changed again.
+static void test_cold_census(uint64_t addr) {
+    enum { TEXT = 8, ZERO = 2, NONE = 2, ALL = TEXT + ZERO + NONE };   // the model has 16 units
+    static uint8_t buf[UNIT];
+    assert(plat_mem_commit(addr, ALL * UNIT) && plat_mem_back(addr, ALL * UNIT));
+    for (int u = 0; u < TEXT; u++) fill_text(buf, u), memcpy((void *)(uintptr_t)(addr + u * UNIT), buf, UNIT);
+    memset((void *)(uintptr_t)(addr + TEXT * UNIT), 0, ZERO * UNIT);
+    for (int u = TEXT + ZERO; u < ALL; u++)
+        fill_text(buf, 100 + u), memcpy((void *)(uintptr_t)(addr + u * UNIT), buf, UNIT);
+    unsigned before = allocations;
+    assert(plat_mem_protect(addr + (TEXT + ZERO) * UNIT, NONE * UNIT, PLAT_PROT_NONE));
+    char line[1024];
+    while (!plat_mem_cold_census_step(1000000, 60, NULL, line, sizeof line)) {}
+    assert(strstr(line, "new 0.5, all zero 0.1, unreadable 0.1"));
+    while (!plat_mem_cold_census_step(1000000, 60, NULL, line, sizeof line)) {}
+    assert(strstr(line, "<30 s 0.5 MiB") && strstr(line, "new 0.0,"));
+    ((volatile uint8_t *)(uintptr_t)addr)[17] ^= 0xff;   // one unit written
+    while (!plat_mem_cold_census_step(1000000, 60, NULL, line, sizeof line)) {}
+    assert(strstr(line, "<30 s 0.5 MiB") && allocations == before);   // nothing backed, released or packed by it
+    // The cold feed (MKW_PACK): a 2 MiB region is offered only when none of its units is unreadable or changed. The
+    // unreadable units made readable are new in the next walk, so the region goes in the one after.
+    assert(plat_mem_protect(addr + (TEXT + ZERO) * UNIT, NONE * UNIT, PLAT_PROT_RW));
+    feed_n = 0;
+    while (!plat_mem_cold_census_step(1000000, 0, feed_stub, line, sizeof line)) {}
+    assert(!feed_n && strstr(line, "0 regions frozen"));
+    while (!plat_mem_cold_census_step(1000000, 0, feed_stub, line, sizeof line)) {}
+    assert(feed_n == 1 && feed_at == (addr & ~((2ull << 20) - 1)) && strstr(line, "1 regions frozen, 0 refused"));
+    assert(plat_mem_decommit(addr, ALL * UNIT));
+    puts("cold census: new, zero and unreadable units counted, unchanged ones aged, nothing backed or released; "
+         "a region offered to the feed once all its units are unchanged");
+}
+
+// prot_watch_dirty (plat_mem_written_any): 4 KiB sub-page spans (<16 KiB native page or ending mid-page) must check
+// the covering 16 KiB page instead of truncating the page count to zero.
+static void test_prot_watch_subpage(uint64_t addr) {
+    uint64_t pages[64];
+    assert(plat_mem_commit(addr, UNIT) && plat_mem_back(addr, UNIT));
+    assert(prot_watch_written(addr, UNIT, pages, 64, 1, NULL) != UINT64_MAX);
+    assert(prot_watch_dirty(addr, PAGE) == 0);
+    assert(prot_watch_dirty(addr, PS5_KERNEL_PAGE_SIZE + PAGE) == 0);
+    *(volatile uint8_t *)(uintptr_t)addr = 0x11;
+    assert(prot_watch_dirty(addr, PAGE) == 1);
+    assert(prot_watch_written(addr, UNIT, pages, 64, 1, NULL) != UINT64_MAX);
+    assert(prot_watch_dirty(addr, PS5_KERNEL_PAGE_SIZE + PAGE) == 0);
+    *(volatile uint8_t *)(uintptr_t)(addr + PS5_KERNEL_PAGE_SIZE) = 0x22;
+    assert(prot_watch_dirty(addr, PS5_KERNEL_PAGE_SIZE + PAGE) == 1);
+    assert(plat_mem_decommit(addr, UNIT));
+    puts("prot_watch_dirty: sub-16 KiB and tail-4 KiB spans report writes accurately");
+}
+
+// MKW_ZERO_POOL: a decommitted unit stays allocated in the pool; the next commit takes it zeroed (whether the pool's
+// thread zeroed it first or not) and allocates nothing; turned off, the pool gives every unit back. The build sets the
+// pool's memory thresholds to 0 and "never", so the model's 1 MiB neither trims it nor gets units allocated ahead.
+static unsigned live_allocations(void) { return __atomic_load_n(&allocations, __ATOMIC_ACQUIRE); }
+static uint64_t pool_ready(void) {
+    uint64_t st[7];
+    ps5_mem_zero_pool_stats(st);
+    return st[5];
+}
+static void test_zero_pool(uint64_t addr) {
+    assert(!ps5_mem_zero_pool(1));
+    unsigned before = live_allocations();
+    for (int round = 0; round < 2; round++) {
+        assert(plat_mem_commit(addr, 2 * UNIT) && plat_mem_back(addr, 2 * UNIT));
+        assert(live_allocations() == before + 2);
+        memset((void *)(uintptr_t)addr, 0x77, 2 * UNIT);
+        assert(plat_mem_decommit(addr, 2 * UNIT));
+        assert(live_allocations() == before + 2);   // kept, not released
+        if (!round)   // the first time the thread zeroes both first; the second time the commit may meet one unzeroed
+            for (int i = 0; i < 5000 && pool_ready() < 2; i++) plat_sleep_ns(1000000);
+        assert(plat_mem_commit(addr, 2 * UNIT) && plat_mem_back(addr, 2 * UNIT));
+        assert(live_allocations() == before + 2);   // taken from the pool
+        const uint64_t *w = (const uint64_t *)(uintptr_t)addr;
+        for (size_t k = 0; k < 2 * UNIT / sizeof *w; k++) assert(!w[k]);
+        assert(plat_mem_decommit(addr, 2 * UNIT));
+    }
+    assert(!ps5_mem_zero_pool(0));
+    for (int i = 0; i < 5000 && live_allocations() != before; i++) plat_sleep_ns(1000000);
+    assert(live_allocations() == before);
+    puts("zero pool: decommitted units recycled zeroed, no allocation; off gives them back");
+}
+
+// MKW_DECOMMIT_RUN: units with backing in a row released by one unmap, a half-covered unit page by page; the run's
+// pages read zero when committed again, its physical units are given back and its guest pages are reserved again.
+static void test_decommit_run(uint64_t addr) {
+    assert(!plat_mem_decommit_run_mode(1));
+    unsigned before = live_allocations();
+    assert(plat_mem_commit(addr, 4 * UNIT) && plat_mem_back(addr, 4 * UNIT));
+    assert(live_allocations() == before + 4);
+    memset((void *)(uintptr_t)addr, 0x5c, 4 * UNIT);
+    // three whole units and half of the fourth
+    assert(plat_mem_decommit(addr, 3 * UNIT + UNIT / 2));
+    assert(live_allocations() == before + 1);
+    state(addr, addr + 3 * UNIT + UNIT / 2, PLAT_MEM_RESERVED, addr + 3 * UNIT + UNIT / 2);
+    assert(((volatile uint8_t *)(uintptr_t)addr)[3 * UNIT + UNIT / 2] == 0x5c);   // the rest of the fourth kept
+    assert(plat_mem_commit(addr, 3 * UNIT) && plat_mem_back(addr, 3 * UNIT));
+    const uint64_t *w = (const uint64_t *)(uintptr_t)addr;
+    for (size_t k = 0; k < 3 * UNIT / sizeof *w; k++) assert(!w[k]);
+    assert(plat_mem_decommit(addr, 4 * UNIT));
+    assert(live_allocations() == before);
+    assert(!plat_mem_decommit_run_mode(0));
+    puts("decommit run: three units released by one unmap, a half unit page by page; zero when committed again");
+}
+
+// MKW_FILL_WINDOW: fresh units zeroed and packed units' bytes written through the shared window read the same at their
+// guest addresses; a unit decommitted while its slot still maps it is released only after the window's flush; off,
+// the window goes and nothing stays allocated.
+static void test_fill_window(uint64_t addr) {
+    assert(!ps5_mem_fill_window(1));
+    unsigned before = live_allocations();
+    for (int round = 0; round < 8; round++) {   // 8 x 6 units: past the window's 32 slots
+        assert(plat_mem_commit(addr, 6 * UNIT) && plat_mem_back(addr, 6 * UNIT));
+        const uint64_t *w = (const uint64_t *)(uintptr_t)addr;
+        for (size_t k = 0; k < 6 * UNIT / sizeof *w; k++) assert(!w[k]);
+        memset((void *)(uintptr_t)addr, 0x3d, 6 * UNIT);
+        assert(plat_mem_decommit(addr, 6 * UNIT));
+        assert(live_allocations() == before);
+    }
+    assert(ps5_mem_fill_window_flushes() >= 1);
+    assert(!ps5_mem_fill_window(0));
+    puts("fill window: 48 units zeroed through the window, released after its flushes, nothing left allocated");
 }
 
 static void test_memory(void) {
@@ -453,6 +656,12 @@ static void test_memory(void) {
     test_early_batch(RT_ALIAS_BASE);
     test_backing_release(RT_ALIAS_BASE + 4 * UNIT);
     test_pack(RT_ALIAS_BASE + 8 * UNIT);
+    test_pack_watch(RT_ALIAS_BASE + 24 * UNIT);
+    test_cold_census(RT_ALIAS_BASE + 32 * UNIT);
+    test_prot_watch_subpage(RT_ALIAS_BASE + 48 * UNIT);
+    test_zero_pool(RT_ALIAS_BASE + 52 * UNIT);
+    test_decommit_run(RT_ALIAS_BASE + 56 * UNIT);
+    test_fill_window(RT_ALIAS_BASE + 64 * UNIT);
     assert(!allocations && !plat_mem_reserve(sample, UNIT, 0));
     assert(!plat_mem_reserve(hint, UNIT, 0));
     assert(!plat_mem_reserve(unexpected, UNIT, 0) && !plat_mem_commit(unexpected, PAGE));
@@ -609,6 +818,72 @@ static void test_fast_lock(void) {
     puts("fast lock: eight threads, three locks: no hang, exclusion held");
 }
 
+// ps5_spin_lock (the fault path's spin locks): exclusion under contention, on a byte lock and on an int one (a unit's
+// lock); and a long hold puts its waiters to sleep instead of keeping their CPUs. The console's hang (30/11/2026) needs a
+// scheduler that never gives a ready holder a CPU back, which Linux's does not reproduce: the waiters' CPU time stands in.
+enum { SL_THREADS = 8, SL_ROUNDS = 20000, SL_HOLD_MS = 40 };
+static char sl_byte;
+static volatile int sl_int;
+static uint64_t sl_a, sl_b;
+static volatile int sl_go;
+static uint64_t sl_cpu_ns[SL_THREADS];
+static uint64_t thread_cpu_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+    return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+}
+static void *spin_worker(void *arg) {
+    uintptr_t i = (uintptr_t)arg;
+    for (int r = 0; r < SL_ROUNDS; r++) {
+        volatile void *l = (r + i) & 1 ? (volatile void *)&sl_byte : (volatile void *)&sl_int;
+        uint64_t *v = (r + i) & 1 ? &sl_a : &sl_b;
+        ps5_spin_lock(l);
+        uint64_t x = *v;
+        if (!(r & 255)) sched_yield();   // a holder off its CPU now and then
+        *v = x + 1;
+        ps5_spin_unlock(l);
+    }
+    return NULL;
+}
+static void *spin_waiter(void *arg) {
+    uintptr_t i = (uintptr_t)arg;
+    while (!__atomic_load_n(&sl_go, __ATOMIC_ACQUIRE)) sched_yield();
+    uint64_t c0 = thread_cpu_ns();
+    ps5_spin_lock(&sl_byte);
+    sl_cpu_ns[i] = thread_cpu_ns() - c0;
+    ps5_spin_unlock(&sl_byte);
+    return NULL;
+}
+static void test_spin_lock(void) {
+    pthread_t t[SL_THREADS];
+    for (uintptr_t i = 0; i < SL_THREADS; i++) assert(!pthread_create(&t[i], NULL, spin_worker, (void *)i));
+    for (int i = 0; i < SL_THREADS; i++) assert(!pthread_join(t[i], NULL));
+    assert(sl_a + sl_b == (uint64_t)SL_THREADS * SL_ROUNDS && !sl_byte && !sl_int);
+    uint64_t before[PS5_COMMIT_N], after[PS5_COMMIT_N];
+    ps5_mem_commit_times(before);
+    ps5_spin_lock(&sl_byte);   // held for SL_HOLD_MS while SL_THREADS threads wait
+    for (uintptr_t i = 0; i < SL_THREADS; i++) assert(!pthread_create(&t[i], NULL, spin_waiter, (void *)i));
+    __atomic_store_n(&sl_go, 1, __ATOMIC_RELEASE);
+    struct timespec hold = {0, SL_HOLD_MS * 1000000l};
+    while (nanosleep(&hold, &hold)) {}
+    ps5_spin_unlock(&sl_byte);
+    uint64_t worst = 0;
+    for (int i = 0; i < SL_THREADS; i++) {
+        assert(!pthread_join(t[i], NULL));
+        if (sl_cpu_ns[i] > worst) worst = sl_cpu_ns[i];
+    }
+    ps5_mem_commit_times(after);
+    uint64_t sleeps = after[PS5_COMMIT_SPIN_SLEEPS] - before[PS5_COMMIT_SPIN_SLEEPS];
+    uint64_t waited = after[PS5_COMMIT_SPIN_NS] - before[PS5_COMMIT_SPIN_NS];
+    // a pure spin keeps each waiter on its CPU for the whole hold (40 ms each); sleeping, ~0.2 ms of spin and the sleeps'
+    // system calls
+    assert(worst < SL_HOLD_MS * 1000000ull / 4);
+    assert(sleeps >= SL_THREADS && waited >= (uint64_t)SL_THREADS * SL_HOLD_MS * 1000000ull / 2);
+    printf("spin lock: %d threads x %d rounds exclusive; %d waiters behind a %d ms hold slept %llu times, "
+           "most CPU %.2f ms\n", SL_THREADS, SL_ROUNDS, SL_THREADS, SL_HOLD_MS, (unsigned long long)sleeps,
+           worst / 1e6);
+}
+
 // The log's total of free direct memory adds up every free area, not only the largest.
 static void test_dmem_scan(void) {
     bool saved[sizeof units];
@@ -619,8 +894,14 @@ static void test_dmem_scan(void) {
     char out[384];
     plat_mem_backed_summary(out, sizeof out);
     assert(strstr(out, "all free areas: 0 MiB in 3,"));
+    // MKW_BENCH's sampler (plat_mem_pressure) adds up the same areas on its own scan buffer, and reads the largest
+    PlatMemPressure p;
+    plat_mem_pressure(&p);
+    assert(p.dmem_free == 7 * (int64_t)UNIT && p.dmem_largest == 4 * (int64_t)UNIT);
+    assert(p.guest_backed >= 0 && p.flex_free == (256ll << 20));
+    assert(p.pt_cpu_free == 12000 && p.pt_cpu_total == 16384 && p.pt_gpu_free == 12000 && p.pt_gpu_total == 16384);
     memcpy(units, saved, sizeof units);
-    puts("dmem scan: three free areas found");
+    puts("dmem scan: three free areas found, by the log and by plat_mem_pressure");
 }
 
 static void test_io_and_mutex(void) {
@@ -744,6 +1025,7 @@ int main(void) {
     test_memory();
     test_io_and_mutex();
     test_fast_lock();
+    test_spin_lock();
     test_dmem_scan();
     test_fault_step();
     test_fault_emulate();

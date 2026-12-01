@@ -32,6 +32,46 @@ static void expect(const char *what, int iv, int want, int changes, int max_chan
            changes, max_changes);
 }
 
+// MKW_DYN_FPS (fps_auto.c fps_dyn_*): frames of ms each (+-j alternating) behind a pacer held to one period; each
+// frame's steps come from the debt the presents before it left (one frame late, as the game thread runs ahead of the
+// present). Returns game speed (game time over real time) after a settling second.
+static double dyn_speed(double ms, double j, int hi, int *max_steps) {
+    const int64_t period = 1000000000ll / 60;
+    int64_t acc = 0, game = 0, real = 0;
+    int pending = 1;   // the steps of the frame now being presented
+    *max_steps = 0;
+    for (int i = 0; i < 1260; i++) {
+        double m = ms + (i & 1 ? j : -j);
+        int64_t elapsed = (int64_t)(m * 1e6) > period ? (int64_t)(m * 1e6) : period;
+        int next = fps_dyn_interval(acc, period, 1, hi);   // the game thread picks the next frame's steps
+        fps_dyn_present(&acc, elapsed, pending, period);
+        if (i >= 60) game += pending * period, real += elapsed;
+        if (pending > *max_steps) *max_steps = pending;
+        pending = next;
+    }
+    return (double)game / (double)real;
+}
+
+static void probe_dyn(void) {
+    static const struct { const char *what; double ms, jitter; int hi; double lo_speed, hi_speed; int steps; } c[] = {
+        {"10 ms frames (faster than 60)", 10.0, 1.0, 3, 0.99, 1.01, 1},
+        {"20 ms frames (50 fps)", 20.0, 2.0, 3, 0.98, 1.02, 2},
+        {"25 ms frames (40 fps)", 25.0, 3.0, 3, 0.98, 1.02, 2},
+        {"36 ms frames (Radeon 660M race)", 36.0, 3.0, 3, 0.98, 1.02, 3},
+        {"48 ms frames (21 fps)", 48.0, 2.0, 3, 0.98, 1.02, 3},
+        {"70 ms frames (below 20: slows)", 70.0, 2.0, 3, 0.70, 0.73, 3},
+        {"36 ms frames out of a race (2 at most)", 36.0, 3.0, 2, 0.91, 0.95, 2},
+    };
+    for (unsigned i = 0; i < sizeof c / sizeof c[0]; i++) {
+        int steps;
+        double sp = dyn_speed(c[i].ms, c[i].jitter, c[i].hi, &steps);
+        int ok = sp >= c[i].lo_speed && sp <= c[i].hi_speed && steps == c[i].steps;
+        if (!ok) fails++;
+        printf("%s fps: dynamic, %-38s speed %.3f (want %.2f-%.2f), steps up to %d (want %d)\n", ok ? "ok  " : "FAIL",
+               c[i].what, sp, c[i].lo_speed, c[i].hi_speed, steps, c[i].steps);
+    }
+}
+
 int probe_fps(void) {
     static const struct { const char *what; double ms, jitter; int want; } steady[] = {
         {"15 ms frames (fits 60)", 15.0, 1.0, 1},       {"16 ms frames (just fits 60)", 16.0, 0.3, 1},
@@ -130,6 +170,82 @@ int probe_fps(void) {
     iv = feed(&a, 200.0, 5.0, 300, &changes);   // 60 s
     expect("45 ms, then 200 ms frames for 60 s", iv, 4, changes, 1);
 
+    // #655 (BC-250, RADV, 0.1.15): the CPU's clock follows its load, so a slower interval makes every frame slower. The
+    // race held 30 fps with MKW_FPS=30 (28.4 at worst over 8 minutes, the big submission recorded in 17 ms), but auto,
+    // once a heavy stretch took it to 4, stayed at 15 fps for minutes: there the same submission took 28.6 ms, and
+    // no measure fitted 20 fps to come down. Modelled: 30 ms of work at full clock; the clock goes from 1 at 85 % busy
+    // down to 0.5 at 60 % (linear between), following the load within ~10 frames. At interval 2 that is 30 ms (30
+    // fps), at 3 ~37 ms, at 4 ~46 ms: neither of the two fits the interval below it. After 4 s of 70 ms work it should
+    // come back to 30 fps and stay there most of the time.
+    for (int with_held = 1; with_held >= 0; with_held--) {
+        fps_auto_reset(&a);
+        changes = 0;
+        double clk = 1.0;
+        int at2 = 0, frames = 0;
+        for (int f = 0; f < 4800; f++) {   // 30 s at 2 (if it holds), 4 s heavy, then ~60 s
+            double base = f >= 1800 && f < 2040 ? 70.0 : 30.0;
+            if (!with_held && f < 1800) base = 70.0;   // never held 30 fps or 20 before: no trials
+            double cost = base / clk, period = a.iv * 1000.0 / 60, real = cost > period ? cost : period;
+            double u = cost / real, want = u >= 0.85 ? 1.0 : u <= 0.6 ? 0.5 : 0.5 + 0.5 * (u - 0.6) / 0.25;
+            clk += (want - clk) * 0.1;
+            int prev = a.iv;
+            if (fps_auto_step(&a, cost, real) != prev && f >= 2040) changes++;
+            if (f >= 2640) frames++, at2 += a.iv == 2;   // from 10 s after the heavy stretch
+        }
+        int pct = frames ? at2 * 100 / frames : 0;
+        if (with_held) {
+            printf("     fps: clock following the load: interval 2 in %d %% of the frames from 10 s after the heavy "
+                   "stretch\n", pct);
+            expect("clock following the load (#655)", a.iv, 2, changes + (pct < 75) * 99, 12);
+        } else {   // 70 ms work throughout: 4 is right, and with no faster interval ever held, no trials
+            changes = 0;
+            for (int f = 0; f < 3600; f++) {
+                double cost = 70.0 / clk, period = a.iv * 1000.0 / 60, real = cost > period ? cost : period;
+                double u = cost / real, want = u >= 0.85 ? 1.0 : u <= 0.6 ? 0.5 : 0.5 + 0.5 * (u - 0.6) / 0.25;
+                clk += (want - clk) * 0.1;
+                int prev = a.iv;
+                if (fps_auto_step(&a, 70.0, real) != prev) changes++;
+            }
+            expect("70 ms work, clock following the load", a.iv, 4, changes, 0);
+        }
+    }
+
+    // What the trials cost where the faster interval no longer holds (no clock effect): 30 s of 28 ms frames, then 45
+    // ms for good. Each trial of 2 is 1 s the machine cannot hold; after 10 s at 3, then 20, 40 and 60: in 2 minutes
+    // three of them, under 5 % of the frames at 2.
+    fps_auto_reset(&a);
+    changes = 0;
+    feed(&a, 28.0, 1.0, 900, &changes);
+    changes = 0;
+    int at2b = 0, n45 = 0;
+    for (int f = 0; f < 2400; f++) {   // 120 s of 45 ms frames (at 20 fps)
+        int prev = a.iv;
+        double m = 45.0 + (f & 1 ? 1.0 : -1.0);
+        if (fps_auto_step(&a, m, real_of(m, prev)) != prev) changes++;
+        n45++, at2b += a.iv == 2;
+    }
+    int pct2 = at2b * 100 / n45;
+    printf("     fps: 45 ms frames after 30 fps held: interval 2 (trials) in %d %% of the frames\n", pct2);
+    expect("45 ms frames after 30 fps held, 120 s", a.iv, 3, changes + (pct2 >= 5) * 99, 7);
+
+    // MKW_LOGIC_HZ=120: the interval counts 120 Hz ticks, up to 8 (15 fps); lhz120c topped out at 30 fps with 4
+    static const struct { const char *what; double ms; int want; } at120[] = {
+        {"120 Hz, 7 ms frames", 7.0, 1},   {"120 Hz, 15 ms frames", 15.0, 2}, {"120 Hz, 36 ms frames", 36.0, 5},
+        {"120 Hz, 50 ms frames", 50.0, 6}, {"120 Hz, 120 ms frames", 120.0, 8},
+    };
+    for (unsigned i = 0; i < sizeof at120 / sizeof at120[0]; i++) {
+        fps_auto_reset(&a);
+        a.hz = 120;
+        changes = 0;
+        for (int f = 0; f < 1320; f++) {
+            int prev = a.iv;
+            double m = at120[i].ms + (f & 1 ? 0.5 : -0.5), held = prev * 1000.0 / 120;
+            if (fps_auto_step(&a, m, m > held ? m : held) != prev && f >= 120) changes++;
+        }
+        expect(at120[i].what, a.iv, at120[i].want, changes, 0);
+    }
+
+    probe_dyn();
     printf("fps: %s\n", fails ? "FAILED" : "all passed");
     return fails ? 1 : 0;
 }

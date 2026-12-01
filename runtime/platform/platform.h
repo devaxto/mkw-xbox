@@ -44,6 +44,7 @@ uint64_t plat_cpu_core_of(int cpu);
 // efficiency class on Windows. Every processor when they are all alike or it cannot tell; 0 when unknown.
 uint64_t plat_cpu_fast(void);
 int plat_process_affinity(uint64_t mask);   // every thread of the process to the processors in mask; 1 on success
+int plat_guest_affinity(uint64_t mask);     // PS5: the game's threads only (0: back to the process's mask); 0 elsewhere
 // Runtime thread priorities on (1) or every runtime thread at the process's own priority (0); returns -1 where the
 // priorities always apply (Linux, Windows). PS5 (ps5_threads.c): MKW_THREAD_PRIO, off by default (perf.c).
 int plat_thread_priority_mode(int on);
@@ -51,6 +52,7 @@ int plat_tsc_clock_mode(int on);
 void plat_cond_probe(void);
 void plat_lock_prof_mode(int on);
 int plat_lock_fast_mode(int on);   // PS5: locks created from now on are the fast kind; returns how many exist already
+int plat_lock_prio_inherit_mode(int mode);   // PS5: 1 PI on internal/cond mutexes, 2 also PI pthread_mutex_t for PlatMutex
 int plat_pw_batch_mode(int on);
 int plat_pw_hot_mode(int on);   // write watch: hot pages stay writable (MKW_PW_HOT); -1 without a write watch
 int plat_pw_fault_batch_mode(int on);   // write watch: sequential faults unprotect a contiguous run (MKW_PW_FAULT_BATCH)
@@ -97,6 +99,7 @@ extern _Thread_local void *plat_fault_uc;
 int plat_code_file_init(const char *path, uint64_t base);
 int plat_code_check(void);
 int plat_code_init(void);
+const char *plat_code_why(int *err);   // the step plat_code_init failed at, and its errno
 // sigsample.c: each registered thread's stack (its interrupted rip first), read on the thread; emit runs on the caller.
 int plat_sample_stacks(void (*emit)(const char *name, uint32_t tid, void *const *frames, int n, void *ctx), void *ctx);   // the calling thread's name in the registry; 0 when not in it
 int plat_sample_start(uint32_t period_us, PlatSampleHook hook);   // SIGPROF to every registered thread each period
@@ -182,6 +185,9 @@ static inline uint64_t plat_scaled(PlatScale s, uint64_t t) {
     return t * s.q + (uint64_t)(((unsigned __int128)t * s.f) >> 64);
 }
 void plat_sleep_ns(uint64_t ns);          // returns no earlier than ns later; overshoot well under 1 ms
+// Frame pacing against an absolute plat_now_ns deadline: high-resolution wait, then yield across the timer's wake-up
+// margin. A deadline in the past returns immediately, so a stalled frame does not add another relative sleep.
+void plat_sleep_until_ns(uint64_t deadline);
 // Sleeps about ns on the OS's high-resolution timer without spinning: wakes up to PLAT_WAIT_LATE_NS late, never early.
 void plat_wait_ns(uint64_t ns);
 #ifdef _WIN32
@@ -206,6 +212,7 @@ int plat_mutex_trylock(PlatMutex *m);     // 1 when acquired
 void plat_mutex_unlock(PlatMutex *m);
 int plat_lock_report(int holds, char *buf, int size);   // MKW_LOCK_PROF=1: the locks waited on (holds, Linux only: kept
                                                        // while a thread slept on them) longest since the last call
+uint64_t plat_lock_waited_ns(void);   // MKW_LOCK_PROF=1: this thread's lock waits so far, summed (0 off)
 void plat_mutex_lock_shared(PlatMutex *m);
 int plat_mutex_trylock_shared(PlatMutex *m);   // 1 when acquired
 void plat_mutex_unlock_shared(PlatMutex *m);
@@ -304,6 +311,29 @@ uint64_t plat_mem_release_zero_backing(uint64_t addr, uint64_t size);
 // PS5: page-protection calls by caller since the last call (count, ns); ra 1 and 2 are the write watch's unprotect and
 // arm. Nothing elsewhere.
 void plat_mem_protect_stats(void (*emit)(uintptr_t ra, uint64_t n, uint64_t ns, void *ctx), void *ctx);
+// Running totals of page-protection calls by kind (ns) and PACK unpacks (ns), every thread, and the protection calls'
+// count (PS5; zeros elsewhere): perf.c differences them per frame for its cost ledger. Kinds: the write watch's fault
+// unprotect, arm and hold unprotect (prot_watch.c), change_locked (freeze, thaw, plat_mem_protect) and the early-read
+// watch (plat_mem_early_*).
+// Then the unit commits' steps on every thread (ps5_memory.c, fresh and unpacked alike): direct-memory allocation, the
+// private map and unmap, the fill, the fixed map; the fresh units' whole commits and their count; the waits for the
+// fault path's spin locks and the sleeps they took (ps5_spin_lock).
+enum { PLAT_MEM_COST_PROT_FAULT, PLAT_MEM_COST_PROT_ARM, PLAT_MEM_COST_PROT_HOLD, PLAT_MEM_COST_PROT_CHANGE,
+       PLAT_MEM_COST_PROT_EARLY, PLAT_MEM_COST_UNPACK, PLAT_MEM_COST_PROT_CALLS, PLAT_MEM_COST_BACK_ALLOC,
+       PLAT_MEM_COST_BACK_PRIVMAP, PLAT_MEM_COST_BACK_FILL, PLAT_MEM_COST_BACK_FIXED, PLAT_MEM_COST_BACK_FRESH,
+       PLAT_MEM_COST_BACK_FRESH_N, PLAT_MEM_COST_BACK_TOTAL, PLAT_MEM_COST_SPIN_WAIT, PLAT_MEM_COST_SPIN_SLEEPS,
+       PLAT_MEM_COST_N };
+void plat_mem_cost_ns(uint64_t out[PLAT_MEM_COST_N]);
+// The fault storm since the last call (PS5; 0 elsewhere): with min_faults or more, the busiest regions and writers into
+// out and 1; the tables are cleared either way (ps5_guest_memory.c storm_note).
+int plat_mem_storm_take(char *out, size_t cap, uint32_t min_faults);
+int plat_mem_unpack_batch_mode(int on);   // MKW_UNPACK_BATCH (PS5; -1 elsewhere)
+int plat_mem_zero_pool_mode(int on);      // MKW_ZERO_POOL (PS5; -1 elsewhere)
+int plat_mem_decommit_run_mode(int on);   // MKW_DECOMMIT_RUN (PS5; -1 elsewhere)
+int plat_mem_fill_window_mode(int on);    // MKW_FILL_WINDOW (PS5; -1 elsewhere)
+int plat_mem_map_probe(char *out, size_t cap);          // MKW_MAP_PROBE (PS5; nothing elsewhere)
+// since the last call: taken zeroed, taken not yet zeroed, missed, recycled, zeroed; units ready now (0s elsewhere)
+void plat_mem_zero_pool_stats(uint64_t out[7]);
 void plat_mem_back_causes(uint64_t out[PLAT_BACK_N]);
 int plat_mem_watch_info(uint64_t addr);
 void plat_mem_gpu_import(uint64_t addr, size_t n, int on);
@@ -313,6 +343,14 @@ uint64_t plat_mem_dmem_avail(void);                        // PS5: free direct m
 // when the scan was cut short. UINT64_MAX elsewhere, or when another scan is running.
 uint64_t plat_mem_dmem_free_total(void);
 void plat_mem_backed_summary(char *out, size_t cap);     // PS5: guest backed memory and free dmem, one line; "" elsewhere
+// MKW_BENCH's memory report (core/diag/bench_mem.c): what a platform can say about memory pressure, -1 where it cannot
+// (all of it outside the PS5, whose process and system memory bench_mem.c reads with plat_process_memory/plat_mem_info).
+typedef struct {
+    int64_t dmem_free, dmem_largest;   // PS5: free direct memory over all its areas, and its largest area (bytes)
+    int64_t guest_backed, flex_free;   // PS5: the guest's backed memory; free flexible memory (the C heap's)
+    int32_t pt_cpu_free, pt_cpu_total, pt_gpu_free, pt_gpu_total;   // PS5: page-table pool units
+} PlatMemPressure;
+void plat_mem_pressure(PlatMemPressure *p);
 size_t plat_mem_early_page_size(void);                     // protection granularity for early-read watch (4 KiB or 16 KiB)
 // Granularity of the write watch (plat_mem_written): a write anywhere in such a page reports all of its 4 KiB pages as
 // written. 16 KiB on the PS5 (PS5_MEM_PAGE) and under Linux MKW_PROT_WATCH with MKW_EARLY_16K; 4 KiB elsewhere.
@@ -343,15 +381,32 @@ typedef struct {
     uint32_t cold_ms;        // frozen at least this long, and not unpacked for this long
     uint32_t budget_us;      // stop after this long (0 none)
     int verify;              // keep each unit's bytes too and compare them on unpack (MKW_PACK_VERIFY)
+    int backoff;             // a unit unpacked again waits twice as long, each time; 2: never packed again (MKW_PACK_BACKOFF)
 } PlatPackParams;
 uint64_t plat_mem_pack(const PlatPackParams *p);   // bytes of direct memory given back
+uint64_t plat_mem_pack_range(uint64_t lo, uint64_t hi, const PlatPackParams *p);   // the same over [lo, hi) only
 void plat_mem_pack_collect(void);                  // frees the blobs of units unpacked since (the governor's thread)
 // One line for the census: what is packed now, and the packs, unpacks and skips since the last call (which resets
 // them); "" when nothing was ever packed.
 void plat_mem_pack_summary(char *out, size_t cap);
+// The cold tracker (MKW_COLD_CENSUS, MKW_PACK): hashes the game's committed 64 KiB units in turn for at most
+// budget_us; 1 when a walk over them all ends, with its line in out (time unchanged per unit, what packing the cold
+// ones would give back). With freeze_fn, a 2 MiB region whose units are all unchanged for freeze_s seconds, zero,
+// packed or not backed (one of them unchanged) is offered to it to freeze (1 frozen): MKW_PACK packs units of frozen
+// regions only.
+int plat_mem_cold_census_step(uint32_t budget_us, uint32_t freeze_s, int (*freeze_fn)(uint64_t), char *out,
+                              size_t cap);
 // When the region holding addr was frozen (memory.c mem_frozen_ms: plat_now_ms at the freeze, | 1), 0 not frozen.
 void plat_mem_frozen_ms_hook(uint32_t (*fn)(uint64_t addr));
+// Committed pages' contents dropped from RAM, their state and protection kept: they read zero when made accessible
+// again (Linux, MADV_DONTNEED). 1 on success; 0 where the platform cannot (Windows, for now).
+int plat_mem_drop(uint64_t addr, uint64_t n);
 int plat_mem_replace_anon(uint64_t addr, uint64_t n);      // fresh read-write pages over a range (Linux); 1 on success
+// A label for an anonymous range in /proc/self/smaps ("[anon:NAME]", Linux), so a memory census (tools/run/memwatch.py)
+// tells the game's memory, the runtime's and the driver's apart; a no-op elsewhere or on failure.
+void plat_mem_name(const void *p, size_t n, const char *name);
+// Bytes of the page-aligned range [p, p+n) in RAM now (mincore, Linux); -1 where it cannot be told. For diagnostics.
+int64_t plat_mem_resident(const void *p, size_t n);
 // Writes n bytes at addr through the page protection (committed pages of a reservation, even inaccessible ones), as the
 // kernel would; no fault reaches the hooks. 1 on success; 0 where the platform cannot (Windows).
 int plat_mem_poke(uint64_t addr, const void *src, size_t n);
@@ -376,10 +431,10 @@ uint64_t plat_mem_populated(uint64_t addr, uint64_t n, uint64_t (*runs)[2], uint
 // the write should run again, 0 to let the fault go on (to the crash handler). One hook per process. On Linux reads
 // that fault on an inaccessible page go to fn too (memory.c read traps).
 void plat_mem_fault_hook(int (*fn)(uint64_t addr));
-// A read or a write that faulted on a reserved, uncommitted page goes to fn before anything else (Windows' lazy commit,
-// memory.c lazy_fault): 1 when fn committed it and the access should run again. Not called on Linux, which commits on
-// touch by itself.
-void plat_mem_lazy_hook(int (*fn)(uint64_t addr));
+// A read or a write that faulted goes to fn before anything else (Windows' lazy commit, memory.c lazy_fault; write: 1
+// for a write): 1 when the page is committed now, by fn or by another thread's fault, and the access should run again.
+// Not called on Linux, which commits on touch by itself.
+void plat_mem_lazy_hook(int (*fn)(uint64_t addr, int write));
 // The fault the hook is called for, on its thread (Linux; MKW_EARLY_READ tells reads from writes and names the code):
 // a write, and the faulting instruction's address.
 extern _Thread_local int plat_fault_write;
@@ -402,6 +457,9 @@ typedef struct {
     uintptr_t ret;             // rip in no module: the word at rsp, the caller's return address after a wild call
 } PlatCrash;
 void plat_crash_hook(void (*fn)(const PlatCrash *c));
+// Windows: is hardware-enforced stack protection (CET shadow stacks) on for this process: 1 yes, 0 no, -1 not
+// reported (older Windows, and always on Linux). Logged at start: a silent 0xC0000409 exit was seen only on Windows.
+int plat_shadow_stack(void);
 int plat_mem_read(uint64_t addr, void *out, size_t n);    // copies n bytes, 0 instead of faulting on unmapped memory
 int plat_mem_readable(uint64_t addr, uint64_t n);         // every page of [addr, addr + n) can be read; no fault
 void *plat_aligned_alloc(size_t size, size_t align);      // free with plat_aligned_free; NULL on failure
@@ -472,6 +530,9 @@ static inline int64_t plat_ftell64(FILE *f) { return (int64_t)ftello(f); }
 #endif
 void plat_file_delete(const char *path);
 int64_t plat_file_size(const char *path);                 // bytes of a file, -1 when missing or unreadable
+// Last write time of a file or a directory in the OS's units (as PlatFileId.write_time), only to compare two paths of
+// one volume; 0 when missing. A directory's moves when an entry in it is created, renamed or removed.
+uint64_t plat_path_write_time(const char *path);
 int plat_file_set_readonly(const char *path, int on);     // sets or clears the read-only attribute; 1 on success
 // An exclusive lock on path (created if missing), held until the process ends: 1 taken, 0 when another process holds
 // it, -1 when the file cannot be opened. The OS drops it when the process dies, however it dies.
@@ -495,6 +556,9 @@ void plat_file_close(PlatFile *f);
 // Bytes read at off (0 at or past the end of the file), -1 on an I/O error, -2 when the OS refused to write into buf
 // (a read-only page).
 int64_t plat_file_pread(PlatFile *f, void *buf, uint32_t n, uint64_t off);
+// A read-write file of the runtime's own in dir, gone when the process ends however it ends (Linux: never linked);
+// NULL where the platform cannot (Windows, for now). For pages taken out of RAM (core/memory/memory_spill.c).
+PlatFile *plat_file_scratch(const char *dir);
 // What changes when the file is replaced or written: its volume, file id, size, last write and creation (on Linux,
 // status change) times in the OS's units. 0 on failure.
 typedef struct { uint64_t volume, file_id, size, write_time, create_time; } PlatFileId;
@@ -598,6 +662,9 @@ void plat_gpu_load(PlatLoad *l, float *load_pct, float *vram_used_mb);
 // its RAM), for the adapter with Vulkan's vendor and device ids (Linux: amdgpu's mem_info_vram_total) or deviceLUID
 // (Windows: DXGI's DedicatedVideoMemory). 0 when unknown.
 uint64_t plat_gpu_vram_mib(uint32_t vendor, uint32_t device, const uint8_t *luid);
+// Dedicated video memory this process uses as the OS counts it, in MiB (Windows: DXGI QueryVideoMemoryInfo, local
+// segment, for the adapter plat_gpu_vram_mib saw); 0 when unknown (Linux).
+uint64_t plat_gpu_process_vram_mib(void);
 // Physical memory in MB: in use and installed on the machine, and this process's working set.
 void plat_mem_info(float *used_mb, float *total_mb, float *proc_mb);
 // This process's memory in bytes: resident (the working set) and private (Windows: committed private bytes; Linux: the
@@ -605,4 +672,7 @@ void plat_mem_info(float *used_mb, float *total_mb, float *proc_mb);
 void plat_process_memory(uint64_t *resident, uint64_t *private_bytes);
 // Hands the C heap's free pages back to the system after a large release of small blocks.
 void plat_heap_trim(void);
+int plat_heap_trim_available(void);   // PS5: the SDK has ps5_heap_trim (ps5_sys.c); 1 elsewhere
+// The C heap in bytes: in use, free inside it, and what it has mapped (all arenas); 0 when unknown (Windows).
+void plat_heap_stats(uint64_t *in_use, uint64_t *free_bytes, uint64_t *mapped);
 
