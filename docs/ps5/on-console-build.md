@@ -90,13 +90,15 @@ where it stopped.
 3. **Native lifter.** Done for the builder's path (01/12/2026): `rlift`'s `rlift gen` writes output
    byte-identical to `recomp/gen.py`'s for 1.0.0 and 1.8.0, in 11-14 s instead of 56-66 s on the PC. Left: mods,
    spans, non-default options, and building `rlift` for the PS5.
-4. **Native shader translator.** Port `sm86/` to C the same way. Its decoder reads a spec that only NVIDIA's
-   `nvdisasm` can produce, which cannot run on the console. Decided 01/12/2026: a hand-written SM86 decoder (our own
-   code, MKW's instruction forms), checked against the spec decoder on the PC; then the translator. The last step,
-   GLSL to SPIR-V, is done: shaderc runs in a title and matches the PC (01/12/2026, see *shaderc on the console*). Also port the small steps: `.nup` reading,
-   `romfs.nup` and `spirv.nup` writing (`nup_reader.py`, `nup_writer.py`). The link and sign after lld are done:
-   `ps5link/` (our own C, MIT) writes the module and the fake SELF byte-identical to PS5_Vulkan's GPL
-   `ps5-native-tool` (01/12/2026).
+4. **Native shader translator.** Done on the PC (01/12/2026): the hand-written SM86 decoder (,
+   our own code, checked against the spec decoder) and the C11 translator in  turn code, control and
+   optional `.c1` buffers into GLSL and reflection in memory, with per-call state and no Python, NVIDIA files or
+   compiler at run time. Program, flow, instruction-area and final output checks match the Python reference on all
+   11,561 programs of 1.0.0 and 11,604 of 1.8.0 (`tools/shaders/native_check.py`, `glsl_hash.py --native`);
+   1.0.0 translates in 14 s on 8 threads against Python's 161 s. GLSL to SPIR-V is done too: shaderc runs in a title
+   and matches the PC (see *shaderc on the console*). Still to port: `.nup` reading, `romfs.nup` and `spirv.nup`
+   writing (`nup_reader.py`, `nup_writer.py`). The link and sign after lld are done: `ps5link/` (our own C, MIT)
+   writes the module and the fake SELF byte-identical to PS5_Vulkan's GPL `ps5-native-tool` (01/12/2026).
 5. **The button.** "Build on this PS5" in the placeholder: pick the dump, then run check, lift, compile, link,
    shaders and install, with progress, cancel and resume (cached by input hash).
 6. **Generic recipes.** Write down what another recomp would provide (`recipe.json`, runtime archive, generators),

@@ -6,15 +6,12 @@ Ryujinx's ShaderHeader.cs (MIT): word 0 type/version/stage, PS input map words 6
 component), PS output targets word 18 (4 enable bits per render target), sample mask and depth word 19.
 """
 
+import os
 import struct
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "decode"))
-
-import sass_decode
-import sass_spec
 
 SPH_SIZE = 0x80
 STAGES = {1: "vs", 2: "tcs", 3: "tes", 4: "gs", 5: "ps"}
@@ -82,8 +79,25 @@ CACHE_WORDS = 20_000  # per process (~2 KB each: 200 000 x 16 processes ran out 
 
 
 class Decoder:
-    def __init__(self, spec_path: Path) -> None:
-        self.spec = sass_spec.Spec(str(spec_path))
+    def __init__(self, spec_path: Path | None = None, backend: str | None = None) -> None:
+        self.backend = backend or os.environ.get("SM86_DECODER", "hand")
+        if self.backend == "hand":
+            sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "native"))
+            from decoder import NativeDecoder
+
+            self._decode = NativeDecoder().decode
+            self.spec = None
+        elif self.backend == "spec":
+            sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "decode"))
+            import sass_decode
+            import sass_spec
+
+            self.spec = sass_spec.Spec(
+                str(spec_path or Path(__file__).resolve().parents[3] / "build/sm86/instructions.json")
+            )
+            self._decode = lambda word: sass_decode.decode(self.spec, word)
+        else:
+            raise ValueError(f"unknown SM86 decoder {self.backend!r}; expected hand or spec")
         self.cache: dict[int, object] = {}  # word -> decoded: 1.8 M distinct words in 4.7 M (30/10/2026)
 
     def program(self, code: bytes, stage: str) -> tuple[Sph | None, list[Insn]]:
@@ -97,7 +111,7 @@ class Decoder:
             word = int.from_bytes(code[pc : pc + 16], "little")
             d = self.cache.get(word)
             if d is None:
-                d = sass_decode.decode(self.spec, word)
+                d = self._decode(word)
                 if len(self.cache) >= CACHE_WORDS:
                     self.cache.clear()
                 self.cache[word] = d

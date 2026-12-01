@@ -5,7 +5,7 @@ SPIR-V (glslc) and is checked by spirv-val; the census groups failures by the in
 handled yet, ranked by how many programs each blocks.
 
 Usage: uv run tools/shaders/translate.py [--shaders build/shaders] [--out build/spirv] [--stage ps] [--top N]
-                                         [--dumped DIR] [--spec FILE] [--glslc PATH] [--no-validate] [--progress]
+                                         [--dumped DIR] [--spec FILE] [--glslc PATH] [--no-validate] [--progress] [--native]
 Writes <out>/<key>.{glsl,spv,res.json,result} and <out>/failed.tsv (each failure reason with its programs). A program whose GLSL comes out the same as in the last pass keeps its
 SPIR-V and result without glslc or spirv-val (glslc is ~75 % of the time: 196 ms a program, 30/10/2026), so after a
 translator change only the programs it touched are compiled again; --full compiles everything. The GLSL's sha256 also
@@ -34,9 +34,11 @@ from glsl import int_hints
 from extract import sph_stage, trim
 from program import Decoder
 from shaderc_lib import Shaderc
+from native_lib import NativeError, Translator
 
 GLSLC_STAGE = {"ps": "frag", "vs": "vert", "cs": "comp", "task": "task", "mesh": "mesh"}
 _dec = None
+_native: Translator | None = None
 _shaderc: Shaderc | None = None  # libshaderc in this process when found; else one glslc a program
 
 
@@ -45,23 +47,36 @@ GLSLC = "glslc"
 VALIDATE = True
 
 
-def init(spec: Path = SPEC, glslc: str = GLSLC, validate: bool = True) -> None:
+def init(spec: Path = SPEC, glslc: str = GLSLC, validate: bool = True, native: Path | None = None) -> None:
     """Each worker: the decoder, and the compiler settings of --glslc and --no-validate (workers do not see main's)."""
-    global _dec, GLSLC, VALIDATE, _shaderc
-    _dec = Decoder(spec)
+    global _dec, _native, GLSLC, VALIDATE, _shaderc
+    _native = Translator(native) if native else None
+    _dec = None if native else Decoder(spec)
     GLSLC, VALIDATE = glslc, validate
     _shaderc = Shaderc.near(glslc)
 
 
 def translator_hash(spec: Path = SPEC) -> str:
-    """What a program's result depends on besides the program: the translator, the decoder and its specification.
+    """What a program's result depends on besides the program: the translator and selected decoder (including the specification for the oracle).
     A pass with the same hash and an unchanged program reuses <key>.done without decoding or translating (decoding
     was 33 ms a program, ~1 min a pass over 11 561 programs, 31/10/2026)."""
     h = hashlib.sha256()
     files = sorted((ROOT / "sm86/translate").rglob("*.py")) + sorted((ROOT / "sm86/decode").rglob("*.py"))
-    for f in [*files, ROOT / "tools/shaders/extract.py", ROOT / "tools/shaders/translate.py"]:
+    for f in [
+        *files,
+        ROOT / "tools/shaders/extract.py",
+        ROOT / "tools/shaders/translate.py",
+        ROOT / "tools/shaders/native_lib.py",
+    ]:
         h.update(f.read_bytes())
-    h.update(f"{spec.stat().st_size} {spec.stat().st_mtime_ns}".encode())
+    backend = os.environ.get("SM86_DECODER", "hand")
+    h.update(backend.encode())
+    if backend == "spec":
+        h.update(f"{spec.stat().st_size} {spec.stat().st_mtime_ns}".encode())
+    else:
+        for f in sorted((ROOT / "sm86/native").glob("*")):
+            if f.suffix in (".c", ".h", ".py"):
+                h.update(f.read_bytes())
     h.update(str(os.environ.get("SM86_SPEC", "0") == "1").encode())  # glsl/core.py SPEC_ON
     return h.hexdigest()
 
@@ -102,22 +117,30 @@ def translate_one(
     sha: str, stage: str, code: bytes, key: str, out: str, full: bool, ctl: bytes, c1: bytes = b"", prev_sum: str = ""
 ) -> tuple[str, str]:
     """(verdict, sha256 of the GLSL or "" when there is none)."""
-    sph, insns = _dec.program(code, stage)
-    try:
-        src, refl = glsl.translate(sph, insns, stage, glsl.compute_shape(ctl) if stage == "cs" else None, c1)
-    except glsl.Unsupported as e:
-        return f"unsupported: {e}", ""
-    except (KeyError, ValueError, IndexError) as e:  # a translator bug in one program must not stop the census
-        return f"error: {type(e).__name__} {e}", ""
-    refl.update(int_hints.hints(src, stage, refl))  # integer inputs and outputs for the setup's prewarm
-    if stage == "cs":
-        # The NVN2 c0 table's counts (runtime gfx_shader_refl.c cs_res), which the runtime otherwise reads from the
-        # control section the game passes: the prewarm loads programs by key alone, and without them a compute
-        # pipeline read its buffers from the wrong slots (0cb78db5 looped 65 536 times, 412 ms a frame, 18/11/2026).
-        refl["cs_table"] = ",".join(str(ctl[o]) for o in (0xB1, 0xB2, 0xB3, 0xB6, 0xA9))
-    cs_src = refl.pop("cs_glsl", None)
+    if _native:
+        try:
+            src, refl, cs_src = _native.translate(
+                code, ctl, stage, c1, driver=True, specialize=os.environ.get("SM86_SPEC", "0") == "1"
+            )
+        except NativeError as e:
+            return f"unsupported: {e}", ""
+    else:
+        sph, insns = _dec.program(code, stage)
+        try:
+            src, refl = glsl.translate(sph, insns, stage, glsl.compute_shape(ctl) if stage == "cs" else None, c1)
+        except glsl.Unsupported as e:
+            return f"unsupported: {e}", ""
+        except (KeyError, ValueError, IndexError) as e:  # a translator bug in one program must not stop the census
+            return f"error: {type(e).__name__} {e}", ""
+        refl.update(int_hints.hints(src, stage, refl))  # integer inputs and outputs for the setup's prewarm
+        if stage == "cs":
+            # The NVN2 c0 table's counts (runtime gfx_shader_refl.c cs_res), which the runtime otherwise reads from the
+            # control section the game passes: the prewarm loads programs by key alone, and without them a compute
+            # pipeline read its buffers from the wrong slots (0cb78db5 looped 65 536 times, 412 ms a frame, 18/11/2026).
+            refl["cs_table"] = ",".join(str(ctl[o]) for o in (0xB1, 0xB2, 0xB3, 0xB6, 0xA9))
+        cs_src = refl.pop("cs_glsl", None)
     gl, spv, res = Path(out, f"{key}.glsl"), Path(out, f"{key}.spv"), Path(out, f"{key}.result")
-    if cs_src is not None:   # task/mesh as compute, for devices without mesh shaders
+    if cs_src is not None:  # task/mesh as compute, for devices without mesh shaders
         cs_gl, cs_spv = Path(out, f"{key}.cs.glsl"), Path(out, f"{key}.cs.spv")
         if full or not cs_spv.exists() or not cs_gl.exists() or cs_gl.read_text() != cs_src:
             put(cs_gl, cs_src)
@@ -191,8 +214,11 @@ def main() -> None:
     ap.add_argument("--shaders", type=Path, default=ROOT / "build/shaders")
     ap.add_argument("--out", type=Path, default=ROOT / "build/spirv")
     ap.add_argument("--stage", help="only this stage (ps, vs, cs...)")
-    ap.add_argument("--task-mesh", action="store_true",
-                    help="only the task and mesh programs (control+0x56: 6, 7), which the index lists as vs or tes?")
+    ap.add_argument(
+        "--task-mesh",
+        action="store_true",
+        help="only the task and mesh programs (control+0x56: 6, 7), which the index lists as vs or tes?",
+    )
     ap.add_argument("--top", type=int, default=25)
     ap.add_argument(
         "--sample",
@@ -203,7 +229,15 @@ def main() -> None:
     ap.add_argument("--dumped-only", action="store_true", help="with --dumped: only those programs")
     ap.add_argument("--full", action="store_true", help="compile every program, also those whose GLSL is unchanged")
     ap.add_argument("--dumped", type=Path, help="also the <key>.{ctl,code} a run dumped (MKW_SPIRV_DUMP)")
-    ap.add_argument("--spec", type=Path, default=SPEC, help="the SM86 spec (sm86/spec/spec.py)")
+    ap.add_argument(
+        "--decoder",
+        choices=("hand", "spec"),
+        default=os.environ.get("SM86_DECODER", "hand"),
+        help="hand-written C decoder or local specification oracle",
+    )
+    ap.add_argument("--spec", type=Path, default=SPEC, help="local oracle specification (only with --decoder spec)")
+    ap.add_argument("--native", action="store_true", help="use the prebuilt C translator, without Python passes")
+    ap.add_argument("--native-library", type=Path, default=ROOT / "build/sm86-translator/libsm86.so")
     ap.add_argument("--glslc", default=GLSLC, help="the glslc to run (the player's setup ships its own)")
     ap.add_argument("--no-validate", action="store_true", help="no spirv-val: the player's setup ships none")
     ap.add_argument("--progress", action="store_true", help="a line 'progress <done> <total>' every 100 programs")
@@ -211,6 +245,7 @@ def main() -> None:
     # the specialization constants (5.4 s); one per processor ended in the job's OOM at 6.7 GB (01/11/2026).
     ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) // 2), help="parallel translations")
     args = ap.parse_args()
+    os.environ["SM86_DECODER"] = args.decoder
     args.out.mkdir(parents=True, exist_ok=True)
     with (args.shaders / "index.csv").open() as f:
         rows = [r for r in csv.DictReader(f) if not args.stage or r["stage"] == args.stage]
@@ -219,7 +254,10 @@ def main() -> None:
     rows.sort(key=lambda r: -int(r["code_bytes"]))  # largest first: no long tail on one core at the end
     if args.sample and args.sample < len(rows):
         rows = rows[:: len(rows) // args.sample][: args.sample]
+    native = args.native_library.resolve() if args.native else None
     th = translator_hash(args.spec)
+    if native:
+        th = hashlib.sha256((th + "native").encode() + native.read_bytes()).hexdigest()
     jobs = (
         []
         if args.dumped_only
@@ -231,11 +269,11 @@ def main() -> None:
             jobs.append((code.stem, stage, str(args.dumped), str(args.out), args.full, th))
     # main compiles this one itself: it needs --glslc and --no-validate too, or the player's setup, which has neither
     # glslc nor spirv-val on PATH, fails here (Windows, v0.1.2 before release, 09/11/2026)
-    init(args.spec, args.glslc, not args.no_validate)
+    init(args.spec, args.glslc, not args.no_validate, native)
     write_mesh_cs_vs(args.out)
     results = Counter()
     failed: dict[str, list[str]] = {}
-    init_args = (args.spec, args.glslc, not args.no_validate)
+    init_args = (args.spec, args.glslc, not args.no_validate, native)
     with ProcessPoolExecutor(args.jobs, initializer=init, initargs=init_args) as pool:
         for n, (sha, why) in enumerate(pool.map(work, jobs), 1):
             if args.progress and (n % 100 == 0 or n == len(jobs)):
