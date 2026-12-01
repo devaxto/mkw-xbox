@@ -201,6 +201,7 @@ build/mkw
 | Folder | Contents |
 |---|---|
 | [recomp/](recomp/README.md) | The generator: AArch64 → C |
+| [rlift/](rlift/README.md) | `rlift`, the generator in C (byte-identical to `recomp/gen.py`), for building on the PS5 without Python |
 | [runtime/](runtime/README.md) | What plays the console: kernel, memory, SDK replacements, NVN2 over Vulkan, audio, input, Pit Stop and launcher |
 | [sm86/](sm86/README.md) | The shader translator: SM86 SASS → GLSL → SPIR-V |
 | [tools/](tools/README.md) | Analysis, setup, build, PS5 packaging, game runs and diagnostics |

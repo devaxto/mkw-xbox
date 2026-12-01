@@ -1,0 +1,32 @@
+--- a/clang/tools/driver/driver.cpp
++++ b/clang/tools/driver/driver.cpp
+@@ -233,7 +233,29 @@
+   return 1;
+ }
+ 
++static int clang_main_impl(int Argc, char **Argv,
++                           const llvm::ToolContext &ToolContext);
++
++#ifdef __SCE__
++#include "llvm/Support/thread.h"
++// A PS5 payload's main thread has a small fixed stack that getrlimit/setrlimit do not describe, so clang's
++// 8 MiB stack checks (noteBottomOfStack, ensureSufficientStack) cannot see the limit and cc1 overflows it on the
++// big generated functions (exit 139 after 16.9 s on main_0149.c, 01/12/2026). Run the whole driver on a thread
++// with a 64 MiB stack instead, well above clang's own 8 MiB threshold.
++int clang_main(int Argc, char **Argv, const llvm::ToolContext &ToolContext) {
++  int Ret = 1;
++  llvm::thread T(std::optional<unsigned>(64u << 20), [&] { Ret = clang_main_impl(Argc, Argv, ToolContext); });
++  T.join();
++  return Ret;
++}
++#else
+ int clang_main(int Argc, char **Argv, const llvm::ToolContext &ToolContext) {
++  return clang_main_impl(Argc, Argv, ToolContext);
++}
++#endif
++
++static int clang_main_impl(int Argc, char **Argv,
++                           const llvm::ToolContext &ToolContext) {
+   noteBottomOfStack();
+   llvm::setBugReportMsg("PLEASE submit a bug report to " BUG_REPORT_URL
+                         " and include the crash backtrace, preprocessed "
