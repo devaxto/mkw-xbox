@@ -21,6 +21,7 @@
 #include "../rlift/glue.h"
 #include "compile.h"
 #include "link.h"
+#include "../ps5link/zalloc.h"
 
 #define GEN "/mem/gen"   // rlift's output folder: never created, every file goes through the sink
 
@@ -130,8 +131,16 @@ typedef struct {
     Args cc1;           // cc1-lift.txt
     BuildLog log;
     void *log_ctx;
+    BuildProgress progress;
+    volatile int *cancel;
+    long nc;            // .c files the lift handed over
     double t0, compile_s;
 } Build;
+
+static int is_c(const char *p) {
+    size_t l = strlen(p);
+    return l > 2 && !strcmp(p + l - 2, ".c");
+}
 
 static int sink(void *ctx, const char *path, const char *text, size_t len) {
     Build *b = ctx;
@@ -144,14 +153,10 @@ static int sink(void *ctx, const char *path, const char *text, size_t len) {
     memcpy(f->text, text, len);
     f->text[len] = 0;
     f->len = len;
+    b->nc += is_c(path);
     pthread_cond_broadcast(&b->more);
     pthread_mutex_unlock(&b->lock);
     return 0;
-}
-
-static int is_c(const char *p) {
-    size_t l = strlen(p);
-    return l > 2 && !strcmp(p + l - 2, ".c");
 }
 
 static const char *base_name(const char *p) {
@@ -168,6 +173,7 @@ static void *compiler(void *arg) {
             pthread_cond_wait(&b->more, &b->lock);
             while (b->next < b->n && !is_c(b->files[b->next].path)) b->next++;
         }
+        if (b->cancel && *b->cancel && !b->err[0]) snprintf(b->err, sizeof b->err, "cancelled");
         if (b->next >= b->n || b->err[0]) {
             pthread_mutex_unlock(&b->lock);
             return NULL;
@@ -203,8 +209,9 @@ static void *compiler(void *arg) {
             b->failed++;
             if (!b->err[0]) snprintf(b->err, sizeof b->err, "compiling %s failed: %.1800s", path, diag ? diag : "");
         }
-        long done = b->compiled;
+        long done = b->compiled, total = b->closed ? b->nc : -1;
         pthread_mutex_unlock(&b->lock);
+        if (b->progress) b->progress(b->log_ctx, "Compiling the game code", done, total);
         if (o && done % 25 == 0) say(b->log, b->log_ctx, "compiled %ld chunks, %.0f s", done, now() - b->t0);
         free(diag);
         free(path);
@@ -242,12 +249,124 @@ static int write_file(const char *path, const void *data, size_t n) {
     return fclose(f) == 0 && ok;
 }
 
+
+// ---- prepare_ps5.py's checks of the final link, and mkw.sym ----
+
+typedef void (*SymFn)(void *ctx, unsigned type, unsigned bind, unsigned shndx, uint64_t value, const char *name,
+                      uint64_t sh_flags);
+
+// Every symbol of the ELF's sections of type `want` (2 symtab, 11 dynsym): prepare_ps5.py's _iter_elf_symbols.
+static void elf_symbols(const uint8_t *d, size_t n, uint32_t want, SymFn fn, void *ctx) {
+#define R16(o) ((uint16_t)(d[o] | d[(o) + 1] << 8))
+#define R32(o) ((uint32_t)R16(o) | (uint32_t)R16((o) + 2) << 16)
+#define R64(o) ((uint64_t)R32(o) | (uint64_t)R32((o) + 4) << 32)
+    if (n < 64 || memcmp(d, "\x7f" "ELF", 4) || d[4] != 2 || d[5] != 1) return;
+    uint64_t shoff = R64(40);
+    unsigned shent = R16(58), shnum = R16(60);
+    if (!shoff || !shnum || shoff + (uint64_t)shnum * shent > n) return;
+    for (unsigned i = 0; i < shnum; i++) {
+        uint64_t h = shoff + (uint64_t)i * shent;
+        if (R32(h + 4) != want) continue;
+        uint32_t link = R32(h + 40);
+        if (link >= shnum) continue;
+        uint64_t off = R64(h + 24), size = R64(h + 32), ent = R64(h + 56) ? R64(h + 56) : 24;
+        uint64_t lh = shoff + (uint64_t)link * shent, str = R64(lh + 24), strn = R64(lh + 32);
+        for (uint64_t at = off; at + 24 <= off + size && at + 24 <= n; at += ent) {
+            uint32_t nm = R32(at);
+            if (nm >= strn || str + nm >= n) continue;
+            unsigned info = d[at + 4], shndx = R16(at + 6);
+            uint64_t flags = 0 < shndx && shndx < shnum ? R64(shoff + (uint64_t)shndx * shent + 8) : 0;
+            fn(ctx, info & 0xF, info >> 4, shndx, R64(at + 8), (const char *)d + str + nm, flags);
+        }
+    }
+#undef R16
+#undef R32
+#undef R64
+}
+
+typedef struct {
+    char **v;
+    size_t n, cap;
+} Strs;
+
+static void strs_add(Strs *l, const char *s, size_t len) {
+    if (l->n == l->cap) l->v = realloc(l->v, sizeof *l->v * (l->cap = l->cap ? l->cap * 2 : 1024));
+    l->v[l->n] = malloc(len + 1);
+    memcpy(l->v[l->n], s, len);
+    l->v[l->n++][len] = 0;
+}
+
+static int cmp_strp(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+
+static void undefined_dynsym(void *ctx, unsigned type, unsigned bind, unsigned shndx, uint64_t value, const char *name,
+                             uint64_t sh_flags) {
+    (void)type, (void)bind, (void)value, (void)sh_flags;
+    size_t l = strcspn(name, "@");   // without the @version
+    if (l && !shndx) strs_add(ctx, name, l);
+}
+
+static void defined_dynsym(void *ctx, unsigned type, unsigned bind, unsigned shndx, uint64_t value, const char *name,
+                           uint64_t sh_flags) {
+    (void)type, (void)bind, (void)value, (void)sh_flags;
+    size_t l = strcspn(name, "@");
+    if (l && shndx) strs_add(ctx, name, l);
+}
+
+typedef struct {
+    uint64_t addr;
+    char *name;
+} SymLine;
+
+typedef struct {
+    SymLine *v;
+    size_t n, cap;
+} SymLines;
+
+static void host_function(void *ctx, unsigned type, unsigned bind, unsigned shndx, uint64_t value, const char *name,
+                          uint64_t sh_flags) {
+    SymLines *l = ctx;
+    if (!*name || !strncmp(name, "f_", 2) || !shndx || shndx >= 0xFF00) return;   // lifted guest functions out
+    if (!(sh_flags & 0x4) && type != 2) return;                                   // code or STT_FUNC
+    if (bind > 2) return;
+    if (l->n == l->cap) l->v = realloc(l->v, sizeof *l->v * (l->cap = l->cap ? l->cap * 2 : 4096));
+    l->v[l->n++] = (SymLine){value, strdup(name)};
+}
+
+static int cmp_symline(const void *a, const void *b) {
+    const SymLine *x = a, *y = b;
+    if (x->addr != y->addr) return x->addr < y->addr ? -1 : 1;
+    return strcmp(x->name, y->name);
+}
+
+// mkw.sym: "<hex address> <name>" for the image's host functions, sorted, each pair once (write_mkw_sym)
+static int write_sym(const char *path, const uint8_t *pie, size_t n, size_t *count) {
+    SymLines l = {0};
+    elf_symbols(pie, n, 2, host_function, &l);
+    qsort(l.v, l.n, sizeof *l.v, cmp_symline);
+    FILE *f = fopen(path, "w");
+    size_t k = 0;
+    for (size_t i = 0; i < l.n; i++) {
+        if (i && l.v[i].addr == l.v[i - 1].addr && !strcmp(l.v[i].name, l.v[i - 1].name)) continue;
+        if (f) fprintf(f, "%llx %s\n", (unsigned long long)l.v[i].addr, l.v[i].name);
+        k++;
+    }
+    for (size_t i = 0; i < l.n; i++) free(l.v[i].name);
+    free(l.v);
+    *count = k;
+    return f && fclose(f) == 0;
+}
+
+static int has_str(Strs *sorted, const char *s) {
+    return bsearch(&s, sorted->v, sorted->n, sizeof *sorted->v, cmp_strp) != NULL;
+}
+
 int ps5build_run(const BuildOptions *o, char *err, size_t errn) {
     Build b;
     memset(&b, 0, sizeof b);
     pthread_mutex_init(&b.lock, NULL);
     pthread_cond_init(&b.more, NULL);
     b.log = o->log, b.log_ctx = o->log_ctx;
+    b.progress = o->progress, b.cancel = o->cancel;
     b.t0 = now();
     int ok = 0, nth = o->compile_jobs > 0 ? o->compile_jobs : 8;
     pthread_t *th = NULL;
@@ -259,6 +378,7 @@ int ps5build_run(const BuildOptions *o, char *err, size_t errn) {
     size_t combined_n = 0, pie_n = 0, module_n = 0, self_n = 0;
     Ps5Stub *stubs = NULL;
     size_t nstubs = 0;
+    Strs exported = {0};   // what the modules a title loads export
     char path[4200];
 #define FAIL(...) do { snprintf(err, errn, __VA_ARGS__); goto done; } while (0)
 
@@ -296,7 +416,7 @@ int ps5build_run(const BuildOptions *o, char *err, size_t errn) {
         goto done;
 
     // 1+2: the lift on its own threads, the compiles on theirs, overlapping
-    th = calloc((size_t)nth, sizeof *th);
+    th = zcalloc((size_t)nth, sizeof *th);
     pthread_attr_t at;
     pthread_attr_init(&at);
     pthread_attr_setstacksize(&at, 16u << 20);   // clang recurses on the chunks' long functions
@@ -318,6 +438,8 @@ int ps5build_run(const BuildOptions *o, char *err, size_t errn) {
     pthread_mutex_unlock(&b.lock);
     for (int i = 0; i < nth; i++) pthread_join(th[i], NULL);
     if (b.err[0]) FAIL("%s", b.err);
+    if (o->cancel && *o->cancel) FAIL("cancelled");
+    if (o->progress) o->progress(o->log_ctx, "Linking", 0, 0);
     say(b.log, b.log_ctx, "lift done at %.0f s; %ld chunks compiled at %.0f s (%.0f compile-seconds)", lift_end,
         b.compiled, now() - b.t0, b.compile_s);
 
@@ -356,7 +478,7 @@ int ps5build_run(const BuildOptions *o, char *err, size_t errn) {
     }
 
     // 3: the links. Objects in prepare_ps5.py's order: per module in layout order its .c files by name, then modules.o
-    objs = calloc((size_t)b.n + 1, sizeof *objs);
+    objs = zcalloc((size_t)b.n + 1, sizeof *objs);
     long nobj = 0;
     for (int m = 0; m < nnames; m++) {
         char prefix[64];
@@ -443,6 +565,10 @@ int ps5build_run(const BuildOptions *o, char *err, size_t errn) {
         }
         stubs = realloc(stubs, sizeof *stubs * (nstubs + 1));
         int sok = stub_read((const uint8_t *)so, sn, &stubs[nstubs], err, errn);
+        // a title loads neither of these, so what only they define stays null at run time (IGNORED_NULL_LIBS)
+        const char *base = strrchr(line, '/') ? strrchr(line, '/') + 1 : line;
+        if (sok && strcmp(base, "libkernel_sys.so") && strcmp(base, "libScePosixForWebKit.so"))
+            elf_symbols((const uint8_t *)so, sn, 11, defined_dynsym, &exported);
         free(so);
         if (!sok) {
             free(st);
@@ -451,6 +577,33 @@ int ps5build_run(const BuildOptions *o, char *err, size_t errn) {
         nstubs++;
     }
     free(st);
+    {   // the checks prepare_ps5.py makes on llvm-pie.elf, then mkw.sym
+        Strs undef = {0}, def = {0};
+        elf_symbols((const uint8_t *)pie, pie_n, 11, undefined_dynsym, &undef);
+        elf_symbols((const uint8_t *)pie, pie_n, 11, defined_dynsym, &def);
+        qsort(exported.v, exported.n, sizeof *exported.v, cmp_strp);
+        qsort(def.v, def.n, sizeof *def.v, cmp_strp);
+        qsort(undef.v, undef.n, sizeof *undef.v, cmp_strp);
+        snprintf(path, sizeof path, "%s/link-checks.txt", o->kit);
+        char *checks = slurp(path, NULL);
+        int bad_locale = checks && strstr(checks, "localeconv") && has_str(&undef, "localeconv");
+        free(checks);
+        char nulls[1024] = "";
+        size_t nn = 0;
+        for (size_t i = 0; i < undef.n; i++)
+            if ((!i || strcmp(undef.v[i], undef.v[i - 1])) && !has_str(&exported, undef.v[i]) && !has_str(&def, undef.v[i]) &&
+                nn++ < 20)
+                snprintf(nulls + strlen(nulls), sizeof nulls - strlen(nulls), " %s", undef.v[i]);
+        for (size_t i = 0; i < undef.n; i++) free(undef.v[i]);
+        for (size_t i = 0; i < def.n; i++) free(def.v[i]);
+        free(undef.v), free(def.v);
+        if (bad_locale) FAIL("localeconv is not bound to libps5platform's ps5_localeconv");
+        if (nn) FAIL("unresolved null runtime imports in ELF:%s", nulls);
+        size_t nsym;
+        snprintf(path, sizeof path, "%s/mkw.sym", o->out);
+        if (!write_sym(path, (const uint8_t *)pie, pie_n, &nsym)) FAIL("cannot write %s", path);
+        say(b.log, b.log_ctx, "mkw.sym: %zu host symbols", nsym);
+    }
     ModuleOptions mopt = {"eboot.elf", 0x02000009, 0x08050001, NULL, 0};
     module = module_write((const uint8_t *)pie, pie_n, stubs, nstubs, &mopt, &module_n, err, errn);
     if (!module) goto done;
@@ -462,7 +615,7 @@ int ps5build_run(const BuildOptions *o, char *err, size_t errn) {
         snprintf(path, sizeof path, "%s/eboot.elf", o->out);
         write_file(path, module, module_n);
     }
-    snprintf(path, sizeof path, "%s/eboot.bin", o->out);
+    snprintf(path, sizeof path, "%s/%s", o->out, o->eboot_name ? o->eboot_name : "eboot.bin");
     double tw = now();
     if (!write_file(path, self, self_n)) FAIL("cannot write %s", path);
     say(b.log, b.log_ctx, "wrote %s (%zu bytes) in %.1f s; total %.0f s", path, self_n, now() - tw, now() - b.t0);
@@ -474,6 +627,8 @@ done:
     free(b.files), free(objs), free(th);
     for (int i = 0; i < nnames; i++) free(names[i]);
     for (size_t i = 0; i < nstubs; i++) stub_free(&stubs[i]);
+    for (size_t i = 0; i < exported.n; i++) free(exported.v[i]);
+    free(exported.v);
     free(stubs), free(combined), free(pie), free(module), free(self);
     args_free(&b.cc1), args_free(&tab), args_free(&r_args), args_free(&f_args);
     return ok ? 0 : 1;

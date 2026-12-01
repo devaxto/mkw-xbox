@@ -28,6 +28,7 @@ build/ps5link/ps5link self eboot.elf eboot.bin
 | `self.c`, `self.h` | The fake-SELF writer: header, two segments per stored program header (zeroed block-digest table, data), the ELF headers, extended info with the SHA-256 of the ELF the SELF rebuilds, meta, version records |
 | `sha1.c`, `sha1.h` | SHA-1 from FIPS 180-4 (import NIDs and the build ID) |
 | `sha256.c`, `sha256.h` | SHA-256 from FIPS 180-4 (the SELF's digest) |
+| `zalloc.h` | `zcalloc`, a calloc that surely zeroes: a PS5 title's heap handed back large recycled blocks with old data in them |
 | `main.c` | The `ps5link` command: `link` (the tool's options) and `self` |
 | `build.py` | Builds `build/ps5link/ps5link` for the PC |
 | `check.py` | Runs `ps5link` and `ps5-native-tool` on the same link folders and compares both outputs byte for byte |

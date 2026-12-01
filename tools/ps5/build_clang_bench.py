@@ -27,6 +27,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -136,6 +137,7 @@ def compile_rlift(build: Path) -> list[Path]:
 
 # --program shaderc: GLSL -> SPIR-V on the console through build_shaderc_ps5.py's libshaderc (tools/ps5/shaderc_check.c)
 SHADERC = ROOT / "build/ps5-shaderc"
+ZSTD = STACK / "deps/zstd-1.5.7/lib"   # the game's zstd build (libzstd.a, zstd.h): extract.c opens the shader archives
 
 
 def compile_shaderc(build: Path, glsl_list: Path) -> list[Path]:
@@ -165,14 +167,20 @@ def compile_ps5build(build: Path) -> list[Path]:
     env = {"PS5_PAYLOAD_SDK": str(SDK), "PATH": "/usr/bin:/bin", "PS5_CLANG": shutil.which("clang") or "clang"}
     cc = ["sh", str(VULKAN / "tooling/prospero-clang18")]
     c = [*sorted(p for p in (ROOT / "rlift").glob("*.c") if p.name not in ("main.c", "replay.c")),
-         *sorted(p for p in (ROOT / "ps5link").glob("*.c") if p.name != "main.c"), ROOT / "ps5build/build.c",
+         *sorted(p for p in (ROOT / "ps5link").glob("*.c") if p.name != "main.c"),
+         *(ROOT / "ps5build" / f for f in ("build.c", "shaders.c", "extract.c", "nup.c", "install.c")),
          ROOT / "tools/ps5/ps5build_title.c", ROOT / "tools/ps5/clang_bench_stubs.c"]
+    sys.path.insert(0, str(ROOT / "sm86/native"))
+    from build import SOURCES as sm86   # the shader translator's files
+    c += [ROOT / "sm86/native" / s for s in sm86]
+    extra_inc = [f"-I{SHADERC / 'src/libshaderc/include'}", f"-I{ZSTD}"]
     includes = [CLANG / "src/llvm/include", CLANG / "ps5/include", CLANG / "src/clang/include",
                 CLANG / "ps5/tools/clang/include", CLANG / "src/lld/include"]
     objs = []
     for src in c:
         obj = build / f"ps5build_{src.parent.name}_{src.stem}.o"
-        subprocess.run([*cc, "-std=gnu11", "-O2", "-fPIC", "-c", str(src), "-o", str(obj)], env=env, check=True)
+        std = "-std=c11" if src.parent.name == "native" else "-std=gnu11"   # sm86/native/build.py's
+        subprocess.run([*cc, std, "-O2", "-fPIC", *extra_inc, "-c", str(src), "-o", str(obj)], env=env, check=True)
         objs.append(obj)
     for src in (ROOT / "ps5build/compile.cpp", ROOT / "ps5build/link.cpp"):
         obj = build / f"ps5build_{src.stem}.o"
@@ -212,7 +220,8 @@ def main() -> None:
         print(WORK / "rlift/args.txt")
     elif args.program == "ps5build":
         build = title_files()
-        folder = link(build, compile_ps5build(build), with_clang=True, with_lld=True)
+        objs = [*compile_ps5build(build), SHADERC / "ps5/libshaderc/libshaderc_combined.a", ZSTD / "libzstd.a"]
+        folder = link(build, objs, with_clang=True, with_lld=True)
     elif args.program == "shaderc":
         if not args.list:
             parser.error("--program shaderc needs --list")

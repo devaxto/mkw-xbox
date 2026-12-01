@@ -80,66 +80,6 @@ static int write_file(const char *path, const char *data) {
     free(tmp);
     return ok;
 }
-static char *pretty_json(const char *s) {
-    size_t n = strlen(s), capacity = n * 8 + 4096;
-    char *out = malloc(capacity);
-    if (!out)
-        return NULL;
-    size_t at = 0;
-    int depth = 0, quoted = 0;
-    char previous = 0;
-    for (size_t k = 0; k < n; k++) {
-        char ch = s[k];
-        if (quoted) {
-            out[at++] = ch;
-            if (ch == '\\' && k + 1 < n)
-                out[at++] = s[++k];
-            else if (ch == '"')
-                quoted = 0;
-            continue;
-        }
-        if (ch == ' ' || ch == '\n' || ch == '\r' || ch == '\t')
-            continue;
-        if (ch == '"') {
-            quoted = 1;
-            out[at++] = ch;
-            previous = ch;
-            continue;
-        }
-        if (ch == '{' || ch == '[') {
-            out[at++] = ch;
-            depth++;
-            size_t next = k + 1;
-            while (s[next] == ' ')
-                next++;
-            if (s[next] != '}' && s[next] != ']') {
-                out[at++] = '\n';
-                for (int j = 0; j < depth; j++)
-                    out[at++] = ' ';
-            }
-        } else if (ch == '}' || ch == ']') {
-            depth--;
-            if (previous != '{' && previous != '[') {
-                out[at++] = '\n';
-                for (int j = 0; j < depth; j++)
-                    out[at++] = ' ';
-            }
-            out[at++] = ch;
-        } else if (ch == ',') {
-            out[at++] = ch;
-            out[at++] = '\n';
-            for (int j = 0; j < depth; j++)
-                out[at++] = ' ';
-        } else if (ch == ':') {
-            out[at++] = ch;
-            out[at++] = ' ';
-        } else
-            out[at++] = ch;
-        previous = ch;
-    }
-    out[at] = 0;
-    return out;
-}
 static int output_file(Work *w, const char *key, const char *ext, const char *data) {
     char *path = join(w->out, key, ext);
     if (!path)
@@ -188,7 +128,7 @@ static void *worker(void *arg) {
             if (ok && !w->no_write) {
                 char key[65];
                 sm86_program_key(ctl, cn, code, st_trim(code, n, job.stage), key);
-                char *pretty = pretty_json(result.reflection);
+                char *pretty = sm86_reflection_json(result.reflection);
                 ok = pretty && output_file(w, key, ".glsl", result.glsl) && output_file(w, key, ".res.json", pretty);
                 if (ok && result.compute_glsl)
                     ok = output_file(w, key, ".cs.glsl", result.compute_glsl);
@@ -250,7 +190,7 @@ int main(int argc, char **argv) {
     if (!w.no_write && !w.dump) {
         const char *key = sm86_mesh_vertex_key();
         char *reflection =
-            pretty_json("{\"stage\":\"vs\",\"cbufs\":[],\"sbufs\":[],\"textures\":[],\"images\":[],\"spec\":[]}");
+            sm86_reflection_json("{\"stage\":\"vs\",\"cbufs\":[],\"sbufs\":[],\"textures\":[],\"images\":[],\"spec\":[]}");
         int ok = reflection && output_file(&w, key, ".glsl", sm86_mesh_vertex_source()) &&
                  output_file(&w, key, ".res.json", reflection);
         free(reflection);

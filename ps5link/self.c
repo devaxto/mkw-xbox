@@ -30,6 +30,7 @@
 #include <string.h>
 
 #include "sha256.h"
+#include "zalloc.h"
 
 #define MAGIC 0x1D3D154Fu
 #define BLOCK 0x4000u
@@ -96,8 +97,8 @@ uint8_t *self_write(const uint8_t *elf, size_t n, const SelfOptions *o, size_t *
         return fail(err, errn, "the program headers must follow the ELF header"), NULL;
     size_t hdrs = 0x40 + phn * 0x38;
 
-    Stored *st = calloc(phn, sizeof *st);
-    Range *rg = calloc(phn + 2, sizeof *rg);
+    Stored *st = zcalloc(phn, sizeof *st);
+    Range *rg = zcalloc(phn + 2, sizeof *rg);
     size_t ns = 0, nr = 0;
     uint64_t rebuilt = hdrs, ver_off = 0, ver_size = 0;
     rg[nr++] = (Range){0, hdrs};
@@ -143,7 +144,7 @@ uint8_t *self_write(const uint8_t *elf, size_t n, const SelfOptions *o, size_t *
         free(st), free(rg);
         return fail(err, errn, "too many program headers for a SELF header"), NULL;
     }
-    size_t *dig = calloc(ns, sizeof *dig), *dat = calloc(ns, sizeof *dat);
+    size_t *dig = zcalloc(ns, sizeof *dig), *dat = zcalloc(ns, sizeof *dat);
     size_t cur = header_size + meta_size;
     for (size_t i = 0; i < ns; i++) {
         dig[i] = cur;
@@ -153,7 +154,7 @@ uint8_t *self_write(const uint8_t *elf, size_t n, const SelfOptions *o, size_t *
     }
     size_t file_size = cur, ver_at = dat[ns - 1] + st[ns - 1].size;
     size_t total = ver_size && ver_at + ver_size > file_size ? ver_at + ver_size : file_size;
-    uint8_t *out = calloc(1, total);
+    uint8_t *out = zcalloc(1, total);
     if (!out) {
         free(st), free(rg), free(dig), free(dat);
         return fail(err, errn, "out of memory (%zu bytes)", total), NULL;

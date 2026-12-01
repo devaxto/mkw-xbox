@@ -21,6 +21,8 @@ typedef struct {
 /* 1 on success, 0 on failure. Buffers are NUL-terminated, independently owned and never alias inputs. */
 int sm86_translate(const Sm86Input *, Sm86Output *);
 void sm86_output_free(Sm86Output *);
+/* json.dumps(reflection, indent=1) of a compact reflection; malloc'd, NULL when out of memory. */
+char *sm86_reflection_json(const char *compact);
 const char *sm86_mesh_vertex_source(void);
 const char *sm86_mesh_vertex_key(void);
 #endif

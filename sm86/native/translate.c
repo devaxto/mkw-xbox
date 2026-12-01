@@ -375,3 +375,66 @@ int sm86_translate(const Sm86Input *in, Sm86Output *out) {
     }
     return 1;
 }
+
+/* The reflection as translate.py writes <key>.res.json: json.dumps(refl, indent=1) of the compact JSON this
+   library returns (moved here from main.c, so the console build writes the same bytes). */
+char *sm86_reflection_json(const char *s) {
+    size_t n = strlen(s), capacity = n * 8 + 4096;
+    char *out = malloc(capacity);
+    if (!out)
+        return NULL;
+    size_t at = 0;
+    int depth = 0, quoted = 0;
+    char previous = 0;
+    for (size_t k = 0; k < n; k++) {
+        char ch = s[k];
+        if (quoted) {
+            out[at++] = ch;
+            if (ch == '\\' && k + 1 < n)
+                out[at++] = s[++k];
+            else if (ch == '"')
+                quoted = 0;
+            continue;
+        }
+        if (ch == ' ' || ch == '\n' || ch == '\r' || ch == '\t')
+            continue;
+        if (ch == '"') {
+            quoted = 1;
+            out[at++] = ch;
+            previous = ch;
+            continue;
+        }
+        if (ch == '{' || ch == '[') {
+            out[at++] = ch;
+            depth++;
+            size_t next = k + 1;
+            while (s[next] == ' ')
+                next++;
+            if (s[next] != '}' && s[next] != ']') {
+                out[at++] = '\n';
+                for (int j = 0; j < depth; j++)
+                    out[at++] = ' ';
+            }
+        } else if (ch == '}' || ch == ']') {
+            depth--;
+            if (previous != '{' && previous != '[') {
+                out[at++] = '\n';
+                for (int j = 0; j < depth; j++)
+                    out[at++] = ' ';
+            }
+            out[at++] = ch;
+        } else if (ch == ',') {
+            out[at++] = ch;
+            out[at++] = '\n';
+            for (int j = 0; j < depth; j++)
+                out[at++] = ' ';
+        } else if (ch == ':') {
+            out[at++] = ch;
+            out[at++] = ' ';
+        } else
+            out[at++] = ch;
+        previous = ch;
+    }
+    out[at] = 0;
+    return out;
+}

@@ -132,7 +132,26 @@ same dump. Memory should fit: the title's heap is direct memory (see *In a title
 lld 21.1.8 on the PC peaks at 1.47 GB for the `-r` step of 1.8.0 (396 objects, 364 MB, 12.7 s; output identical to
 the builder's `combined.o`) and 1.3 GB for the final link (2.0 s).
 
-**Status (01/12/2026): built and proven on the PC, not yet run on the console.** `ps5build/` does steps 1-5 in one
+**Status (01/12/2026): a whole build runs on the console and matches the PC byte for byte.** In the test title
+(`build_clang_bench.py --program ps5build`, mode `game`), from the console's own 1.8.0 copy (`exefs/` and the 23.5 GB
+`romfs.nup`, read in place), `ps5build_game` lifted, compiled, linked, signed, translated and compiled every shader
+and installed the result in **1,026 s**: `eboot.bin` (245,493,110 bytes) and `spirv.nup` (23,236 files, 368 MB;
+16 random UUID bytes aside) identical to the PC builder's.
+
+| Step (1.8.0, PS5 title, 4 lift / 12 compile / 8 shader threads) | Done at |
+| --- | --- |
+| Lift and 395 compiles (5,651 compile-seconds) | 682 s |
+| Both links, `mkw.sym`, `ps5link`, `eboot.bin` written | ~705 s |
+| Shaders: 11,604 programs read from `romfs.nup` | +6 s |
+| Shaders translated and compiled | +290 s |
+| `spirv.nup` written, install (renames, metadata) | 1,026 s |
+
+- **A PS5 title's `calloc` is not to be trusted.** The first console-built `eboot.bin` had leftover bytes in every
+  gap that should be zero: the platform layer's direct-memory heap (dlmalloc) hands back large recycled blocks
+  without clearing them. `ps5link/zalloc.h` zeroes by hand, through a volatile `memset` pointer, because LLVM turns
+  `malloc` + `memset(0)` back into `calloc`.
+
+The earlier PC proof: `ps5build/` does steps 1-5 in one
 process. Run on the PC (WSL, 12 compile threads, 1.8.0) against `ps5build/check.py`'s reference, which is the PC
 builder's own `compile_ps5_game` and `link_ps5_eboot` on the same layout, **the two `eboot.bin` files are identical**
 (245,493,110 bytes):

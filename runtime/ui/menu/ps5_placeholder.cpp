@@ -8,6 +8,7 @@
 
 #include "imgui.h"
 #include "ui/menu/menu_look.h"
+#include "ui/menu/ps5_build_ui.h"
 
 extern "C" {
 #include "gfx/nvn/host/gfx.h"
@@ -26,6 +27,7 @@ struct PlaceholderView {
     int has_game_code;
     char console_ip[64];
     int recv_started;
+    int can_build;   // "Build on this PS5" offered (ps5_build_ui.cpp: the builder and its kit are in the title)
 };
 
 static void draw_placeholder(float width, float height, void *raw_ctx) {
@@ -51,6 +53,9 @@ static void draw_placeholder(float width, float height, void *raw_ctx) {
             ImGui::TextColored(ImVec4(0.95f, 0.72f, 0.18f, 1.0f), "Mario Kart World: Pit Stop");
             ImGui::SetWindowFontScale(1.0f);
             ImGui::Spacing();
+            if (ps5_build_active()) {   // the builder's picker, confirmation, progress or result
+                ps5_build_draw(scale);
+            } else {
 
             const char *heading = ctx->has_game_code ? "Game files out of date or missing" : "Game files missing";
             ImGui::TextColored(ImVec4(0.92f, 0.94f, 0.98f, 1.0f), "%s", heading);
@@ -137,7 +142,13 @@ static void draw_placeholder(float width, float height, void *raw_ctx) {
                     ImGui::TextColored(ImVec4(0.75f, 0.80f, 0.88f, 1.0f),
                                        ctx->recv_started ? "Waiting for connection from PC Pit Stop builder..."
                                                          : "Failed to open receiver socket.");
+                    if (ctx->can_build) {
+                        ImGui::Spacing();
+                        ImGui::TextColored(ImVec4(0.95f, 0.72f, 0.18f, 1.0f),
+                                           "No PC? Press Triangle to build the game on this PS5 from your dump.");
+                    }
                 }
+            }
             }
         }
         ImGui::EndChild();
@@ -157,6 +168,8 @@ void ps5_placeholder_run(const char *root_dir, const char *port_version, const c
     view.has_game_code = has_game_code;
     ps5_console_ip(view.console_ip, sizeof view.console_ip);
     view.recv_started = ps5_recv_start(root_dir, 0, port_version, rt_game_id, has_game_code);
+    char why[256];
+    view.can_build = ps5_build_init(root_dir, why, sizeof why);
 
     menu_set_placeholder(draw_placeholder, &view);
 
@@ -174,7 +187,13 @@ void ps5_placeholder_run(const char *root_dir, const char *port_version, const c
         input_menu_pad(&pad);
         uint32_t pressed = pad.buttons & ~prev_buttons;
         prev_buttons = pad.buttons;
-        if ((st.state == PS5_RECV_DONE || st.state == PS5_RECV_ERROR) && (pressed & exit_mask)) break;
+        if (ps5_build_active()) {
+            if (ps5_build_input(pressed, pad.buttons, pad.ly, pad.east_confirm)) break;   // built: leave the title
+        } else if (view.can_build && st.state != PS5_RECV_RECEIVING && !st.pc_count && (pressed & (1u << PAD_NORTH))) {
+            ps5_build_open();
+        } else if ((st.state == PS5_RECV_DONE || st.state == PS5_RECV_ERROR) && (pressed & exit_mask)) {
+            break;
+        }
 
         plat_sleep_ns(16666667ull);
     }

@@ -22,6 +22,7 @@
 #include <string.h>
 
 #include "sha1.h"
+#include "zalloc.h"
 
 #define PAGE 0x4000ull
 #define SHT_NOBITS 8u
@@ -73,7 +74,7 @@ static int read_sections(const uint8_t *e, size_t n, Secs *out, char *err, size_
     if (rd16(e + 0x3a) != 0x40 || shoff > n || shn > (n - shoff) / 0x40 || shstr >= shn)
         return fail(err, errn, "bad section header table"), 0;
     const uint8_t *strs = e + rd64(e + shoff + shstr * 0x40 + 0x18);
-    out->s = calloc(shn ? shn : 1, sizeof *out->s);
+    out->s = zcalloc(shn ? shn : 1, sizeof *out->s);
     out->n = shn;
     for (size_t i = 0; i < shn; i++) {
         const uint8_t *h = e + shoff + i * 0x40;
@@ -158,7 +159,7 @@ int stub_read(const uint8_t *so, size_t n, Ps5Stub *out, char *err, size_t errn)
         return fail(err, errn, "the stub has no SONAME"), 0;
     }
     out->module = module_of(out->soname);
-    out->exports = calloc(sym->size / 24 + 1, sizeof *out->exports);
+    out->exports = zcalloc(sym->size / 24 + 1, sizeof *out->exports);
     for (uint64_t at = 0; at + 24 <= sym->size; at += 24) {
         const uint8_t *p = sym->data + at;
         unsigned bind = p[4] >> 4;
@@ -336,7 +337,7 @@ uint8_t *module_write(const uint8_t *e, size_t n, const Ps5Stub *stubs, size_t n
     if (relro_end > data_start) FAIL("no room for the process parameters before the data");
 
     // Modules: one per DT_NEEDED, in order; each is also its own library.
-    order = calloc(dsrc->size / 16 + 1, sizeof *order);
+    order = zcalloc(dsrc->size / 16 + 1, sizeof *order);
     const char *dstr = (const char *)ss.s[dsrc->link < ss.n ? dsrc->link : 0].data;
     for (uint64_t at = 0; at + 16 <= dsrc->size; at += 16) {
         uint64_t tag = rd64(dsrc->data + at);
@@ -354,7 +355,7 @@ uint8_t *module_write(const uint8_t *e, size_t n, const Ps5Stub *stubs, size_t n
         free(need);
         order[norder++] = p;
     }
-    prov = calloc(nsym + 1, sizeof *prov);
+    prov = zcalloc(nsym + 1, sizeof *prov);
     for (size_t i = 1; i < nsym; i++) {
         const uint8_t *p = dsym->data + i * 24;
         const char *name = dsymstr + rd32(p);
@@ -369,7 +370,7 @@ uint8_t *module_write(const uint8_t *e, size_t n, const Ps5Stub *stubs, size_t n
     }
 
     put(&strs.data, "", 1);   // the leading NUL (not an entry: an empty name would get a string of its own)
-    uint32_t *mod_soname = calloc(norder + 1, 4), *mod_name = calloc(norder + 1, 4), *lib_name = calloc(norder + 1, 4);
+    uint32_t *mod_soname = zcalloc(norder + 1, 4), *mod_name = zcalloc(norder + 1, 4), *lib_name = zcalloc(norder + 1, 4);
     for (size_t m = 0; m < norder; m++) {
         mod_soname[m] = str_add(&strs, order[m]->soname);
         mod_name[m] = str_add(&strs, order[m]->module);
@@ -382,8 +383,8 @@ uint8_t *module_write(const uint8_t *e, size_t n, const Ps5Stub *stubs, size_t n
     uint32_t mname_off = str_add(&strs, mname);
     free(mname);
 
-    dsyms = calloc(nsym ? nsym : 1, 24);
-    hnames = calloc(nsym ? nsym : 1, sizeof *hnames);
+    dsyms = zcalloc(nsym ? nsym : 1, 24);
+    hnames = zcalloc(nsym ? nsym : 1, sizeof *hnames);
     for (size_t i = 1; i < nsym; i++) {
         const uint8_t *p = dsym->data + i * 24;
         size_t m = 0;
@@ -401,7 +402,7 @@ uint8_t *module_write(const uint8_t *e, size_t n, const Ps5Stub *stubs, size_t n
     }
     // SysV hash: nbucket = nchain = symbol count; chains built from the last symbol down to 1.
     size_t hash_len = 8 + nsym * 8;
-    hash = calloc(1, hash_len);
+    hash = zcalloc(1, hash_len);
     wr32(hash, (uint32_t)nsym), wr32(hash + 4, (uint32_t)nsym);
     for (size_t i = nsym; i-- > 1;) {
         size_t b = elf_hash(hnames[i]) % nsym;
@@ -413,7 +414,7 @@ uint8_t *module_write(const uint8_t *e, size_t n, const Ps5Stub *stubs, size_t n
     const Sec *rsrc = find(&ss, ".rela.dyn"), *rplt = find(&ss, ".rela.plt");
     size_t nrsrc = rsrc ? rsrc->size / 24 : 0, nrel = 8 + nrsrc, nrelative = 8;
     if (rsrc && rsrc->entsize != 24) FAIL("unexpected .rela.dyn layout");
-    rela = calloc(nrel, 24);
+    rela = zcalloc(nrel, 24);
     const uint64_t ptr[8][2] = {
         {proc_addr + 0x38, blocks_addr + block_off[0]}, {proc_addr + 0x40, blocks_addr + block_off[1]},
         {proc_addr + 0x48, blocks_addr + block_off[2]}, {blocks_addr + 0x30, blocks_addr + block_off[3]},
@@ -479,7 +480,7 @@ uint8_t *module_write(const uint8_t *e, size_t n, const Ps5Stub *stubs, size_t n
     uint64_t comment_file = up(AT(dyn_end), 8), version_file = up(comment_file + clen, 4);
     uint64_t tail_file = up(version_file + version.n, 4);
     size_t total = (size_t)tail_file + 0x18;
-    out = calloc(1, total);
+    out = zcalloc(1, total);
     if (!out) FAIL("out of memory (%zu bytes)", total);
     const Sec *relro_first = NULL;
     for (size_t i = 0; i < ss.n; i++) {

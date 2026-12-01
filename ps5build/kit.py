@@ -125,7 +125,9 @@ def main() -> None:
     else:
         app_crt, agc_stubs = layout["app_crt"], layout["agc_stubs"]
     combined = work / "combined.o"
-    flags, inputs, _ = prep.final_link_args(layout, work, app_crt, agc_stubs, combined)
+    flags, inputs, has_localeconv = prep.final_link_args(layout, work, app_crt, agc_stubs, combined)
+    # the checks prepare_ps5.py makes on the final link besides the null imports
+    (kit / "link-checks.txt").write_text("localeconv\n" if has_localeconv else "")
     copied: dict[str, str] = {}
 
     def kit_file(p: str, sub: str = "") -> str:
@@ -160,13 +162,21 @@ def main() -> None:
     (kit / "stubs.txt").write_text("\n".join(s.removeprefix("{kit}/") for s in stubs) + "\n")
     shutil.rmtree(work, ignore_errors=True)
 
-    # versions: build id -> RtGame.version and its patch table
+    # versions: build id -> RtGame.version, its patch table and its RomFS's file count
     (kit / "patches").mkdir()
     lines = []
     for v in VERSIONS:
         shutil.copy2(v.patches, kit / "patches" / v.patches.name)
-        lines.append(f"{v.main_build_id} {v.number} patches/{v.patches.name}")
+        lines.append(f"{v.main_build_id} {v.number} patches/{v.patches.name} {v.romfs_files}")
     (kit / "versions.txt").write_text("\n".join(lines) + "\n")
+    # what the install writes beside eboot.bin (prepare_ps5.py's link_ps5_eboot): the runtime's identity and the
+    # sequence-node tables of each version (seqwatch.c)
+    title = kit / "title"
+    title.mkdir()
+    (title / "meta.txt").write_text(f"title_id {prep.TITLE_ID}\nport_version {layout['port_version']}\n"
+                                    f"rt_game_id {layout['rt_game_id']}\nprofile {prep.PROFILE}\n")
+    for seq in sorted(ROOT.glob("build/seq_nodes*.tsv")):
+        shutil.copy2(seq, title / seq.name)
     size = sum(f.stat().st_size for f in kit.rglob("*") if f.is_file())
     print(f"{kit}: {size / 2**20:.0f} MiB, {sum(1 for f in kit.rglob('*') if f.is_file())} files")
 
