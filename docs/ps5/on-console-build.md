@@ -151,6 +151,12 @@ and installed the result in **1,026 s**: `eboot.bin` (245,493,110 bytes) and `sp
   without clearing them. `ps5link/zalloc.h` zeroes by hand, through a volatile `memset` pointer, because LLVM turns
   `malloc` + `memset(0)` back into `calloc`.
 
+**From the button (01/12/2026).** The placeholder with the builder linked in (`ps5build/placeholder.py`, installed as
+the test title `PPSA99194`) built the game from the console's own dump with **Build on this PS5**: picker, confirm,
+progress, install. The first built `eboot.bin` would not start (CE-107750-0) because a title writes files `0666` and
+the console wants `0777` (the receiver sets it too); with the mode set, the game started and raced at 1.00x.
+`install.c` now sets it.
+
 The earlier PC proof: `ps5build/` does steps 1-5 in one
 process. Run on the PC (WSL, 12 compile threads, 1.8.0) against `ps5build/check.py`'s reference, which is the PC
 builder's own `compile_ps5_game` and `link_ps5_eboot` on the same layout, **the two `eboot.bin` files are identical**
