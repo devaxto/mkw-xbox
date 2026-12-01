@@ -65,7 +65,7 @@ static FILE *out;
 static shaderc_compiler_t comp;
 static shaderc_compile_options_t opts;
 
-static FILE *pack;   // read one program at a time under `lock`: the 1.0.0 pack is ~480 MB, a title's heap 1 GiB
+static FILE *pack;   // read one program at a time under `lock` rather than holding the ~480 MB pack
 
 static void add_job(shaderc_shader_kind k, char *name, long off, size_t len) {
     static long cap;

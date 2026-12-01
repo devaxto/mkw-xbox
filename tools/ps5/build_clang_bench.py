@@ -37,9 +37,9 @@ PROBE = CLANG / "probe"
 TITLE_ID = "PPSA99194"
 TITLE_NAME = "Pit Stop Clang Bench"
 CONSOLE_W = "/data/clangprobe/w"
-# A title's C heap is its flexible memory, and the kernel caps that at 1 GiB ("kernel.flexibleMemorySize ... max:
-# 1073741824", klog 01/12/2026: 6 GiB refused at launch). Compiles take ~300 MiB each (436 MiB for main_table.c), so
-# more than ~3 at once need an allocator backed by direct memory; the runs go from 1 to 8 threads to find the limit.
+# The kernel caps flexible memory at 1 GiB ("kernel.flexibleMemorySize ... max: 1073741824", klog 01/12/2026: 6 GiB
+# refused at launch). It is not the title's heap: link-title.sh wraps malloc to the platform layer's direct-memory heap
+# (ps5platform/heap.h), and flexible memory serves libc's own heap and the system libraries.
 FLEXIBLE_MIB = 1024
 FILES8 = ["main_0127", "main_0128", "main_0129", "main_0147", "main_0148", "main_0151", "main_0155", "main_0156"]
 

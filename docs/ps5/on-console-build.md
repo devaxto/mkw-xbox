@@ -125,8 +125,10 @@ script and symbol map), sent to the console once. Only the game's own code is bu
 4. **PS5 link and sign** with `ps5link` (in memory), then the null-import check that `prepare_ps5.py` makes.
 5. **Write** `eboot.bin` (~240 MB) and `mkw.sym`, the only large writes of the code half.
 
-What this has to show: the total time, the peak memory against the title's 1 GiB heap (a compile takes ~300 MiB;
-lld's peak on a 325 MB output is unmeasured), and an `eboot.bin` identical to the PC builder's for the same dump.
+What this has to show: the total time, the peak memory, and an `eboot.bin` identical to the PC builder's for the
+same dump. Memory should fit: the title's heap is direct memory (see *In a title*), a compile takes ~300 MiB, and
+lld 21.1.8 on the PC peaks at 1.47 GB for the `-r` step of 1.8.0 (396 objects, 364 MB, 12.7 s; output identical to
+the builder's `combined.o`) and 1.3 GB for the final link (2.0 s).
 
 ## Measurements (01/12/2026, base PS5, `-O1`, the PC builder's lift flags)
 
@@ -162,9 +164,11 @@ clang's frontend is linked into a game-free title and runs each compile in-proce
 - **A title compiles as fast as the PC.** The payload's slowness was its CPU mask and the clock of the system's
   cores, not the console. Speed scales almost linearly to 8 threads (one file per thread: 9.8-11.0 s each).
 - All 9 objects are byte-identical to the PC's apart from `.comment`.
-- **Memory.** `kernel.flexibleMemorySize` (a title's C heap) may be at most 1 GiB: 6 GiB was refused at launch
-  ("not valid ... max: 1073741824"). 8 compiles at once still ran in it. `-disable-free` is dropped from each
-  job, otherwise cc1 leaks its whole compiler instance on purpose.
+- **Memory.** `kernel.flexibleMemorySize` may be at most 1 GiB: 6 GiB was refused at launch ("not valid ...
+  max: 1073741824"). That is not the title's heap: the title links PS5_Vulkan's recipe, which sends `malloc` and
+  `operator new` to the platform layer's heap in direct memory (`ps5platform/heap.h`: dlmalloc over a 12 GiB
+  pool), so flexible memory only serves libc's own heap and the system libraries. `-disable-free` is dropped from
+  each job, otherwise cc1 leaks its whole compiler instance on purpose.
 - **A title cannot `chdir`** (EPERM) but reads and writes `/data` fine. The jobs pass cc1 `-working-directory`
   and absolute outputs, which keeps file names, and so the objects, as on the PC.
 - **libc gaps.** A title's `libc.prx` lacks a few functions LLVM links (`getpwnam_r`, `sbrk`, `strsignal`,
@@ -200,7 +204,7 @@ Vulkan 1.3 and `-O` and hashes the SPIR-V.
 - The SPIR-V does not depend on the file name handed to shaderc (full PC paths on the PC, bare names on the
   console).
 - The GLSL goes to the console as one pack file: 456 MiB over FTP took 52 s. The title reads one program at a time
-  from it, since its heap is 1 GiB.
+  from it rather than holding it all.
 - The title needed one more libc stub, `pathconf` (libc++ imports it).
 - One early PC run of the check died once with glibc's "free(): invalid next size" after ~2 minutes. It never came
   back: every later run was clean, including one of shaderc built with AddressSanitizer (all 11,587 programs, 12
