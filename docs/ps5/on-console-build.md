@@ -102,6 +102,32 @@ where it stopped.
 6. **Generic recipes.** Write down what another recomp would provide (`recipe.json`, runtime archive, generators),
    once ours works end to end.
 
+### The code half in one title (plan, 01/12/2026)
+
+The console does what `tools/ps5/prepare_ps5.py`'s `generate`, `compile` and `link` steps do on the PC, with the
+same inputs, so the two `eboot.bin` files can be compared byte for byte. Everything that is the same for every
+player comes from the PS5 builder bundle the PC builder already uses (`ps5-bundle/`: `loader-inventory.o` with the
+runtime, `lib/app_crt.o`, the AGC stubs, RADV, libc++, `libps5platform.a`, `sdk_lib/*.so`, `ld/` with the linker
+script and symbol map), sent to the console once. Only the game's own code is built there:
+
+1. **Lift** with `rlift gen`, into memory. `gen.c` writes everything through one function, so a hook hands each
+   chunk to the compile queue as soon as it is made: lifting and compiling overlap.
+2. **Compile** each chunk with the in-process clang on 8-12 threads, flags as `prepare_ps5.py`'s (`-march=znver2
+   -O1 ...`). The source goes in as a remapped memory buffer and the object comes out through
+   `CompilerInstance::setOutputStream` into memory: clang needs no change for either. `modules.c` (the game tables,
+   `tools/build/build.py`'s `module_glue`: layout, ExeFS SHA-256s, patch sets, version) is generated in C and
+   compiled the same way.
+3. **Link** with lld as a library, in the same two steps as the PC: `ld.lld -r --gc-sections` of
+   `loader-inventory.o` and the game objects, then the final `-pie` link with the bundle's flags and inputs.
+   lld reads and writes only files, so it needs a small patch for named in-memory inputs and outputs. Without it,
+   ~300 MB of objects and a ~325 MB `llvm-pie.elf` would cross the title's write limit (about 1.5-2 MiB/s, see
+   *rlift on the console*).
+4. **PS5 link and sign** with `ps5link` (in memory), then the null-import check that `prepare_ps5.py` makes.
+5. **Write** `eboot.bin` (~240 MB) and `mkw.sym`, the only large writes of the code half.
+
+What this has to show: the total time, the peak memory against the title's 1 GiB heap (a compile takes ~300 MiB;
+lld's peak on a 325 MB output is unmeasured), and an `eboot.bin` identical to the PC builder's for the same dump.
+
 ## Measurements (01/12/2026, base PS5, `-O1`, the PC builder's lift flags)
 
 | Job | PS5 (payload) | PC (WSL, 16 threads) | PS5 peak memory |
