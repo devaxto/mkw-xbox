@@ -1760,33 +1760,68 @@ static Tex *arm_entry(const ArmJob *j) {
     return e == j->e && e->arm_pending && e->n_up == j->nup && !e->pub.gpu_owned ? e : NULL;
 }
 
+// Batch-coalesce queued arm jobs: sort by aligned start address and merge contiguous/overlapping native-page runs
+// (capped at ARM_RUN_MAX so a single gen_lock_x + sceKernelMprotect never stalls replay for milliseconds; gpmake1-1
+// frame 54682 showed arm_main taking 6.43 ms across 8 separate calls).
+enum { ARM_BATCH = 64 };
+#define ARM_RUN_MAX (512ull << 10)
+typedef struct { ArmJob j; uint64_t lo, hi; } ArmBatchItem;
+static int arm_cmp(const void *a, const void *b) {
+    const ArmBatchItem *x = a, *y = b;
+    return x->lo < y->lo ? -1 : x->lo > y->lo ? 1 : x->hi < y->hi ? -1 : x->hi > y->hi ? 1 : 0;
+}
+
 static void arm_main(void *arg) {
     (void)arg;
     plat_thread_background();
     plat_thread_priority(PLAT_PRIO_BELOW_NORMAL);
     uint64_t log_at = 0;
+    ArmBatchItem batch[ARM_BATCH];
+    uint64_t wp = plat_mem_watch_page();
+    if (!wp) wp = 4096;
     for (;;) {
         plat_event_wait_ns(&AD.ev, 100000000ull);
         for (;;) {
+            int nb = 0;
             plat_mutex_lock(&AD.lock);
-            int have = AD.head != AD.tail;
-            ArmJob j = have ? AD.ring[AD.head++ % ARM_RING] : (ArmJob){0};
+            while (nb < ARM_BATCH && AD.head != AD.tail) {
+                ArmJob j = AD.ring[AD.head++ % ARM_RING];
+                uint64_t lo = j.addr & ~(wp - 1), hi = (j.addr + j.size + wp - 1) & ~(wp - 1);
+                batch[nb++] = (ArmBatchItem){j, lo, hi};
+            }
             plat_mutex_unlock(&AD.lock);
-            if (!have) break;
+            if (!nb) break;
+            int nlive = 0;
             lock();
-            int live = arm_entry(&j) != NULL;
+            for (int i = 0; i < nb; i++) {
+                if (arm_entry(&batch[i].j)) batch[nlive++] = batch[i];
+                else AD.n_gone++;
+            }
             unlock();
-            if (!live) { AD.n_gone++; continue; }
-            uint64_t t0 = plat_now_ns();
-            int64_t g1 = vk_mem_arm_span(j.addr, j.size);   // the protect calls, outside tex_lock
-            AD.arm_ns += plat_now_ns() - t0;
-            lock();
-            Tex *e = arm_entry(&j);
-            if (!e) AD.n_gone++;
-            else if (g1 < 0) AD.n_untracked++, e->arm_pending = 0;   // its next check decides as before
-            else if (arm_same(e)) AD.n_done++, e->wgen = (uint32_t)g1, e->arm_pending = 0;
-            else AD.n_done_dirty++, e->arm_pending = 0;   // wgen from before the upload: the next check uploads
-            unlock();
+            if (!nlive) continue;
+            if (nlive > 1) qsort(batch, (size_t)nlive, sizeof batch[0], arm_cmp);
+            for (int i = 0; i < nlive;) {
+                uint64_t rlo = batch[i].lo, rhi = batch[i].hi;
+                int k = i + 1;
+                while (k < nlive && batch[k].lo <= rhi) {
+                    uint64_t nh = batch[k].hi > rhi ? batch[k].hi : rhi;
+                    if (nh - rlo > ARM_RUN_MAX) break;
+                    rhi = nh, k++;
+                }
+                uint64_t t0 = plat_now_ns();
+                int64_t g1 = vk_mem_arm_span(rlo, rhi - rlo);   // the protect calls, outside tex_lock
+                AD.arm_ns += plat_now_ns() - t0;
+                lock();
+                for (int m = i; m < k; m++) {
+                    Tex *e = arm_entry(&batch[m].j);
+                    if (!e) AD.n_gone++;
+                    else if (g1 < 0) AD.n_untracked++, e->arm_pending = 0;   // its next check decides as before
+                    else if (arm_same(e)) AD.n_done++, e->wgen = (uint32_t)g1, e->arm_pending = 0;
+                    else AD.n_done_dirty++, e->arm_pending = 0;   // wgen from before the upload: the next check uploads
+                }
+                unlock();
+                i = k;
+            }
         }
         uint64_t f = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) / 600;
         if ((rt_trace & RT_TRACE_PERF) && f != log_at) {

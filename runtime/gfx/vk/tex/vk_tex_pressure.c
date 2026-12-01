@@ -148,7 +148,10 @@ static void tex_race_purge(void) {
     uint64_t bytes = 0;
     int all = first, out = drop_textures(c, all ? 1 : RP_IDLE, &bytes);
     first = 0;
-    if (all) vk_headroom_drop();
+    if (all) {
+        bytes += vk_texture_rt_recycle_drain();
+        vk_headroom_drop();
+    }
     if (!out) return;
     passes++, n_all += (uint64_t)out, bytes_all += bytes;
     rt_log("vk: texture purge %llu (%s): %d textures (%llu MiB) out; before it blocks %llu, allocations %llu, driver "

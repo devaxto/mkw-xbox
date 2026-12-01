@@ -262,7 +262,6 @@ void make_fresh_snap(Tex *e);
 // (destroy_tex), for the next one of the same shape
 int tex_rt_recycle_on(void);
 void tex_rt_recycle_defer(Tex *e);
-uint64_t tex_rt_recycle_drain(void);   // memory short: the kept ones go; their bytes
 // The storage hash the ASTC alpha check (MKW_ALPHA_CACHE) just took on this thread, handed to the first upload's
 // MKW_ARM_DEFER hash of the same bytes (one XXH3 pass a new texture less): tex_hash_note stores it, tex_hash_take
 // returns it once when (p, n) match and hashes otherwise. (vk_tex_image.c)

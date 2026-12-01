@@ -594,6 +594,36 @@ static void fill_window_placement(void) {
     applied = on;
 }
 
+// MKW_DMEM_ZONE (default 0, "ab"): units and small host maps take direct memory from the top down, 256 MiB bands at a
+// time, so they stay apart from the large allocations below and leave fewer holes between them (ps5_memory.c).
+static void dmem_zone_placement(void) {
+    static int mode = -1, applied = -1;
+    if (mode < 0) {
+        mode = rt_knob("DMEM_ZONE", "0");
+        if (mode && plat_mem_dmem_zone_mode(0) < 0) mode = 0, applied = 0;
+        else if (mode) rt_log("mem: small direct memory from the top %s (MKW_DMEM_ZONE)", mode == 2 ? "in the B blocks" : "on");
+    }
+    int on = RT_KNOB_ON(mode);
+    if (on == applied) return;
+    plat_mem_dmem_zone_mode(on);
+    applied = on;
+}
+
+// MKW_COMMIT_RUN (default 0, "ab"): runs of fresh units (a sequential write walk, a hold of a range) backed with one
+// allocation and one map instead of one each (ps5_guest_memory.c commit_fresh_run_locked).
+static void commit_run_placement(void) {
+    static int mode = -1, applied = -1;
+    if (mode < 0) {
+        mode = rt_knob("COMMIT_RUN", "0");
+        if (mode && plat_mem_commit_run_mode(0) < 0) mode = 0, applied = 0;
+        else if (mode) rt_log("mem: fresh units backed in runs %s (MKW_COMMIT_RUN)", mode == 2 ? "in the B blocks" : "on");
+    }
+    int on = RT_KNOB_ON(mode);
+    if (on == applied) return;
+    plat_mem_commit_run_mode(on);
+    applied = on;
+}
+
 // MKW_UNPACK_PAR=N (default 0; "ab": N in the B blocks): N helpers unpack ahead of sequential walks through packed
 // memory (ps5_guest_memory.c up_ahead). TRACE=perf: their counts every 600 presents.
 static void unpack_par_placement(uint64_t frame) {
@@ -665,6 +695,8 @@ void perf_present(uint64_t frame) {
     zero_pool_placement();
     decommit_run_placement();
     fill_window_placement();
+    dmem_zone_placement();
+    commit_run_placement();
     unpack_par_placement(frame);
     if (__atomic_load_n(&overlay, __ATOMIC_RELAXED))   // the overlay's only cost while it is off: this branch
         perfmon_frame(now, d, frame_ns, rep, __atomic_load_n(&counts[PERF_CNT_TEX_UP], __ATOMIC_RELAXED));

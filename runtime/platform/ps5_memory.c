@@ -33,6 +33,54 @@ static int reserve_exact(Ps5MemBlock *block, uintptr_t address) {
 
 static bool zp_give(int64_t physical);
 
+// ---- High-zone direct-memory allocation: guest 64 KiB units and 1 MiB pack slabs allocate from the top of physical
+// direct memory downward, away from RADV/VMA and the SDK title heap which allocate upward from 0. Without zoning,
+// freeing a VMA block or dedicated texture left a hole in the low range that 64 KiB guest commits immediately punctured
+// (ko-memh, 01/12/2026: 1,035 MiB free split into 710 areas, largest 136/68 MiB). Searches [floor, total) in bands of
+// DMEM_HIGH_BAND, stepping floor down to 0 on failure so it never causes an artificial OOM, and nudging floor back up
+// when high units are released so upper holes are refilled first.
+#ifndef DMEM_HIGH_BAND
+#define DMEM_HIGH_BAND (256ull << 20)
+#endif
+static int64_t dmem_hi_floor = -1;
+// MKW_DMEM_ZONE (default 0, "ab"; ps5_mem_dmem_zone): off, every allocation takes the lowest free direct memory as
+// before. Untested on the console (01/12/2026), hence the switch.
+static volatile int dz_on;
+int ps5_mem_dmem_zone(int on) {
+    __atomic_store_n(&dz_on, on ? 1 : 0, __ATOMIC_RELEASE);
+    return 0;
+}
+
+static void dmem_high_note_free(int64_t phys) {
+    int64_t total = sceKernelGetDirectMemorySize();
+    int64_t band = (int64_t)DMEM_HIGH_BAND;
+    if (total < band * 2 || !__atomic_load_n(&dz_on, __ATOMIC_ACQUIRE)) return;
+    int64_t target = (phys / band) * band;
+    if (target > total - band) target = total - band;
+    int64_t cur = __atomic_load_n(&dmem_hi_floor, __ATOMIC_RELAXED);
+    if (cur >= 0 && target > cur)
+        __atomic_compare_exchange_n(&dmem_hi_floor, &cur, target, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+}
+
+static int alloc_dmem_high(size_t bytes, size_t align, int64_t *phys) {
+    int64_t total = sceKernelGetDirectMemorySize();
+    int64_t band = (int64_t)DMEM_HIGH_BAND;
+    if (!__atomic_load_n(&dz_on, __ATOMIC_ACQUIRE) || total < band * 2 || (int64_t)bytes >= band)
+        return sceKernelAllocateDirectMemory(0, total, bytes, align, PS5_KERNEL_DIRECT_TYPE_CPU, phys);
+    int64_t floor = __atomic_load_n(&dmem_hi_floor, __ATOMIC_RELAXED);
+    if (floor < 0 || floor > total - band) floor = total - band;
+    floor = (floor / (int64_t)PS5_MEM_UNIT) * (int64_t)PS5_MEM_UNIT;
+    for (;;) {
+        int rc = sceKernelAllocateDirectMemory(floor, total, bytes, align, PS5_KERNEL_DIRECT_TYPE_CPU, phys);
+        if (!rc) {
+            __atomic_store_n(&dmem_hi_floor, floor, __ATOMIC_RELAXED);
+            return 0;
+        }
+        if (floor == 0) return rc;
+        floor = floor > band ? floor - band : 0;
+    }
+}
+
 // ---- MKW_FILL_WINDOW (default 0, 1 in the PS5 profile; ps5_mem_fill_window): a unit's first contents (an unpack's bytes, a
 // fresh unit's zeros) are written through a slot of one shared 2 MiB window instead of a private map of its own, and
 // the window is unmapped once per 32 units. Each private map's unmap cost ~42 us alone (MKW_MAP_PROBE, 28/11/2026)
@@ -90,7 +138,10 @@ static int release_physical(Ps5MemBlock *block) {
         return 0;
     }
     int result = sceKernelReleaseDirectMemory(block->physical, PS5_MEM_UNIT);
-    if (!result) block->allocated = false;
+    if (!result) {
+        dmem_high_note_free(block->physical);
+        block->allocated = false;
+    }
     return result;
 }
 
@@ -244,6 +295,7 @@ static int fill_private(Ps5MemBlock *block, Ps5MemCommitReport *report, int (*fi
 }
 
 static int zp_take(int64_t *physical, bool fill);
+static volatile int zp_on;
 
 static int commit(Ps5MemBlock *block, Ps5MemCommitReport *report, bool probe_any, int (*fill)(void *ctx, void *unit),
                   void *ctx) {
@@ -253,8 +305,7 @@ static int commit(Ps5MemBlock *block, Ps5MemCommitReport *report, bool probe_any
     // MKW_ZERO_POOL: a fresh unit the pool's thread zeroed already needs neither the allocation nor the private map; a
     // fill (an unpack) writes its own contents, so it takes a recycled unit not zeroed yet and skips the allocation only.
     int pooled = probe_any ? 0 : zp_take(&block->physical, fill != NULL);
-    int result = pooled ? 0 : sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), PS5_MEM_UNIT,
-                                                            PS5_MEM_UNIT, PS5_KERNEL_DIRECT_TYPE_CPU, &block->physical);
+    int result = pooled ? 0 : alloc_dmem_high(PS5_MEM_UNIT, PS5_MEM_UNIT, &block->physical);
     COMMIT_ADD(PS5_COMMIT_ALLOC, plat_now_ns() - c0);
     if (report) *report = (Ps5MemCommitReport){.attempted = true, .allocation_status = result};
     if (result) return result;
@@ -294,6 +345,77 @@ static int commit(Ps5MemBlock *block, Ps5MemCommitReport *report, bool probe_any
     return 0;
 }
 
+// MKW_COMMIT_RUN (default 0, "ab"; ps5_mem_commit_run_mode): the batched fresh commits below run only while it is on.
+// Untested on the console (01/12/2026), hence the switch.
+static volatile int cr_on;
+int ps5_mem_commit_run_mode(int on) {
+    __atomic_store_n(&cr_on, on ? 1 : 0, __ATOMIC_RELEASE);
+    return 0;
+}
+bool ps5_mem_commit_run_on(void) { return __atomic_load_n(&cr_on, __ATOMIC_ACQUIRE) != 0; }
+
+int ps5_mem_commit_run(Ps5MemBlock *const *blocks, int n) {
+    // When MKW_ZERO_POOL is on, let single-unit commits consume pre-zeroed pooled units instead of bypassing them.
+    if (n <= 0 || n > 32 || !ps5_mem_commit_run_on() || __atomic_load_n(&zp_on, __ATOMIC_ACQUIRE))
+        return PS5_MEM_BAD_REQUEST;
+    uintptr_t base = blocks[0]->address;
+    for (int i = 0; i < n; i++)
+        if (!blocks[i]->reserved || blocks[i]->committed || blocks[i]->allocated || blocks[i]->relocated ||
+            blocks[i]->address != base + (uintptr_t)i * PS5_MEM_UNIT)
+            return PS5_MEM_BAD_REQUEST;
+    size_t bytes = (size_t)n * PS5_MEM_UNIT;
+    int64_t phys = 0;
+    uint64_t c0 = plat_now_ns();
+    int rc = alloc_dmem_high(bytes, PS5_MEM_UNIT, &phys);
+    uint64_t a1 = plat_now_ns();
+    COMMIT_ADD(PS5_COMMIT_ALLOC, a1 - c0);
+    if (rc) return rc;
+    // Zero through one temporary map outside fw_spin so concurrent faults do not serialize behind the fill window.
+    void *priv = NULL;
+    rc = sceKernelMapDirectMemory(&priv, bytes, cpu_rw, 0, phys, PS5_MEM_UNIT);
+    uint64_t m1 = plat_now_ns();
+    if (rc || !priv) {
+        if (!rc && priv) sceKernelMunmap(priv, bytes);
+        sceKernelReleaseDirectMemory(phys, bytes);
+        dmem_high_note_free(phys);
+        return rc ? rc : PS5_MEM_RELOCATED;
+    }
+    memset(priv, 0, bytes);
+    uint64_t z1 = plat_now_ns();
+    int unmap_rc = sceKernelMunmap(priv, bytes);
+    uint64_t u1 = plat_now_ns();
+    COMMIT_ADD(PS5_COMMIT_PRIVMAP, (m1 - a1) + (u1 - z1));
+    COMMIT_ADD(PS5_COMMIT_FILL, z1 - m1);
+    if (unmap_rc) {
+        // Keep physical memory owned while still privately mapped (cannot safely reuse).
+        return unmap_rc;
+    }
+    void *mapped = (void *)base;
+    rc = sceKernelMapDirectMemory(&mapped, bytes, cpu_rw, PS5_KERNEL_MAP_FIXED, phys, PS5_MEM_UNIT);
+    uint64_t f1 = plat_now_ns();
+    COMMIT_ADD(PS5_COMMIT_FIXED, f1 - u1);
+    if (!rc && mapped != (void *)base) {
+        if (!sceKernelMunmap(mapped, bytes)) {
+            sceKernelReleaseDirectMemory(phys, bytes);
+            dmem_high_note_free(phys);
+        }
+        return PS5_MEM_RELOCATED;
+    }
+    if (rc) {
+        sceKernelReleaseDirectMemory(phys, bytes);
+        dmem_high_note_free(phys);
+        return rc;
+    }
+    for (int i = 0; i < n; i++) {
+        blocks[i]->physical = phys + (int64_t)i * PS5_MEM_UNIT;
+        blocks[i]->allocated = true;
+        blocks[i]->committed = true;
+    }
+    COMMIT_ADD(PS5_COMMIT_FRESH_NS, f1 - c0);
+    COMMIT_ADD(PS5_COMMIT_FRESH_N, (uint64_t)n);
+    return 0;
+}
+
 // ---- MKW_ZERO_POOL (default 0; ps5_mem_zero_pool): direct-memory units kept zeroed ahead of the commits
 // that need them. Pool-churn logs of 28/11/2026 (slice0_*, slice1_*, 1.8.0 GP): the game maps and touches 5-21 MiB
 // pools and frees them ~0.1 s later; the worst race frames (113-122 ms) were 600-700 fresh units backed in one frame,
@@ -321,7 +443,6 @@ enum { ZP_CAP = 768,            // 48 MiB: two of the game's 21 MiB pools in fli
 #ifndef ZP_TRIM_AVAIL
 #define ZP_TRIM_AVAIL (160ull << 20)   // below it the pool gives its units back to the system (host tests: 0)
 #endif
-static volatile int zp_on;
 static int zp_started;
 static char zp_spin;
 static int64_t zp_ready[ZP_CAP], zp_dirty[ZP_CAP];   // zp_spin
@@ -448,14 +569,12 @@ static void *zp_main(void *arg) {
             continue;
         }
         if (what == 2) {
-            sceKernelReleaseDirectMemory(give, PS5_MEM_UNIT);
+            if (!sceKernelReleaseDirectMemory(give, PS5_MEM_UNIT)) dmem_high_note_free(give);
             continue;
         }
         if (what == 3) {
             int got = 0;
-            while (got < n && !sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), PS5_MEM_UNIT,
-                                                             PS5_MEM_UNIT, PS5_KERNEL_DIRECT_TYPE_CPU, &batch[got]))
-                got++;
+            while (got < n && !alloc_dmem_high(PS5_MEM_UNIT, PS5_MEM_UNIT, &batch[got])) got++;
             if (got < n) avail = 0, avail_t = plat_now_ns();   // out of memory: no more ahead until the next look
             else avail = avail > (uint64_t)got * PS5_MEM_UNIT ? avail - (uint64_t)got * PS5_MEM_UNIT : 0;
             n = got;
@@ -466,7 +585,8 @@ static void *zp_main(void *arg) {
         zp_lock();
         while (kept < n && zp_nready + zp_ndirty < ZP_CAP) zp_ready[zp_nready++] = batch[kept++];
         zp_unlock();
-        for (; kept < n; kept++) sceKernelReleaseDirectMemory(batch[kept], PS5_MEM_UNIT);
+        for (; kept < n; kept++)
+            if (!sceKernelReleaseDirectMemory(batch[kept], PS5_MEM_UNIT)) dmem_high_note_free(batch[kept]);
     }
     return NULL;
 }
@@ -728,12 +848,10 @@ void *ps5_mem_map_host(size_t bytes, size_t align, int64_t *physical) {
     if (!bytes || bytes % PS5_MEM_UNIT || !align || align % PS5_MEM_UNIT) return NULL;
 #ifdef __PROSPERO__
     int64_t phys = 0;
-    if (sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), bytes, PS5_MEM_UNIT,
-                                      PS5_KERNEL_DIRECT_TYPE_CPU, &phys))
-        return NULL;
+    if (alloc_dmem_high(bytes, PS5_MEM_UNIT, &phys)) return NULL;
     void *at = NULL;
     if (sceKernelMapDirectMemory(&at, bytes, cpu_rw, 0, phys, align) || !at) {
-        sceKernelReleaseDirectMemory(phys, bytes);
+        if (!sceKernelReleaseDirectMemory(phys, bytes)) dmem_high_note_free(phys);
         return NULL;
     }
     *physical = phys;
@@ -748,7 +866,9 @@ int ps5_mem_unmap_host(void *at, size_t bytes, int64_t physical) {
 #ifdef __PROSPERO__
     int result = sceKernelMunmap(at, bytes);
     if (result) return result;   // still mapped: the memory stays ours
-    return sceKernelReleaseDirectMemory(physical, bytes);
+    result = sceKernelReleaseDirectMemory(physical, bytes);
+    if (!result) dmem_high_note_free(physical);
+    return result;
 #else
     (void)bytes, (void)physical;
     free(at);

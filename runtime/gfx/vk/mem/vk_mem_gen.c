@@ -437,6 +437,17 @@ int64_t vk_mem_arm_span(uint64_t addr, uint64_t size) {
     uint64_t wp = plat_mem_watch_page();
     uint64_t lo = addr & ~(wp - 1), hi = (addr + size + wp - 1) & ~(wp - 1);
     if (hi <= lo || (hi - 1) >> REG_SHIFT >= SNAP_REGIONS) return -1;
+    // Fast path under shared gen_lock: skip exclusive lock and sceKernelMprotect if the span is already frozen or armed
+    // (e.g. an adjacent texture's arm already covered these 16 KiB pages).
+    gen_lock_s();
+    uint32_t g0 = gen_now;
+    int all_frozen = 1;
+    for (uint64_t a = lo & ~((1ull << REG_SHIFT) - 1); a < hi && all_frozen; a += 1ull << REG_SHIFT)
+        all_frozen = mem_frozen(a);
+    int w = all_frozen ? 0 : mem_written_any(lo, hi - lo);
+    plat_mutex_unlock_shared(&gen_lock);
+    if (w < 0) return -1;
+    if (!w) return (int64_t)g0;
     gen_lock_x();
     uint32_t g = ++gen_now;
     int frozen = 1, tracked = 1;   // (a span wholly in frozen regions has nothing to report: no write since the freeze)

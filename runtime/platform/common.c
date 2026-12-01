@@ -168,6 +168,8 @@ __attribute__((weak)) int plat_mem_unpack_batch_mode(int on) { (void)on; return 
 __attribute__((weak)) int plat_mem_zero_pool_mode(int on) { (void)on; return -1; }
 __attribute__((weak)) int plat_mem_decommit_run_mode(int on) { (void)on; return -1; }
 __attribute__((weak)) int plat_mem_fill_window_mode(int on) { (void)on; return -1; }
+__attribute__((weak)) int plat_mem_dmem_zone_mode(int on) { (void)on; return -1; }
+__attribute__((weak)) int plat_mem_commit_run_mode(int on) { (void)on; return -1; }
 __attribute__((weak)) int plat_mem_back_hold_over(uint64_t addr, size_t n, uint64_t src, size_t srcn) {
     (void)src, (void)srcn;
     return plat_mem_back_hold_as(addr, n, PLAT_BACK_WRITE_FAULT);

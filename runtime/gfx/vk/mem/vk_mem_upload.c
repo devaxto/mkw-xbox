@@ -392,6 +392,10 @@ static uint64_t texfree_pack(const PlatPackParams *base) {
     int n = texheap_free_ranges(r, TEXFREE_MAX);
     PlatPackParams p = *base;
     p.cold_ms = TEXFREE_COLD_MS;
+    // Free blocks of agl::TextureDataMgr are known-free by the game's own allocator, not live memory read back by a
+    // lap: never skip them under MKW_PACK_BACKOFF=2 just because an earlier rally reused the same virtual addresses
+    // (ko-memh, 01/12/2026: 21,973 of 28,107 frozen units, ~1.37 GiB, stayed skipped as SK_YOUNG).
+    p.backoff = 0;
     for (int i = 0; i < n && freed < base->target_bytes && plat_now_ns() - t0 < budget_ns; i++) {
         uint64_t lo = (r[i][0] + TEXFREE_REGION - 1) & ~(TEXFREE_REGION - 1), hi = r[i][1] & ~(TEXFREE_REGION - 1);
         for (uint64_t a = lo; a < hi && freed < base->target_bytes && plat_now_ns() - t0 < budget_ns; a += TEXFREE_REGION) {
@@ -499,9 +503,11 @@ void vk_mem_governor(int force) {
     if (hard) {
         level = "hard";
         vk_mem_shadow_shed(1);
-        rel_freed = vk_texture_trim_released(0);
+        rel_freed = vk_texture_trim_released(0) + vk_texture_rt_recycle_drain();
         hr_freed = vk_headroom_shed();
-        if (!force) pk_freed = pack_step(plat_mem_dmem_avail());
+        // Pass all free direct memory when GOV_TOTAL is on: when fragmentation alone triggers hard (largest < 128 MiB
+        // while all free > 1 GiB), packing 64 KiB units cannot coalesce VMA's holes and only burns 50-64 ms per tick.
+        if (!force) pk_freed = pack_step(by_total ? total : avail);
         trim_freed = by_total ? vk_texture_trim_gov(GOV_TRIM_HARD) : vk_texture_trim(GOV_TRIM_HARD);
         sp_freed = vk_sparse_trim(GOV_TRIM_HARD);
         sh_freed = shadow_trim(GOV_TRIM_HARD);
@@ -517,9 +523,9 @@ void vk_mem_governor(int force) {
         zero_ns = plat_now_ns() - z0;
     } else {
         level = "soft";
-        rel_freed = vk_texture_trim_released(GOV_REL_SOFT);
+        rel_freed = vk_texture_trim_released(GOV_REL_SOFT) + vk_texture_rt_recycle_sweep_idle();
         hr_freed = vk_headroom_shed();
-        if (!force) pk_freed = pack_step(plat_mem_dmem_avail());
+        if (!force) pk_freed = pack_step(by_total ? total : avail);
         sh_freed = shadow_trim(128ull << 20);
     }
     uint64_t after = plat_mem_dmem_avail();

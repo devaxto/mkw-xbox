@@ -208,13 +208,14 @@ uint8_t *scratch(VkExec *ex, uint64_t size, VkBuffer *buf, VkDeviceSize *off) {
                 if (nspare_chunk) *c = spare_chunk[--nspare_chunk], got = 1;
                 plat_mutex_unlock(&spare_lock);
             }
-            scratch_waits++, scratch_wait_ms += plat_now_ms() - w0;
+            uint64_t waited = plat_now_ms() - w0;
+            uint64_t waits = __atomic_add_fetch(&scratch_waits, 1, __ATOMIC_RELAXED);
+            uint64_t wait_ms = __atomic_add_fetch(&scratch_wait_ms, waited, __ATOMIC_RELAXED);
             static volatile int32_t n_wait_log;
             if (plat_inc32(&n_wait_log) <= 16)
                 rt_log("vk: transient chunk: no memory for a new one; %s a finished one after %llu ms "
                        "(MKW_SCRATCH_RESERVE; %llu waits, %llu ms in all)", got ? "took" : "found no",
-                       (unsigned long long)(plat_now_ms() - w0), (unsigned long long)scratch_waits,
-                       (unsigned long long)scratch_wait_ms);
+                       (unsigned long long)waited, (unsigned long long)waits, (unsigned long long)wait_ms);
             if (got) {
                 c->used = 0;
                 r->nchunks++;

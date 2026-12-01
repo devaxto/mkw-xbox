@@ -165,9 +165,16 @@ static void wake(void) {
 // movie made and freed a 5.5 MB buffer (2560x1440) for every frame, at 30-60 a second, each a mapping of the title
 // heap's large-block path, and on the PS5 a Knockout Tour ended at a rally's intro movie on that malloc ("codec: out
 // of memory", ko-memh, 01/12/2026) with the console's direct memory in pieces. NV12_KEEP buffers at most, any size;
-// all of them go when the last decoder is finalized, so nothing is held outside movies. A malloc that fails waits up
-// to NV12_WAIT_MS for one of its size the player gives back before the fatal.
+// on the PS5 NV12_KEEP_IDLE (2, ~11 MiB) stay warm across movies so a rally's intro movie does not need a fresh 5.5 MB
+// block on its first frame (ko-memh died on decoder 4's first frame). A malloc that fails relieves GPU memory and
+// trims the C heap once, then waits up to NV12_WAIT_MS for one of its size the player gives back before the fatal.
+extern void vk_mem_relieve(uint64_t bytes, const char *what);
 #define NV12_KEEP 8
+#ifdef MKW_PS5_NATIVE
+#define NV12_KEEP_IDLE 2
+#else
+#define NV12_KEEP_IDLE 0
+#endif
 #define NV12_WAIT_MS 200
 static PlatMutex nv12_lock = PLAT_MUTEX_INIT;
 static struct { uint8_t *p; size_t n; } nv12_free[NV12_KEEP];
@@ -190,6 +197,11 @@ static uint8_t *nv12_pop(size_t n) {
 static uint8_t *nv12_take(size_t n) {
     uint8_t *p = nv12_pop(n);
     if (!p) p = malloc(n);
+    if (!p) {
+        vk_mem_relieve((uint64_t)n * 2 + (8ull << 20), "a movie picture");
+        plat_heap_trim();
+        p = malloc(n);
+    }
     for (uint64_t t0 = plat_now_ms(); !p && plat_now_ms() - t0 < NV12_WAIT_MS;) {
         plat_sleep_ms(1);
         p = nv12_pop(n);
@@ -206,9 +218,9 @@ static void nv12_give(uint8_t *p, size_t n) {
     free(p);
 }
 
-static void nv12_drain(void) {   // no decoder left
+static void nv12_drain(void) {   // no decoder left: drop down to NV12_KEEP_IDLE
     plat_mutex_lock(&nv12_lock);
-    while (nv12_nfree) free(nv12_free[--nv12_nfree].p);
+    while (nv12_nfree > NV12_KEEP_IDLE) free(nv12_free[--nv12_nfree].p);
     plat_mutex_unlock(&nv12_lock);
 }
 

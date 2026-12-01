@@ -340,6 +340,8 @@ int plat_mem_unpack_batch_mode(int on);   // MKW_UNPACK_BATCH (PS5; -1 elsewhere
 int plat_mem_zero_pool_mode(int on);      // MKW_ZERO_POOL (PS5; -1 elsewhere)
 int plat_mem_decommit_run_mode(int on);   // MKW_DECOMMIT_RUN (PS5; -1 elsewhere)
 int plat_mem_fill_window_mode(int on);    // MKW_FILL_WINDOW (PS5; -1 elsewhere)
+int plat_mem_dmem_zone_mode(int on);      // MKW_DMEM_ZONE (PS5; -1 elsewhere)
+int plat_mem_commit_run_mode(int on);     // MKW_COMMIT_RUN (PS5; -1 elsewhere)
 int plat_mem_unpack_par_mode(int n);      // MKW_UNPACK_PAR: n helper threads unpack ahead (PS5; -1 elsewhere)
 void plat_mem_unpack_par_stats(uint64_t out[4]);   // queued, unpacked, skipped, queue full since the last call
 int plat_mem_map_probe(char *out, size_t cap);          // MKW_MAP_PROBE (PS5; nothing elsewhere)
