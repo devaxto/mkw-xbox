@@ -9,3 +9,8 @@ int gen_main(int argc, char **argv);
 // must be thread-safe; returns nonzero on failure. NULL restores writing files.
 typedef int (*GenSink)(void *ctx, const char *path, const char *text, size_t len);
 void gen_set_sink(GenSink sink, void *ctx);
+
+// Called once discovery is done, before any chunk is made: the number of .c files the run will write (every module's
+// chunks and its table). With the sink's ctx.
+typedef void (*GenPlan)(void *ctx, long c_files);
+void gen_set_plan(GenPlan plan);

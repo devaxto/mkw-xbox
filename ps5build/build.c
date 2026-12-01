@@ -134,12 +134,21 @@ typedef struct {
     BuildProgress progress;
     volatile int *cancel;
     long nc;            // .c files the lift handed over
+    long planned;       // .c files it will hand over (gen_set_plan), 0 until discovery is done
     double t0, compile_s;
 } Build;
 
 static int is_c(const char *p) {
     size_t l = strlen(p);
     return l > 2 && !strcmp(p + l - 2, ".c");
+}
+
+static void on_plan(void *ctx, long c_files) {
+    Build *b = ctx;
+    pthread_mutex_lock(&b->lock);
+    b->planned = c_files;
+    pthread_mutex_unlock(&b->lock);
+    if (b->progress) b->progress(b->log_ctx, "Compiling the game code", 0, c_files);
 }
 
 static int sink(void *ctx, const char *path, const char *text, size_t len) {
@@ -209,7 +218,7 @@ static void *compiler(void *arg) {
             b->failed++;
             if (!b->err[0]) snprintf(b->err, sizeof b->err, "compiling %s failed: %.1800s", path, diag ? diag : "");
         }
-        long done = b->compiled, total = b->closed ? b->nc : -1;
+        long done = b->compiled, total = b->closed ? b->nc : b->planned ? b->planned : -1;
         pthread_mutex_unlock(&b->lock);
         if (b->progress) b->progress(b->log_ctx, "Compiling the game code", done, total);
         if (o && done % 25 == 0) say(b->log, b->log_ctx, "compiled %ld chunks, %.0f s", done, now() - b->t0);
@@ -423,6 +432,8 @@ int ps5build_run(const BuildOptions *o, char *err, size_t errn) {
     for (int i = 0; i < nth; i++) pthread_create(&th[i], &at, compiler, &b);
     pthread_attr_destroy(&at);
     gen_set_sink(sink, &b);
+    gen_set_plan(on_plan);
+    if (o->progress) o->progress(o->log_ctx, "Finding the game's functions", 0, 0);
     char jobs[16], stack[16];
     snprintf(jobs, sizeof jobs, "%d", o->lift_jobs > 0 ? o->lift_jobs : 4);
     snprintf(stack, sizeof stack, "%d", 16);
@@ -430,6 +441,7 @@ int ps5build_run(const BuildOptions *o, char *err, size_t errn) {
                      "--patches", patches, "--jobs", jobs, "--stack-mb", stack, NULL};
     int grc = gen_main(14, gargv);
     gen_set_sink(NULL, NULL);
+    gen_set_plan(NULL);
     double lift_end = now() - b.t0;
     pthread_mutex_lock(&b.lock);
     b.closed = 1;

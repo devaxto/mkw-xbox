@@ -15,6 +15,8 @@
 
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -73,7 +75,36 @@ struct Ui {
     std::vector<std::string> log;
     double t0 = 0, t_end = 0;
     std::string dump;
+    // for the estimate: the step being timed and when it began
+    std::string eta_step;
+    double eta_step_t0 = 0;
 };
+
+// The steps in order with their time on a base PS5 (the 1,026 s console build of 01/12/2026, 1.8.0, 4 / 12 / 8
+// threads): what is left of the build is the rest of this step plus the typical time of each one after it.
+struct StepTime {
+    const char *step;
+    double seconds;
+};
+const StepTime STEPS[] = {
+    {"Checking the dump", 1},          {"Finding the game's functions", 55}, {"Compiling the game code", 625},
+    {"Linking", 25},                   {"Reading the game's shaders", 7},    {"Translating the shaders", 290},
+    {"Writing spirv.nup", 25},         {"Installing", 3},
+};
+
+// Seconds left: this step's from its own rate when it counts (and has counted enough), else its typical time less
+// what it has run; then the typical time of every later step.
+double eta_seconds(const std::string &step, long done, long total, double in_step) {
+    int k = -1;
+    for (int i = 0; i < (int)(sizeof STEPS / sizeof *STEPS); i++)
+        if (step == STEPS[i].step) k = i;
+    if (k < 0) return -1;
+    double left;
+    if (total > 0 && done >= 10 && in_step > 5) left = (double)(total - done) * in_step / (double)done;
+    else left = STEPS[k].seconds - in_step > 10 ? STEPS[k].seconds - in_step : 10;
+    for (int i = k + 1; i < (int)(sizeof STEPS / sizeof *STEPS); i++) left += STEPS[i].seconds;
+    return left;
+}
 
 Ui g;
 
@@ -196,9 +227,31 @@ void start() {
     pthread_attr_destroy(&at);
 }
 
+#ifdef __PROSPERO__
+// A title's statvfs is the platform layer's stand-in, which answers 16 GB free of 64 GB whatever the drive
+// (PS5_PayloadSDK platform/src/libc.c fill_statvfs; the first try showed 16.0 GB on a console with 202 GB free).
+// libkernel, which every title loads, exports _fstatfs. The fields read here open FreeBSD's struct statfs in every
+// version of it (u32 version, u32 type, u64 flags, then u64 bsize, iosize, blocks, bfree, s64 bavail), so a large
+// buffer is passed and only they are read.
+extern "C" int _fstatfs(int fd, void *buf);
+#endif
+
 uint64_t free_bytes(const char *dir) {
+#ifdef __PROSPERO__
+    int fd = open(dir, O_RDONLY | O_DIRECTORY);
+    if (fd < 0) return 0;
+    alignas(8) unsigned char st[4096] = {};
+    int r = _fstatfs(fd, st);
+    close(fd);
+    if (r) return 0;
+    uint64_t bsize, bavail;
+    memcpy(&bsize, st + 16, 8);
+    memcpy(&bavail, st + 48, 8);
+    return (int64_t)bavail < 0 ? 0 : bavail * bsize;
+#else
     struct statvfs v;
     return statvfs(dir, &v) ? 0 : (uint64_t)v.f_bavail * v.f_frsize;
+#endif
 }
 
 void hint(const char *text) { ImGui::TextDisabled("%s", text); }
@@ -292,8 +345,12 @@ extern "C" void ps5_build_draw(float scale) {
         int running = g.running;
         pthread_mutex_unlock(&g.lock);
         double t = now_s() - g.t0;
+        if (step != g.eta_step) g.eta_step = step, g.eta_step_t0 = now_s();
+        double left = eta_seconds(step, done, total, now_s() - g.eta_step_t0);
         ImGui::TextColored(gold, "Building Mario Kart World %s", version_name(g.here).c_str());
-        ImGui::TextColored(soft, "%d:%02d", (int)t / 60, (int)t % 60);
+        if (left < 0) ImGui::TextColored(soft, "%d:%02d elapsed", (int)t / 60, (int)t % 60);
+        else if (left < 90) ImGui::TextColored(soft, "%d:%02d elapsed, about a minute left", (int)t / 60, (int)t % 60);
+        else ImGui::TextColored(soft, "%d:%02d elapsed, about %d min left", (int)t / 60, (int)t % 60, (int)(left / 60 + 0.5));
         ImGui::Spacing();
         ImGui::TextColored(text, "%s", step.c_str());
         char overlay[64] = "";

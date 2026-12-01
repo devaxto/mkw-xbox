@@ -35,6 +35,10 @@ static double now(void) {
 static GenSink g_sink;
 static void *g_sink_ctx;
 
+static GenPlan g_plan;
+
+void gen_set_plan(GenPlan plan) { g_plan = plan; }
+
 void gen_set_sink(GenSink sink, void *ctx) {
     g_sink = sink;
     g_sink_ctx = ctx;
@@ -397,6 +401,7 @@ int gen_main(int argc, char **argv) {
                 md->ds.seeds, md->ds.rounds, md->nchunks, md->discover_s);
     }
     qsort(tasks, (size_t)ntasks, sizeof *tasks, cmp_task);
+    if (g_plan) g_plan(g_sink_ctx, ntasks + nm);   // the chunks and one table per module
     Pool pool;
     memset(&pool, 0, sizeof pool);
     pool.mods = mods, pool.nmods = nm, pool.tasks = tasks, pool.ntasks = ntasks;
