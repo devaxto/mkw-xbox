@@ -811,8 +811,12 @@ static const struct { const char *key, *value; } PS5[] = {
     // (vk_exec_cb.c, MKW_SCRATCH_RESERVE): the allocation that ended the Knockout Tours (ko-bo2; koTEX2, koTFA 27/11).
     {"SCRATCH_RESERVE", "8"},
     // GPU-only pools' render targets in own memory go to a reserve of their own (upstream ec044c28, vk_tex_image.c
-    // rt_pool), made up front: 128 MiB here instead of upstream's sixteenth of the heap (504 MiB of the PS5's 8 GiB).
-    {"VK_RT_RESERVE", "128"},
+    // rt_pool), made up front, so their churn stays inside it: the Knockout Tour that ran out (ko-bo2, 01/12/2026) made
+    // 1,885 render targets of 3072x3072x3 (fmt 0x32, 55.7 MiB each, one live) and 289-499 at each of four dynamic
+    // resolutions of 0x25 / 0x35 / 0x3f (1862x1048 to 2560x1440, at most one live each), about 200 MiB live in all, and
+    // its first failures were three such targets (2560x1440 fmt 0x25). 320 MiB: the live set and one churner's overlap;
+    // upstream's sixteenth of the heap would be 504 MiB of the PS5's 8 GiB.
+    {"VK_RT_RESERVE", "320"},
     // The console's own controller: PlayStation icons rather than auto, which guesses from the pad's labels (Xbox when
     // it reports none), and the DualSense's vibration at 100 % (the table's 130 % suits PC pads; asked for by the user,
     // 24/11/2026). Both stay in Pit Stop > Controls.
