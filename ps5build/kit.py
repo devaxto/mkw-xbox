@@ -7,7 +7,7 @@ Why: the console has no Python and no SDK. The kit holds the compile and link co
 the headers the lifted C and modules.c include, the runtime object, CRT, libraries, linker script and maps, the SDK
 stubs, and the patch tables per game version. No game code: the game's own C is lifted and compiled on the console.
 
-How: uv run ps5build/kit.py --bundle DIR --out KIT
+How: uv run ps5build/kit.py --bundle DIR --out KIT [--port-version V] [--release]
   DIR: a PS5 builder bundle (ps5-bundle/) or a developer build/ps5-game, as prepare_ps5.py --bundle takes it.
   The cc1 lines come from the SDK's prospero-clang (clang 21.1.8, the console's clang) with prepare_ps5.py's flags.
 """
@@ -63,12 +63,17 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--bundle", type=Path, required=True)
     ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--port-version", help="the release's version for title/meta.txt (default: the bundle's)")
+    ap.add_argument("--release", action="store_true",
+                    help="leave out the source checkout's build/seq_nodes*.tsv, as a release's placeholder does")
     args = ap.parse_args()
     kit = args.out.resolve()
     if kit.exists():
         shutil.rmtree(kit)
     kit.mkdir(parents=True)
     layout = prep.resolve_bundle_layout(prep.find_bundle(args.bundle))
+    if args.port_version:
+        layout["port_version"] = args.port_version
     sdk = sdk_of(layout)
 
     # headers: the runtime's (every folder prepare_ps5.py passes with -I), the SDK's, clang's own
@@ -175,7 +180,7 @@ def main() -> None:
     title.mkdir()
     (title / "meta.txt").write_text(f"title_id {prep.TITLE_ID}\nport_version {layout['port_version']}\n"
                                     f"rt_game_id {layout['rt_game_id']}\nprofile {prep.PROFILE}\n")
-    for seq in sorted(ROOT.glob("build/seq_nodes*.tsv")):
+    for seq in [] if args.release else sorted(ROOT.glob("build/seq_nodes*.tsv")):
         shutil.copy2(seq, title / seq.name)
     size = sum(f.stat().st_size for f in kit.rglob("*") if f.is_file())
     print(f"{kit}: {size / 2**20:.0f} MiB, {sum(1 for f in kit.rglob('*') if f.is_file())} files")

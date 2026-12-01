@@ -5,7 +5,9 @@ Why: a PS5 title release cannot carry game code (linked into eboot.bin), exefs/,
 (spirv/). Instead, this script produces:
   1. mkw-pit-stop-<ver>-ps5-placeholder-PPSA99193.zip — the console-installable game-free PPSA99193/ title (links
      only loader-inventory.o + RADV + weak rt_game_builtin = NULL), which shows the "Game files missing" screen
-     with the console IP and built-in TCP receiver.
+     with the console IP and built-in TCP receiver. By default it also carries the console builder ("Build on this
+     PS5", ps5build/): clang, lld and shaderc linked into its eboot.bin and the kit in builder/kit/ (no game code:
+     the game's C is lifted and compiled on the console); --no-console-builder leaves both out.
   2. Self-contained Linux (.tar.zst) and Windows (.zip) builder packages holding the PC builder (recomp/, sm86/,
      tools/, zig + python + glslc when built with --with-toolchain, ps5-native-tool[.exe], and the self-contained
      ps5-bundle/ with app_crt.o, libSceAgc*.so, SDK headers/stubs, RADV & deps archives, libc.prx, sce_sys).
@@ -17,7 +19,9 @@ Why: a PS5 title release cannot carry game code (linked into eboot.bin), exefs/,
      GPL-3.0-or-later as a whole.
 
 Usage: python3 tools/ps5/release_ps5.py --version 0.1.0 [--target all|linux|windows|placeholder]
-                                        [--with-toolchain] [--include-radv] [--check-dir DIR]
+                                        [--with-toolchain] [--include-radv] [--no-console-builder] [--check-dir DIR]
+The console builder needs build/ps5-clang (build_clang_ps5.py), build/ps5-shaderc (build_shaderc_ps5.py) and the
+runtime object of this tree (build_game.py --inventory).
 """
 
 from __future__ import annotations
@@ -330,6 +334,23 @@ def build_placeholder_title(bundle: Path, out_title: Path, version: str) -> None
         (out_title / "pitstop-game.id").unlink(missing_ok=True)
 
 
+def build_console_builder_placeholder(out_title: Path, version: str) -> None:
+    """The placeholder with "Build on this PS5": ps5build/placeholder.py links clang, lld and shaderc into it and
+    writes its kit (builder/kit/), as tested on the console; then the release's own licences replace the developer
+    bundle's, with the console builder's parts in them (release_notices.parts(console_builder=True))."""
+    missing = [p for p in (ROOT / "build/ps5-clang/ps5/lib", ROOT / "build/ps5-shaderc/ps5/libshaderc")
+               if not p.is_dir()]
+    if missing:
+        sys.exit("release_ps5: the console builder needs " + ", ".join(str(p) for p in missing)
+                 + " (build_clang_ps5.py, build_shaderc_ps5.py), or pass --no-console-builder")
+    subprocess.run(["uv", "run", str(ROOT / "ps5build/placeholder.py"), "--out", str(out_title),
+                    "--version", version, "--release"], check=True)
+    release_notices.stage(out_title, release_notices.parts(console_builder=True))
+    for name in ("mkw.sym", "seq_nodes.tsv", "seq_nodes-180.tsv", "pitstop-game.id"):
+        if (out_title / name).exists():
+            sys.exit(f"release_ps5: the placeholder has {name}")
+
+
 def _populate_toolchain(setup_dir: Path, target_os: str) -> None:
     """Stage pinned python, zig, and glslc into setup_dir (reusing dist.py's DL cache)."""
     dist.DL.mkdir(parents=True, exist_ok=True)
@@ -419,6 +440,8 @@ def main() -> int:
                     help="kept for compatibility; ps5-bundle always includes libvulkan_radeon.ps5.a")
     ap.add_argument("--with-toolchain", action="store_true",
                     help="bundle pinned portable python, zig, and glslc inside builder releases")
+    ap.add_argument("--no-console-builder", action="store_true",
+                    help="a placeholder without \"Build on this PS5\" (no clang, lld, shaderc or builder/kit/)")
     ap.add_argument("--check-dir", type=Path, help="only run the no-game-content check on DIR and exit")
     ap.add_argument("--allow-placeholder-eboot", action="store_true",
                     help="with --check-dir: allow a game-free placeholder eboot.bin while scanning its symbols")
@@ -445,7 +468,10 @@ def main() -> int:
 
         if args.target in ("all", "placeholder"):
             ph_stage = troot / TITLE_ID
-            build_placeholder_title(placeholder_bundle, ph_stage, args.version)
+            if args.no_console_builder:
+                build_placeholder_title(placeholder_bundle, ph_stage, args.version)
+            else:
+                build_console_builder_placeholder(ph_stage, args.version)
             errors = check_no_game_ps5(ph_stage, allow_placeholder_eboot=True)
             if errors:
                 for err in errors:
@@ -495,7 +521,8 @@ def main() -> int:
 
     # The complete source of the GPL parts (and of mkw-recomp and the title foundation), attached to the same release:
     # GPL-3.0 section 6(a) and (d), since the placeholder and ps5-bundle/ are distributed as object code
-    artifacts += release_notices.source_archives(OUT)
+    artifacts += release_notices.source_archives(
+        OUT, release_notices.parts(console_builder=args.target in ("all", "placeholder") and not args.no_console_builder))
 
     sums_path = OUT / "SHA256SUMS"
     sums = [(sha256(p), p.relative_to(OUT).as_posix()) for p in artifacts if p.is_file()]
