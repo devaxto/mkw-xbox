@@ -94,7 +94,9 @@ where it stopped.
    `nvdisasm` can produce, which cannot run on the console. Decided 01/12/2026: a hand-written SM86 decoder (our own
    code, MKW's instruction forms), checked against the spec decoder on the PC; then the translator. The last step,
    GLSL to SPIR-V, is done: shaderc runs in a title and matches the PC (01/12/2026, see *shaderc on the console*). Also port the small steps: `.nup` reading,
-   `romfs.nup` and `spirv.nup` writing (`nup_reader.py`, `nup_writer.py`), and the link and sign.
+   `romfs.nup` and `spirv.nup` writing (`nup_reader.py`, `nup_writer.py`). The link and sign after lld are done:
+   `ps5link/` (our own C, MIT) writes the module and the fake SELF byte-identical to PS5_Vulkan's GPL
+   `ps5-native-tool` (01/12/2026).
 5. **The button.** "Build on this PS5" in the placeholder: pick the dump, then run check, lift, compile, link,
    shaders and install, with progress, cancel and resume (cached by input hash).
 6. **Generic recipes.** Write down what another recomp would provide (`recipe.json`, runtime archive, generators),
