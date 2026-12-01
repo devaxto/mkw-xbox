@@ -90,8 +90,8 @@ where it stopped.
 3. **Native lifter.** Done for the builder's path (01/12/2026): `rlift`'s `rlift gen` writes output
    byte-identical to `recomp/gen.py`'s for 1.0.0 and 1.8.0, in 11-14 s instead of 56-66 s on the PC. Left: mods,
    spans, non-default options, and building `rlift` for the PS5.
-4. **Native shader translator.** Done on the PC (01/12/2026): the hand-written SM86 decoder (,
-   our own code, checked against the spec decoder) and the C11 translator in  turn code, control and
+4. **Native shader translator.** Done on the PC (01/12/2026): the hand-written SM86 decoder (`sm86/native/decode.c`,
+   our own code, checked against the spec decoder) and the C11 translator in `sm86/native/` turn code, control and
    optional `.c1` buffers into GLSL and reflection in memory, with per-call state and no Python, NVIDIA files or
    compiler at run time. Program, flow, instruction-area and final output checks match the Python reference on all
    11,561 programs of 1.0.0 and 11,604 of 1.8.0 (`tools/shaders/native_check.py`, `glsl_hash.py --native`);
