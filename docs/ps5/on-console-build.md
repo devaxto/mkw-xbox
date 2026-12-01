@@ -157,6 +157,13 @@ progress, install. The first built `eboot.bin` would not start (CE-107750-0) bec
 the console wants `0777` (the receiver sets it too); with the mode set, the game started and raced at 1.00x.
 `install.c` now sets it.
 
+**From a `.nup` dump (01/12/2026).** The same button on a 23.6 GB `Mario-Kart-World-1.8.0.nup` (base game and the
+1.8.0 update in one package, in `/data/homebrew/`) built 1.8.0 into `PPSA99194`, and the game started and played
+from the package (`pitstop-romfs.txt`, the runtime's `nup.c` merging base and update). On the PC the same build from a
+test package gave `eboot.bin`, `mkw.sym` and `spirv.nup` identical to the build from the dump folders. Free space was
+not shown: a title may not open its own `/app0` with `open(O_RDONLY)` (EPERM); the screen now tries the folder as a
+directory, a file in it, then the folder it is mounted from, and logs each answer.
+
 The earlier PC proof: `ps5build/` does steps 1-5 in one
 process. Run on the PC (WSL, 12 compile threads, 1.8.0) against `ps5build/check.py`'s reference, which is the PC
 builder's own `compile_ps5_game` and `link_ps5_eboot` on the same layout, **the two `eboot.bin` files are identical**

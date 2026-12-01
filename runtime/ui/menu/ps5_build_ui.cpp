@@ -242,23 +242,26 @@ extern "C" int _fstatfs(int fd, void *buf);
 // (01/12/2026), so each candidate's answer is logged.
 int64_t free_bytes(const char *dir) {
 #ifdef __PROSPERO__
-    // dir itself, then the folder it is mounted from: a title's /app0 is its folder mounted into its sandbox
-    // (PS5_PayloadSDK platform/src/probe_files.c), and that mount's own count need not be the drive's.
+    // dir itself as a directory (as opendir opens it), then a file in it (open(dir, O_RDONLY) alone gave EPERM for
+    // /app0 on 01/12/2026), then the folder it is mounted from: a title's /app0 is its folder mounted into its
+    // sandbox (PS5_PayloadSDK platform/src/probe_files.c), and that mount's own count need not be the drive's.
     // f_fstypename at 280 and f_mntfromname at 296 (MNAMELEN 88: the console's FreeBSD 11 struct statfs).
-    std::string from;
+    std::string from, file = std::string(dir) + "/eboot.bin";
     int64_t best = -1;
-    char line[600];
+    char line[900];
     int n = snprintf(line, sizeof line, "ps5_build_ui: free space of %s:", dir);
-    for (int i = 0; i < 2; i++) {
-        const char *path = i ? from.c_str() : dir;
-        if (i && (from.empty() || from[0] != '/' || from == dir)) break;
-        int fd = open(path, O_RDONLY);
+    for (int i = 0; i < 3; i++) {
+        const char *path = i == 0 ? dir : i == 1 ? file.c_str() : from.c_str();
+        if (i == 1 && best > 0) continue;
+        if (i == 2 && (from.empty() || from[0] != '/' || from == dir)) break;
+        int fd = open(path, i == 1 ? O_RDONLY : O_RDONLY | O_DIRECTORY);
         alignas(8) unsigned char st[4096] = {};
         int r = fd < 0 ? -1 : _fstatfs(fd, st);
         int e = errno;
         if (fd >= 0) close(fd);
         if (r) {
-            n += snprintf(line + n, sizeof line - n, " %s failed (errno %d);", path, e);
+            n += snprintf(line + n, sizeof line - n, " %s failed (%s, errno %d);", path, fd < 0 ? "open" : "fstatfs", e);
+            if (n >= (int)sizeof line) n = sizeof line - 1;
             continue;
         }
         uint64_t bsize, bavail;
@@ -270,7 +273,7 @@ int64_t free_bytes(const char *dir) {
         memcpy(mnt, st + 296, 88);
         n += snprintf(line + n, sizeof line - n, " %s %.1f GB (%s from %s);", path, v / 1073741824.0, type, mnt);
         if (n >= (int)sizeof line) n = sizeof line - 1;
-        if (!i) from = mnt;
+        if (from.empty()) from = mnt;
         best = std::max(best, v);
     }
     fprintf(stderr, "%s\n", line);
