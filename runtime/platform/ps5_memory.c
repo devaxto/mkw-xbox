@@ -34,50 +34,69 @@ static int reserve_exact(Ps5MemBlock *block, uintptr_t address) {
 static bool zp_give(int64_t physical);
 
 // ---- High-zone direct-memory allocation: guest 64 KiB units and 1 MiB pack slabs allocate from the top of physical
-// direct memory downward, away from RADV/VMA and the SDK title heap which allocate upward from 0. Without zoning,
-// freeing a VMA block or dedicated texture left a hole in the low range that 64 KiB guest commits immediately punctured
-// (ko-memh, 01/12/2026: 1,035 MiB free split into 710 areas, largest 136/68 MiB). Searches [floor, total) in bands of
-// DMEM_HIGH_BAND, stepping floor down to 0 on failure so it never causes an artificial OOM, and nudging floor back up
-// when high units are released so upper holes are refilled first.
-#ifndef DMEM_HIGH_BAND
-#define DMEM_HIGH_BAND (256ull << 20)
+// direct memory downward, away from RADV/VMA and the SDK title heap which allocate upward from 0.
+// sceKernelAllocateDirectMemory(lo, hi, ...) searches first-fit upward from lo: stepping lo down in 256 MiB bands
+// dropped a 64 KiB unit at the bottom of each new band and immediately chopped free memory into <= 256 MiB slices
+// (ko-sw, 01/12/2026: largest fell to 190 MiB at t=0 with 1,134 MiB free). Instead, hi_floor steps down in small
+// DMEM_HIGH_STEP (2 MiB) increments only when [hi_floor, total) is full, and hi_hint tries the highest recently freed
+// region once before falling back to hi_floor so upper holes are refilled in O(1) without leaving 256 MiB gaps.
+#ifndef DMEM_HIGH_STEP
+#define DMEM_HIGH_STEP (2ull << 20)
 #endif
 static int64_t dmem_hi_floor = -1;
+static int64_t dmem_hi_hint;
 // MKW_DMEM_ZONE (default 0, "ab"; ps5_mem_dmem_zone): off, every allocation takes the lowest free direct memory as
-// before. Untested on the console (01/12/2026), hence the switch.
+// before.
 static volatile int dz_on;
 int ps5_mem_dmem_zone(int on) {
     __atomic_store_n(&dz_on, on ? 1 : 0, __ATOMIC_RELEASE);
+    if (!on) {
+        __atomic_store_n(&dmem_hi_floor, -1, __ATOMIC_RELAXED);
+        __atomic_store_n(&dmem_hi_hint, 0, __ATOMIC_RELAXED);
+    }
     return 0;
 }
 
 static void dmem_high_note_free(int64_t phys) {
     int64_t total = sceKernelGetDirectMemorySize();
-    int64_t band = (int64_t)DMEM_HIGH_BAND;
-    if (total < band * 2 || !__atomic_load_n(&dz_on, __ATOMIC_ACQUIRE)) return;
-    int64_t target = (phys / band) * band;
-    if (target > total - band) target = total - band;
-    int64_t cur = __atomic_load_n(&dmem_hi_floor, __ATOMIC_RELAXED);
-    if (cur >= 0 && target > cur)
-        __atomic_compare_exchange_n(&dmem_hi_floor, &cur, target, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+    int64_t step = (int64_t)DMEM_HIGH_STEP;
+    if (total < step * 2 || !__atomic_load_n(&dz_on, __ATOMIC_ACQUIRE)) return;
+    int64_t target = (phys / step) * step;
+    if (target > total - step) target = total - step;
+    int64_t floor = __atomic_load_n(&dmem_hi_floor, __ATOMIC_RELAXED);
+    if (floor < 0 || target <= floor) return;
+    int64_t cur = __atomic_load_n(&dmem_hi_hint, __ATOMIC_RELAXED);
+    if (target > cur) __atomic_compare_exchange_n(&dmem_hi_hint, &cur, target, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
 }
 
 static int alloc_dmem_high(size_t bytes, size_t align, int64_t *phys) {
     int64_t total = sceKernelGetDirectMemorySize();
-    int64_t band = (int64_t)DMEM_HIGH_BAND;
-    if (!__atomic_load_n(&dz_on, __ATOMIC_ACQUIRE) || total < band * 2 || (int64_t)bytes >= band)
+    int64_t step = (int64_t)DMEM_HIGH_STEP;
+    if (!__atomic_load_n(&dz_on, __ATOMIC_ACQUIRE) || total < step * 2)
         return sceKernelAllocateDirectMemory(0, total, bytes, align, PS5_KERNEL_DIRECT_TYPE_CPU, phys);
+    int64_t need_step = (int64_t)bytes > step ? (int64_t)bytes : step;
     int64_t floor = __atomic_load_n(&dmem_hi_floor, __ATOMIC_RELAXED);
-    if (floor < 0 || floor > total - band) floor = total - band;
+    if (floor < 0 || floor > total - need_step) floor = total - need_step;
     floor = (floor / (int64_t)PS5_MEM_UNIT) * (int64_t)PS5_MEM_UNIT;
+    // Fast path 1: try reusing a high hole freed above floor (1 syscall; cleared on miss so it never loops).
+    int64_t hint = __atomic_load_n(&dmem_hi_hint, __ATOMIC_RELAXED);
+    if (hint > floor && hint <= total - (int64_t)bytes) {
+        if (!sceKernelAllocateDirectMemory(hint, total, bytes, align, PS5_KERNEL_DIRECT_TYPE_CPU, phys)) return 0;
+        __atomic_compare_exchange_n(&dmem_hi_hint, &hint, 0, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+    }
+    // Fast path 2: allocate inside [floor, total); step floor down by need_step (doubling only across occupied gaps).
+    int64_t stride = need_step;
     for (;;) {
         int rc = sceKernelAllocateDirectMemory(floor, total, bytes, align, PS5_KERNEL_DIRECT_TYPE_CPU, phys);
         if (!rc) {
-            __atomic_store_n(&dmem_hi_floor, floor, __ATOMIC_RELAXED);
+            int64_t placed = (*phys / step) * step;
+            int64_t next_floor = placed < floor ? placed : floor;
+            __atomic_store_n(&dmem_hi_floor, next_floor, __ATOMIC_RELAXED);
             return 0;
         }
         if (floor == 0) return rc;
-        floor = floor > band ? floor - band : 0;
+        floor = floor > stride ? floor - stride : 0;
+        if (stride < (64ll << 20)) stride *= 2;
     }
 }
 

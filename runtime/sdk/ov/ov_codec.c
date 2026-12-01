@@ -266,7 +266,11 @@ static void push_frame(Dec *d, uint8_t *nv12, uint32_t w, uint32_t h, int64_t pt
 
 static int vpx_open(Dec *d) {
     vpx_codec_dec_cfg_t cfg = {.threads = 4};
-    if (vpx_codec_dec_init(&d->vpx, vpx_codec_vp9_dx(), &cfg, 0) != VPX_CODEC_OK) return 0;
+    if (vpx_codec_dec_init(&d->vpx, vpx_codec_vp9_dx(), &cfg, 0) != VPX_CODEC_OK) {
+        vk_mem_relieve(32ull << 20, "VP9 decoder init");
+        plat_heap_trim();
+        if (vpx_codec_dec_init(&d->vpx, vpx_codec_vp9_dx(), &cfg, 0) != VPX_CODEC_OK) return 0;
+    }
     vpx_codec_control(&d->vpx, VP9D_SET_ROW_MT, 1);
     d->live = 1;
     return 1;
@@ -296,6 +300,14 @@ static void dec_main(void *arg) {
         plat_mutex_unlock(&lock);
         uint64_t t0 = kern_now_ns();
         vpx_codec_err_t err = p.size ? vpx_codec_decode(&d->vpx, p.data, (unsigned)p.size, NULL, 0) : VPX_CODEC_OK;
+        // libvpx allocates row-MT working buffers (dqcoeff, frame buffers) on the first keyframe via malloc; under
+        // low direct memory that failed and left the ending movie stuck (ko-sw frame 39405, 01/12/2026). Relieve GPU
+        // memory, trim the C heap and retry once before giving up on the packet.
+        if (err == VPX_CODEC_MEM_ERROR) {
+            vk_mem_relieve(32ull << 20, "VP9 decoder");
+            plat_heap_trim();
+            err = vpx_codec_decode(&d->vpx, p.data, (unsigned)p.size, NULL, 0);
+        }
         uint64_t took = kern_now_ns() - t0;
         uint8_t *pics[4];
         uint32_t pw[4], ph[4];

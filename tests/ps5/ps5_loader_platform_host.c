@@ -818,6 +818,26 @@ static void test_memory(void) {
         assert(plat_mem_decommit(base, UNIT));
         plat_mem_pack_collect();
     }
+    // MKW_DMEM_ZONE: top-down packing in 2-unit steps leaves the low physical range contiguous and reuses high holes.
+    {
+        assert(!plat_mem_commit_run_mode(0));
+        assert(!ps5_mem_dmem_zone(1));
+        uint64_t base = RT_ALIAS_BASE + 120 * UNIT;
+        assert(plat_mem_commit(base, 7 * UNIT));
+        for (int u = 0; u < 6; u++) assert(plat_mem_back(base + (uint64_t)u * UNIT, UNIT));
+        // Units 0..9 (bottom 10) must stay completely free; top 6 (10..15) are occupied.
+        int64_t free_phys = -1;
+        size_t free_avail = 0;
+        assert(!sceKernelAvailableDirectMemorySize(0, sceKernelGetDirectMemorySize(), UNIT, &free_phys, &free_avail));
+        assert(free_phys == 0 && free_avail == 10 * UNIT);
+        // Free the first unit (which landed in the top 2-unit band) and allocate a 7th: must reuse the high hole.
+        assert(plat_mem_decommit(base, UNIT));
+        assert(plat_mem_back(base + 6 * UNIT, UNIT));
+        assert(!sceKernelAvailableDirectMemorySize(0, sceKernelGetDirectMemorySize(), UNIT, &free_phys, &free_avail));
+        assert(free_phys == 0 && free_avail == 10 * UNIT);
+        assert(plat_mem_decommit(base + UNIT, 6 * UNIT));
+        assert(!ps5_mem_dmem_zone(0));
+    }
     test_pack_watch(RT_ALIAS_BASE + 24 * UNIT);
     test_cold_census(RT_ALIAS_BASE + 32 * UNIT);
     test_prot_watch_subpage(RT_ALIAS_BASE + 48 * UNIT);

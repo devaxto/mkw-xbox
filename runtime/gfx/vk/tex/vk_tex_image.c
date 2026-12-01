@@ -763,7 +763,7 @@ static VkDeviceSize image_bytes(VkCtx *c, const VkImageCreateInfo *ci) {
 // unused for RR_IDLE_MS goes, and all go when memory is short (vk_mem_relieve).
 #define RR_MAX 48
 #define RR_MAX_BYTES (256ull << 20)
-#define RR_IDLE_MS 5000
+#define RR_IDLE_MS 15000
 typedef struct { RtShape s; VkImage img; VmaAllocation alloc; uint64_t bytes, at_ms; } RtRec;
 static struct {
     PlatMutex lock;

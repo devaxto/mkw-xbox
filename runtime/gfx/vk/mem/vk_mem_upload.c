@@ -503,7 +503,10 @@ void vk_mem_governor(int force) {
     if (hard) {
         level = "hard";
         vk_mem_shadow_shed(1);
-        rel_freed = vk_texture_trim_released(0) + vk_texture_rt_recycle_drain();
+        // Sweep only idle recycled render targets here, never drain hot ones: when largest < 128 MiB triggers hard
+        // every 250 ms, draining RR freed 0 direct memory from rt_pool's pinned blocks while destroying the kept
+        // 55.7 MiB shadow map, causing Leg 4's 2,022-relieve / 1,948-failed-target OOM spiral (ko-sw, 01/12/2026).
+        rel_freed = vk_texture_trim_released(0) + vk_texture_rt_recycle_sweep_idle();
         hr_freed = vk_headroom_shed();
         // Pass all free direct memory when GOV_TOTAL is on: when fragmentation alone triggers hard (largest < 128 MiB
         // while all free > 1 GiB), packing 64 KiB units cannot coalesce VMA's holes and only burns 50-64 ms per tick.
