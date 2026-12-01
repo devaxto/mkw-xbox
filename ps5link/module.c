@@ -217,10 +217,10 @@ static void nid(const char *name, char out[12]) {
     static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-";
     Sha1 s;
     uint8_t d[20];
-    sha1_init(&s);
-    sha1_update(&s, name, strlen(name));
-    sha1_update(&s, suffix, sizeof suffix);
-    sha1_final(&s, d);
+    pl_sha1_init(&s);
+    pl_sha1_update(&s, name, strlen(name));
+    pl_sha1_update(&s, suffix, sizeof suffix);
+    pl_sha1_final(&s, d);
     uint64_t v = 0;
     for (int i = 7; i >= 0; i--) v = v << 8 | d[i];
     for (int i = 0; i < 10; i++) out[i] = b64[(v >> (58 - 6 * i)) & 63];
@@ -551,7 +551,7 @@ uint8_t *module_write(const uint8_t *e, size_t n, const Ps5Stub *stubs, size_t n
         wr64(h + 24, ph[i].addr), wr64(h + 32, ph[i].filesz), wr64(h + 40, ph[i].memsz), wr64(h + 48, ph[i].align);
     }
     uint8_t id[20];   // build ID: SHA-1 of the finished file with both ID fields still zero
-    sha1(out, total, id);
+    pl_sha1(out, total, id);
     memcpy(note + 16, id, 16);
     memcpy(tn + 16, id, 8);
     *out_n = total;

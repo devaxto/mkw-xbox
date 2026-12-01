@@ -127,10 +127,10 @@ static void add_stage(ShaderSet *s, const char *slot_stage, Bytes ctl, Bytes cod
     code.n = trim(code, stage);
     Sha1 h;
     uint8_t key[20];
-    sha1_init(&h);
-    sha1_update(&h, ctl.p, ctl.n);
-    sha1_update(&h, code.p, code.n);
-    sha1_final(&h, key);
+    pl_sha1_init(&h);
+    pl_sha1_update(&h, ctl.p, ctl.n);
+    pl_sha1_update(&h, code.p, code.n);
+    pl_sha1_final(&h, key);
     if ((s->n + 1) * 2 > s->nslot) set_grow(s);
     size_t i;
     memcpy(&i, key, sizeof i);
@@ -408,7 +408,7 @@ int extract_shaders(const char *romfs, const char *exefs, ShaderSet *s, char *er
     if (stat(romfs, &st)) return snprintf(err, errn, "no RomFS at %s", romfs), -1;
     if (S_ISREG(st.st_mode)) {   // a .nup package
         Nup nup;
-        if (nup_open(&nup, romfs, err, errn)) return -1;
+        if (nupk_open(&nup, romfs, err, errn)) return -1;
         for (int pass = 0; pass < 2; pass++)   // romfs/Shader/*.zs first, then Effect/, Layout/ and Lib/
             for (size_t i = 0; i < nup.nromfs; i++) {
                 const char *p = nup.romfs[i].path;
@@ -417,13 +417,13 @@ int extract_shaders(const char *romfs, const char *exefs, ShaderSet *s, char *er
                 int other = top_dir(p) && strncmp(p, "Shader/", 7) && !strstr(p, "/Shader/");
                 if (pass == 0 ? !shader : !other) continue;
                 size_t n;
-                uint8_t *b = nup_read(&nup, &nup.romfs[i], &n, err, errn);
-                if (!b) return nup_close(&nup), -1;
+                uint8_t *b = nupk_read(&nup, &nup.romfs[i], &n, err, errn);
+                if (!b) return nupk_close(&nup), -1;
                 s->files++, s->bytes += n;
                 containers(s, (Bytes){b, n}, 0);
                 free(b);
             }
-        nup_close(&nup);
+        nupk_close(&nup);
     } else {
         Names files = {0};
         char path[4200];

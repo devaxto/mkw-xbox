@@ -203,18 +203,18 @@ int ps5build_shaders(const ShaderOptions *o, char *err, size_t errn) {
     qsort(w.files, w.nfiles, sizeof *w.files, cmp_out);
     NupFile *nf = malloc(sizeof *nf * (w.nfiles + 1));
     Sha256 h;   // the package's UUID: nup_writer.py writes a random one; this one is the content's, so a rebuild is equal
-    sha256_init(&h);
+    pl_sha256_init(&h);
     size_t total = 0;
     for (size_t i = 0; i < w.nfiles; i++) {
         nf[i] = (NupFile){w.files[i].name, w.files[i].data, w.files[i].len};
-        sha256_update(&h, w.files[i].name, strlen(w.files[i].name) + 1);
-        sha256_update(&h, w.files[i].data, w.files[i].len);
+        pl_sha256_update(&h, w.files[i].name, strlen(w.files[i].name) + 1);
+        pl_sha256_update(&h, w.files[i].data, w.files[i].len);
         total += w.files[i].len;
     }
     uint8_t dg[32];
-    sha256_final(&h, dg);
+    pl_sha256_final(&h, dg);
     double tw = now();
-    rc = nup_write_flat(o->out_nup, nf, w.nfiles, dg, err, errn) ? 1 : 0;
+    rc = nupk_write_flat(o->out_nup, nf, w.nfiles, dg, err, errn) ? 1 : 0;
     free(nf);
     if (!rc)
         say(w.log, w.log_ctx, "shaders: wrote %s (%zu files, %.0f MB) in %.1f s; total %.0f s", o->out_nup, w.nfiles,

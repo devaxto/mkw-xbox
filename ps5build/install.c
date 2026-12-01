@@ -149,11 +149,11 @@ static int romfs_numbers(const char *romfs, int *nums, int max) {
     if (is_file(romfs)) {
         Nup nup;
         char err[256];
-        if (nup_open(&nup, romfs, err, sizeof err)) return -1;
+        if (nupk_open(&nup, romfs, err, sizeof err)) return -1;
         for (size_t i = 0; i < nup.nromfs && n < max; i++)
             if (!strncmp(nup.romfs[i].path, "System/Resource/", 16) && !strncmp(nup.romfs[i].path + 16, stem, strlen(stem)))
                 nums[n++] = atoi(nup.romfs[i].path + 16 + strlen(stem));
-        nup_close(&nup);
+        nupk_close(&nup);
         return n;
     }
     snprintf(p, sizeof p, "%s/System/Resource", romfs);

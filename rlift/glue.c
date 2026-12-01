@@ -62,13 +62,13 @@ char *module_glue(const char *const *mods, int nmods, const char *exefs, int ver
             return NULL;
         }
         Sha256 s;
-        sha256_init(&s);
+        pl_sha256_init(&s);
         static unsigned char buf[1 << 16];
         size_t got;
-        while ((got = fread(buf, 1, sizeof buf, f)) > 0) sha256_update(&s, buf, got);
+        while ((got = fread(buf, 1, sizeof buf, f)) > 0) pl_sha256_update(&s, buf, got);
         fclose(f);
         unsigned char dg[32];
-        sha256_final(&s, dg);
+        pl_sha256_final(&s, dg);
         char hex[65];
         for (int k = 0; k < 32; k++) sprintf(hex + 2 * k, "%02x", dg[k]);
         // json.dumps of an ASCII name without quotes or backslashes is the name in quotes

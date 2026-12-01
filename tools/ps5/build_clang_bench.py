@@ -22,12 +22,12 @@ build/ps5-clang/probe (docs/ps5/on-console-build.md). The job list holds file na
 """
 
 import argparse
+import importlib.util
 import json
 import re
 import shlex
 import shutil
 import subprocess
-import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -162,17 +162,32 @@ def compile_shaderc(build: Path, glsl_list: Path) -> list[Path]:
     return [*objs, SHADERC / "ps5/libshaderc/libshaderc_combined.a"]
 
 
+def hide_definitions(obj: Path) -> None:
+    """Every function obj defines made hidden: the SDK's .so stubs name these libc functions too, so lld would export
+    them, and a title may export nothing (ps5-native-tool, ps5link). An attribute in the source does not win over the
+    SDK headers' own visibility; the bench title's version script does the same for its link alone."""
+    nm = shutil.which("llvm-nm-21") or "llvm-nm"
+    objcopy = shutil.which("llvm-objcopy-21") or "llvm-objcopy"
+    defined = subprocess.run([nm, "--defined-only", "--extern-only", "--format=just-symbols", str(obj)],
+                             capture_output=True, text=True, check=True).stdout.split()
+    subprocess.run([objcopy, *(f"--set-symbol-visibility={n}=hidden" for n in defined), str(obj)], check=True)
+
+
 # --program ps5build: the whole code half of a build (ps5build/), with clang and lld linked in
-def compile_ps5build(build: Path) -> list[Path]:
+def compile_ps5build(build: Path, program: Path | None = None) -> list[Path]:
+    """The console build's objects for a title: program is its entry (default the test title's ps5build_title.c;
+    ps5build/placeholder.py passes ps5build/engine.c)."""
     env = {"PS5_PAYLOAD_SDK": str(SDK), "PATH": "/usr/bin:/bin", "PS5_CLANG": shutil.which("clang") or "clang"}
     cc = ["sh", str(VULKAN / "tooling/prospero-clang18")]
     c = [*sorted(p for p in (ROOT / "rlift").glob("*.c") if p.name not in ("main.c", "replay.c")),
          *sorted(p for p in (ROOT / "ps5link").glob("*.c") if p.name != "main.c"),
-         *(ROOT / "ps5build" / f for f in ("build.c", "shaders.c", "extract.c", "nup.c", "install.c")),
-         ROOT / "tools/ps5/ps5build_title.c", ROOT / "tools/ps5/clang_bench_stubs.c"]
-    sys.path.insert(0, str(ROOT / "sm86/native"))
-    from build import SOURCES as sm86   # the shader translator's files
-    c += [ROOT / "sm86/native" / s for s in sm86]
+         *(ROOT / "ps5build" / f for f in ("build.c", "shaders.c", "extract.c", "nup.c", "install.c", "hooks.c")),
+         program or ROOT / "tools/ps5/ps5build_title.c", ROOT / "tools/ps5/clang_bench_stubs.c"]
+    # the shader translator's files, from sm86/native/build.py by path ("build" is tools/build/build.py elsewhere)
+    spec = importlib.util.spec_from_file_location("sm86_native_build", ROOT / "sm86/native/build.py")
+    sm86 = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sm86)
+    c += [ROOT / "sm86/native" / s for s in sm86.SOURCES]
     extra_inc = [f"-I{SHADERC / 'src/libshaderc/include'}", f"-I{ZSTD}"]
     includes = [CLANG / "src/llvm/include", CLANG / "ps5/include", CLANG / "src/clang/include",
                 CLANG / "ps5/tools/clang/include", CLANG / "src/lld/include"]
@@ -181,6 +196,8 @@ def compile_ps5build(build: Path) -> list[Path]:
         obj = build / f"ps5build_{src.parent.name}_{src.stem}.o"
         std = "-std=c11" if src.parent.name == "native" else "-std=gnu11"   # sm86/native/build.py's
         subprocess.run([*cc, std, "-O2", "-fPIC", *extra_inc, "-c", str(src), "-o", str(obj)], env=env, check=True)
+        if src.name == "clang_bench_stubs.c":
+            hide_definitions(obj)
         objs.append(obj)
     for src in (ROOT / "ps5build/compile.cpp", ROOT / "ps5build/link.cpp"):
         obj = build / f"ps5build_{src.stem}.o"

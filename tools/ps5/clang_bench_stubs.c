@@ -13,6 +13,7 @@
 #include <time.h>
 #include <unistd.h>
 
+
 // The SDK's .so stubs name several of these too, so the linker would publish them as exports of the title, which
 // ps5-native-tool refuses ("does not yet publish application exports"): build_clang_bench.py's version script keeps
 // them local.
@@ -87,5 +88,6 @@ ssize_t readlink(const char *path, char *buf, size_t size) {
     errno = EINVAL;   // "not a symlink": the console's data partitions have none for us
     return -1;
 }
-// libc++ (linked by shaderc) imports it; no limit to report, which POSIX spells -1 with errno unchanged
-long pathconf(const char *path, int name) { (void)path, (void)name; return -1; }
+// libc++ (linked by shaderc) imports it; no limit to report, which POSIX spells -1 with errno unchanged. Kept
+// through a relocatable link's --gc-sections (ps5build/placeholder.py): libc++ joins only at the final link.
+__attribute__((used, retain)) long pathconf(const char *path, int name) { (void)path, (void)name; return -1; }

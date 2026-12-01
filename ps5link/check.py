@@ -56,7 +56,8 @@ def main() -> int:
     ap.add_argument("work", nargs="+", type=Path)
     args = ap.parse_args()
     exe = build()
-    with tempfile.TemporaryDirectory() as tmp:
+    (ROOT / "build/ps5link").mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=ROOT / "build/ps5link") as tmp:   # not /tmp: the eboots are ~250 MB each
         results = [check(exe, w, Path(tmp)) for w in args.work]
     return 0 if all(results) else 1
 

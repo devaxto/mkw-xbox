@@ -126,7 +126,7 @@ static int collect(const Toc *c, uint32_t d, const char *prefix, Table *out, int
     return 0;
 }
 
-int nup_open(Nup *n, const char *path, char *err, size_t errn) {
+int nupk_open(Nup *n, const char *path, char *err, size_t errn) {
     memset(n, 0, sizeof *n);
     n->f = fopen(path, "rb");
     if (!n->f) return fail(err, errn, "cannot open %s", path);
@@ -135,23 +135,23 @@ int nup_open(Nup *n, const char *path, char *err, size_t errn) {
     long long actual = ftell(n->f);
     fseek(n->f, 0, SEEK_SET);
     if (fread(sb, 1, sizeof sb, n->f) != sizeof sb || memcmp(sb, "NUP\x01", 4)) {
-        nup_close(n);
+        nupk_close(n);
         return fail(err, errn, "%s: not a NUP package", path);
     }
     uint64_t toc_off = rd64(sb + 8), toc_size = rd64(sb + 16), blob = rd64(sb + 0x38), fsize = rd64(sb + 0x40);
     uint32_t pkgs = rd32(sb + 0x48);
     if (rd16(sb + 4) < 0x80 || toc_off != rd16(sb + 4) || fsize != (uint64_t)actual || toc_off + toc_size > blob ||
         blob > fsize || blob % 16 || !pkgs || rd32(sb + 0x4c) || toc_size < 48) {
-        nup_close(n);
+        nupk_close(n);
         return fail(err, errn, "%s: invalid NUP superblock", path);
     }
     uint8_t *toc = malloc(toc_size);
     fseek(n->f, (long)toc_off, SEEK_SET);
     uint8_t dg[32];
-    if (fread(toc, 1, toc_size, n->f) != toc_size || (sha256(toc, toc_size, dg), memcmp(dg, sb + 24, 32)) ||
+    if (fread(toc, 1, toc_size, n->f) != toc_size || (pl_sha256(toc, toc_size, dg), memcmp(dg, sb + 24, 32)) ||
         memcmp(toc, "TOC\x01", 4) || rd32(toc + 4) != pkgs) {
         free(toc);
-        nup_close(n);
+        nupk_close(n);
         return fail(err, errn, "%s: bad or corrupt table of contents", path);
     }
     Toc c = {toc, toc_size, rd64(toc + 8), rd64(toc + 16), 0, NULL, NULL, NULL, NULL, rd64(toc + 32), blob, fsize};
@@ -159,14 +159,14 @@ int nup_open(Nup *n, const char *path, char *err, size_t errn) {
     size_t pkg_end = 48 + (size_t)pkgs * 0x40, dir_end = pkg_end + c.ndirs * 0x18, file_end = dir_end + c.nfiles * 0x50;
     if (file_end > toc_size || str_off < file_end || str_off + c.str_size > toc_size) {
         free(toc);
-        nup_close(n);
+        nupk_close(n);
         return fail(err, errn, "%s: table arrays out of bounds", path);
     }
     c.dirs = toc + pkg_end, c.files = toc + dir_end, c.children = toc + file_end, c.strs = toc + str_off;
     for (size_t i = 0; i < c.ndirs; i++) c.nslots += rd32(c.dirs + i * 0x18 + 12);
     if (file_end + c.nslots * 4 > str_off) {
         free(toc);
-        nup_close(n);
+        nupk_close(n);
         return fail(err, errn, "%s: children overlap the names", path);
     }
     // the base package, then the updates by (version, index)
@@ -176,7 +176,7 @@ int nup_open(Nup *n, const char *path, char *err, size_t errn) {
         if (p[24] == 0) {
             if (base >= 0) {
                 free(toc);
-                nup_close(n);
+                nupk_close(n);
                 return fail(err, errn, "%s: several base packages", path);
             }
             base = (int)i;
@@ -188,7 +188,7 @@ int nup_open(Nup *n, const char *path, char *err, size_t errn) {
     }
     if (base < 0) {
         free(toc);
-        nup_close(n);
+        nupk_close(n);
         return fail(err, errn, "%s: no base game package", path);
     }
     Table rt = {0}, et = {0};
@@ -201,11 +201,11 @@ int nup_open(Nup *n, const char *path, char *err, size_t errn) {
     free(toc);
     free(rt.slot), free(et.slot);
     n->romfs = rt.v, n->nromfs = rt.n, n->exefs = et.v, n->nexefs = et.n;
-    if (r) nup_close(n);
+    if (r) nupk_close(n);
     return r;
 }
 
-void nup_close(Nup *n) {
+void nupk_close(Nup *n) {
     for (size_t i = 0; i < n->nromfs; i++) free(n->romfs[i].path);
     for (size_t i = 0; i < n->nexefs; i++) free(n->exefs[i].path);
     free(n->romfs), free(n->exefs);
@@ -213,7 +213,7 @@ void nup_close(Nup *n) {
     memset(n, 0, sizeof *n);
 }
 
-uint8_t *nup_read(Nup *n, const NupEntry *e, size_t *len, char *err, size_t errn) {
+uint8_t *nupk_read(Nup *n, const NupEntry *e, size_t *len, char *err, size_t errn) {
     uint8_t *raw = malloc(e->size ? e->size : 1);
     if (e->size) {
         uint8_t *stored = e->codec ? malloc(e->extent) : raw;
@@ -233,7 +233,7 @@ uint8_t *nup_read(Nup *n, const NupEntry *e, size_t *len, char *err, size_t errn
         }
     }
     uint8_t dg[32];
-    sha256(raw, e->size, dg);
+    pl_sha256(raw, e->size, dg);
     if (memcmp(dg, e->sha256, 32)) {
         free(raw);
         return fail(err, errn, "SHA-256 mismatch for %s", e->path), NULL;
@@ -246,7 +246,7 @@ uint8_t *nup_read(Nup *n, const NupEntry *e, size_t *len, char *err, size_t errn
 
 #define MKW_TITLE_ID 0x0100152000022000ull   // informational: readers use the last package whatever its id
 
-int nup_write_flat(const char *out, const NupFile *files, size_t n, const uint8_t uuid[16], char *err, size_t errn) {
+int nupk_write_flat(const char *out, const NupFile *files, size_t n, const uint8_t uuid[16], char *err, size_t errn) {
     // dirs: root "", exefs, romfs; root's children are exefs and romfs (slots 0-1), romfs's the files
     size_t ndirs = 3, nslots = 2 + n;
     // names: "exefs", "romfs", then each file name, one copy of each string
@@ -295,7 +295,7 @@ int nup_write_flat(const char *out, const NupFile *files, size_t n, const uint8_
         uint8_t *r = fr + i * 0x50;
         wr32(r, noff[i + 2]), wr32(r + 4, (uint32_t)strlen(files[i].name)), wr64(r + 8, files[i].len);
         wr64(r + 16, off[i]), wr64(r + 24, files[i].len);
-        sha256(files[i].data, files[i].len, r + 32);
+        pl_sha256(files[i].data, files[i].len, r + 32);
     }
     uint8_t *ch = fr + n * 0x50;
     wr32(ch, 1), wr32(ch + 4, 2);   // exefs, romfs
@@ -304,7 +304,7 @@ int nup_write_flat(const char *out, const NupFile *files, size_t n, const uint8_
     uint8_t sb[0x80] = {0};
     memcpy(sb, "NUP\x01", 4);
     wr16(sb + 4, 0x80), wr16(sb + 6, 1), wr64(sb + 8, 0x80), wr64(sb + 16, toc_size);
-    sha256(toc, toc_size, sb + 24);
+    pl_sha256(toc, toc_size, sb + 24);
     wr64(sb + 0x38, blob), wr64(sb + 0x40, file_size), wr32(sb + 0x48, 1), wr32(sb + 0x4c, 0);
     memcpy(sb + 0x50, uuid, 16);
     int r = 0;

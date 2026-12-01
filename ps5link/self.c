@@ -73,19 +73,19 @@ static int cmp_range(const void *a, const void *b) {
 // size is the end of the furthest program header's bytes.
 static void rebuilt_digest(const uint8_t *elf, const Range *r, size_t nr, uint64_t size, uint8_t out[32]) {
     Sha256 s;
-    sha256_init(&s);
+    pl_sha256_init(&s);
     static const uint8_t zeros[4096];
     uint64_t at = 0;
     for (size_t i = 0; i <= nr; i++) {
         uint64_t lo = i < nr ? r[i].lo : size, hi = i < nr ? r[i].hi : size;
         for (; at < lo; at += at + sizeof zeros <= lo ? sizeof zeros : lo - at)
-            sha256_update(&s, zeros, at + sizeof zeros <= lo ? sizeof zeros : (size_t)(lo - at));
+            pl_sha256_update(&s, zeros, at + sizeof zeros <= lo ? sizeof zeros : (size_t)(lo - at));
         if (hi > at) {
-            sha256_update(&s, elf + at, (size_t)(hi - at));
+            pl_sha256_update(&s, elf + at, (size_t)(hi - at));
             at = hi;
         }
     }
-    sha256_final(&s, out);
+    pl_sha256_final(&s, out);
 }
 
 uint8_t *self_write(const uint8_t *elf, size_t n, const SelfOptions *o, size_t *out_n, char *err, size_t errn) {

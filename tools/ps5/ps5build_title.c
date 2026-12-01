@@ -18,27 +18,7 @@
 
 #define DIR_ "/data/clangprobe/ps5build"
 
-// lld's code reads llvm::parallel::threadIndex, an `extern thread_local`; for those the compiler calls a weak
-// "TLS init" hook when it exists. Nothing defines it (the variable has no dynamic initializer), so the weak reference
-// stays an import no console module exports. An empty hidden definition is what the hook means: nothing to run.
-__attribute__((visibility("hidden"))) void _ZTHN4llvm8parallel11threadIndexE(void) {}
-
-// zstd's tracing hooks (lib/common/zstd_trace.h), weak in libzstd.a and defined by no console module: begin
-// returning 0 means "not traced", so end is never called.
-__attribute__((visibility("hidden"))) unsigned long long ZSTD_trace_decompress_begin(const void *dctx) {
-    (void)dctx;
-    return 0;
-}
-__attribute__((visibility("hidden"))) void ZSTD_trace_decompress_end(unsigned long long ctx, const void *trace) {
-    (void)ctx, (void)trace;
-}
-__attribute__((visibility("hidden"))) unsigned long long ZSTD_trace_compress_begin(const void *cctx) {
-    (void)cctx;
-    return 0;
-}
-__attribute__((visibility("hidden"))) void ZSTD_trace_compress_end(unsigned long long ctx, const void *trace) {
-    (void)ctx, (void)trace;
-}
+// The weak hooks lld and zstd look for are in ps5build/hooks.c, linked into every title with the builder.
 
 static FILE *g_log;
 static double g_t0;

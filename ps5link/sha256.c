@@ -35,7 +35,7 @@ static void block(uint32_t h[8], const uint8_t *p) {
     h[0] += a, h[1] += b, h[2] += c, h[3] += d, h[4] += e, h[5] += f, h[6] += g, h[7] += k;
 }
 
-void sha256_init(Sha256 *s) {
+void pl_sha256_init(Sha256 *s) {
     static const uint32_t iv[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
                                    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
     memcpy(s->h, iv, sizeof iv);
@@ -43,7 +43,7 @@ void sha256_init(Sha256 *s) {
     s->fill = 0;
 }
 
-void sha256_update(Sha256 *s, const void *data, size_t n) {
+void pl_sha256_update(Sha256 *s, const void *data, size_t n) {
     const uint8_t *p = data;
     s->len += n;
     if (s->fill) {
@@ -59,21 +59,21 @@ void sha256_update(Sha256 *s, const void *data, size_t n) {
     s->fill = n;
 }
 
-void sha256_final(Sha256 *s, uint8_t out[32]) {
+void pl_sha256_final(Sha256 *s, uint8_t out[32]) {
     uint64_t bits = s->len * 8;
     uint8_t pad = 0x80, zero = 0, len[8];
-    sha256_update(s, &pad, 1);
-    while (s->fill != 56) sha256_update(s, &zero, 1);
+    pl_sha256_update(s, &pad, 1);
+    while (s->fill != 56) pl_sha256_update(s, &zero, 1);
     for (int i = 0; i < 8; i++) len[i] = (uint8_t)(bits >> (56 - 8 * i));
-    sha256_update(s, len, 8);
+    pl_sha256_update(s, len, 8);
     for (int i = 0; i < 8; i++)
         out[4 * i] = (uint8_t)(s->h[i] >> 24), out[4 * i + 1] = (uint8_t)(s->h[i] >> 16),
         out[4 * i + 2] = (uint8_t)(s->h[i] >> 8), out[4 * i + 3] = (uint8_t)s->h[i];
 }
 
-void sha256(const void *data, size_t n, uint8_t out[32]) {
+void pl_sha256(const void *data, size_t n, uint8_t out[32]) {
     Sha256 s;
-    sha256_init(&s);
-    sha256_update(&s, data, n);
-    sha256_final(&s, out);
+    pl_sha256_init(&s);
+    pl_sha256_update(&s, data, n);
+    pl_sha256_final(&s, out);
 }
