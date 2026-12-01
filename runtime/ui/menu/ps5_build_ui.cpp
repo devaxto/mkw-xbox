@@ -59,6 +59,7 @@ struct Ui {
     State state = OFF;
     char root[512] = "", kit[600] = "";
     int available = 0;
+    int64_t free = -1;             // free_bytes(root) when the confirm screen opened
     std::string path;              // "" = the list of roots
     std::vector<Entry> entries;
     int sel = 0, moved = 0, hold = 0;
@@ -236,21 +237,48 @@ void start() {
 extern "C" int _fstatfs(int fd, void *buf);
 #endif
 
-uint64_t free_bytes(const char *dir) {
+// Free bytes where dir's files land, or -1 when no reading works. One line per call to stderr (the kernel log): the
+// first console try of the _fstatfs reading showed 0 MB free for the title's folder on a console with 165 GB free
+// (01/12/2026), so each candidate's answer is logged.
+int64_t free_bytes(const char *dir) {
 #ifdef __PROSPERO__
-    int fd = open(dir, O_RDONLY | O_DIRECTORY);
-    if (fd < 0) return 0;
-    alignas(8) unsigned char st[4096] = {};
-    int r = _fstatfs(fd, st);
-    close(fd);
-    if (r) return 0;
-    uint64_t bsize, bavail;
-    memcpy(&bsize, st + 16, 8);
-    memcpy(&bavail, st + 48, 8);
-    return (int64_t)bavail < 0 ? 0 : bavail * bsize;
+    // dir itself, then the folder it is mounted from: a title's /app0 is its folder mounted into its sandbox
+    // (PS5_PayloadSDK platform/src/probe_files.c), and that mount's own count need not be the drive's.
+    // f_fstypename at 280 and f_mntfromname at 296 (MNAMELEN 88: the console's FreeBSD 11 struct statfs).
+    std::string from;
+    int64_t best = -1;
+    char line[600];
+    int n = snprintf(line, sizeof line, "ps5_build_ui: free space of %s:", dir);
+    for (int i = 0; i < 2; i++) {
+        const char *path = i ? from.c_str() : dir;
+        if (i && (from.empty() || from[0] != '/' || from == dir)) break;
+        int fd = open(path, O_RDONLY);
+        alignas(8) unsigned char st[4096] = {};
+        int r = fd < 0 ? -1 : _fstatfs(fd, st);
+        int e = errno;
+        if (fd >= 0) close(fd);
+        if (r) {
+            n += snprintf(line + n, sizeof line - n, " %s failed (errno %d);", path, e);
+            continue;
+        }
+        uint64_t bsize, bavail;
+        memcpy(&bsize, st + 16, 8);
+        memcpy(&bavail, st + 48, 8);
+        int64_t v = (int64_t)bavail < 0 ? 0 : (int64_t)(bavail * bsize);
+        char type[17] = {}, mnt[89] = {};
+        memcpy(type, st + 280, 16);
+        memcpy(mnt, st + 296, 88);
+        n += snprintf(line + n, sizeof line - n, " %s %.1f GB (%s from %s);", path, v / 1073741824.0, type, mnt);
+        if (n >= (int)sizeof line) n = sizeof line - 1;
+        if (!i) from = mnt;
+        best = std::max(best, v);
+    }
+    fprintf(stderr, "%s\n", line);
+    // exactly 0 is what the sandbox mount said on the first try: taken as unknown, not as a full drive
+    return best == 0 ? -1 : best;
 #else
     struct statvfs v;
-    return statvfs(dir, &v) ? 0 : (uint64_t)v.f_bavail * v.f_frsize;
+    return statvfs(dir, &v) ? -1 : (int64_t)((uint64_t)v.f_bavail * v.f_frsize);
 #endif
 }
 
@@ -314,7 +342,7 @@ extern "C" void ps5_build_draw(float scale) {
         break;
     }
     case CONFIRM: {
-        uint64_t fb = free_bytes(g.root);
+        const int64_t fb = g.free;
         ImGui::TextColored(text, "Build Mario Kart World %s on this PS5?", version_name(g.here).c_str());
         ImGui::Spacing();
         const bool nup = g.target.size() > 4 && !strcasecmp(g.target.c_str() + g.target.size() - 4, ".nup");
@@ -328,12 +356,15 @@ extern "C" void ps5_build_draw(float scale) {
                                                                     : "Leave the folder where it is.");
         ImGui::TextWrapped("The build takes about 20 minutes. Keep the console on and this screen open.");
         ImGui::Spacing();
-        if (fb < SPACE_NEEDED) {
+        if (fb >= 0 && (uint64_t)fb < SPACE_NEEDED) {
             ImGui::TextColored(bad, "Not enough free space: %.0f MB free, about %.0f MB needed.", fb / 1048576.0,
                                SPACE_NEEDED / 1048576.0);
             hint("Circle: back");
         } else {
-            ImGui::TextColored(soft, "Free space: %.1f GB", fb / 1073741824.0);
+            if (fb < 0)   // not knowing is no reason to refuse: the build reports a full drive itself
+                ImGui::TextColored(soft, "Free space could not be read: about %.0f MB is needed.", SPACE_NEEDED / 1048576.0);
+            else
+                ImGui::TextColored(soft, "Free space: %.1f GB", fb / 1073741824.0);
             ImGui::Spacing();
             hint("Cross: build    Circle: back");
         }
@@ -430,6 +461,7 @@ extern "C" int ps5_build_input(uint32_t pressed, uint32_t held, int32_t ly, int 
             int v = game_in(file, &where);
             if (v) {
                 g.here = v, g.game_dir = where, g.target = file;
+                g.free = free_bytes(g.root);
                 g.state = CONFIRM;
             } else {
                 g.entries[g.sel].name += "   (not a dump of a version this build knows)";
@@ -445,17 +477,14 @@ extern "C" int ps5_build_input(uint32_t pressed, uint32_t held, int32_t ly, int 
                         g.sel = (int)i, g.moved = 1;
             }
         } else if ((pressed & (1u << PAD_WEST)) && g.here) {
-            // what statvfs says where the files go (the title folder) and on /data behind it: a title may see its own
-            // folder's limit rather than the drive's (16.0 GB on the first try, 01/12/2026)
-            fprintf(stderr, "ps5_build_ui: free space: %s %.1f GB, /data %.1f GB\n", g.root,
-                    free_bytes(g.root) / 1073741824.0, free_bytes("/data") / 1073741824.0);
             g.target = g.path;
+            g.free = free_bytes(g.root);
             g.state = CONFIRM;
         }
         return 0;
     }
     case CONFIRM:
-        if ((pressed & ok) && free_bytes(g.root) >= SPACE_NEEDED) start();
+        if ((pressed & ok) && (g.free < 0 || (uint64_t)g.free >= SPACE_NEEDED)) start();
         else if (pressed & back) g.state = PICK;
         return 0;
     case RUN:
