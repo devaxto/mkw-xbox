@@ -161,12 +161,62 @@ static void wake(void) {
     }
 }
 
+// The pictures' buffers are kept for the next pictures of their size instead of freed (nv12_take, nv12_give): a
+// movie made and freed a 5.5 MB buffer (2560x1440) for every frame, at 30-60 a second, each a mapping of the title
+// heap's large-block path, and on the PS5 a Knockout Tour ended at a rally's intro movie on that malloc ("codec: out
+// of memory", ko-memh, 01/12/2026) with the console's direct memory in pieces. NV12_KEEP buffers at most, any size;
+// all of them go when the last decoder is finalized, so nothing is held outside movies. A malloc that fails waits up
+// to NV12_WAIT_MS for one of its size the player gives back before the fatal.
+#define NV12_KEEP 8
+#define NV12_WAIT_MS 200
+static PlatMutex nv12_lock = PLAT_MUTEX_INIT;
+static struct { uint8_t *p; size_t n; } nv12_free[NV12_KEEP];
+static int nv12_nfree;
+
+static size_t nv12_size(uint32_t w, uint32_t h) { return (size_t)w * h + (size_t)((w + 1) / 2) * 2 * ((h + 1) / 2); }
+
+static uint8_t *nv12_pop(size_t n) {
+    uint8_t *p = NULL;
+    plat_mutex_lock(&nv12_lock);
+    for (int i = 0; i < nv12_nfree; i++)
+        if (nv12_free[i].n == n) {
+            p = nv12_free[i].p, nv12_free[i] = nv12_free[--nv12_nfree];
+            break;
+        }
+    plat_mutex_unlock(&nv12_lock);
+    return p;
+}
+
+static uint8_t *nv12_take(size_t n) {
+    uint8_t *p = nv12_pop(n);
+    if (!p) p = malloc(n);
+    for (uint64_t t0 = plat_now_ms(); !p && plat_now_ms() - t0 < NV12_WAIT_MS;) {
+        plat_sleep_ms(1);
+        p = nv12_pop(n);
+    }
+    if (!p) rt_fatal("codec: out of memory (a %zu-byte picture)", n);
+    return p;
+}
+
+static void nv12_give(uint8_t *p, size_t n) {
+    if (!p) return;
+    plat_mutex_lock(&nv12_lock);
+    if (n > 1 && nv12_nfree < NV12_KEEP) nv12_free[nv12_nfree++].p = p, nv12_free[nv12_nfree - 1].n = n, p = NULL;
+    plat_mutex_unlock(&nv12_lock);
+    free(p);
+}
+
+static void nv12_drain(void) {   // no decoder left
+    plat_mutex_lock(&nv12_lock);
+    while (nv12_nfree) free(nv12_free[--nv12_nfree].p);
+    plat_mutex_unlock(&nv12_lock);
+}
+
 // A decoded picture as NV12 (w * h luma, then interleaved CbCr), made outside the lock: 5.5 MB a 2560x1440 frame, which
 // ReadDecoderOutputImageNv12 on the player's thread would otherwise wait for (MKW_HOST_TIME, live34).
 static uint8_t *nv12_of(const vpx_image_t *img) {
     uint32_t w = img->d_w, h = img->d_h, cw = (w + 1) / 2, ch = (h + 1) / 2;
-    uint8_t *out = malloc((size_t)w * h + (size_t)cw * 2 * ch);
-    if (!out) rt_fatal("codec: out of memory");
+    uint8_t *out = nv12_take(nv12_size(w, h));
     for (uint32_t y = 0; y < h; y++) memcpy(out + (size_t)y * w, img->planes[0] + (size_t)y * img->stride[0], w);
     uint8_t *uv = out + (size_t)w * h;
     for (uint32_t y = 0; y < ch; y++) {
@@ -188,8 +238,8 @@ static void push_frame(Dec *d, uint8_t *nv12, uint32_t w, uint32_t h, int64_t pt
     for (int i = 0; i < d->nframes; i++)
         if (!last || d->frames[i].ord > last->ord) last = &d->frames[i];
     if (!nv12 && last && last->w) {   // end of stream: the last picture again, marked
-        size_t n = (size_t)last->w * last->h * 3 / 2;
-        if (!(nv12 = malloc(n))) rt_fatal("codec: out of memory");
+        size_t n = nv12_size(last->w, last->h);
+        nv12 = nv12_take(n);
         memcpy(nv12, last->nv12, n);
         w = last->w, h = last->h;
     } else if (!nv12) {
@@ -399,12 +449,16 @@ static void ov_vp9_fini(Cpu *c) {
     queue_drop(d);
     free(d->queue);
     if (d->live) vpx_codec_destroy(&d->vpx);
-    for (int i = 0; i < d->nframes; i++) free(d->frames[i].nv12);
+    for (int i = 0; i < d->nframes; i++) nv12_give(d->frames[i].nv12, nv12_size(d->frames[i].w, d->frames[i].h));
     free(d->frames);
     event_free(c, d->ready_ev);
     memset(o + 8, 0, 8);
     rt_log("codec: VP9 decoder %u finalized", d->id);
     free(d);
+    plat_mutex_lock(&lock);
+    int none = decs == NULL;
+    plat_mutex_unlock(&lock);
+    if (none) nv12_drain();   // (the kept pictures' buffers go with the last decoder)
     skip_movie_closed();   // core/hacks/skip.c: MKW_SKIP_MOVIES stops pressing
     ret_x(c, 0);
 }
@@ -508,7 +562,8 @@ static void ov_vp9_release(Cpu *c) {
         uint64_t ord = d->slot_ord[slot];
         for (int i = 0; i < d->nframes; i++)
             if (d->frames[i].ord <= ord && d->frames[i].ord != d->decoded)
-                free(d->frames[i].nv12), d->frames[i--] = d->frames[--d->nframes];
+                nv12_give(d->frames[i].nv12, nv12_size(d->frames[i].w, d->frames[i].h)),
+                    d->frames[i--] = d->frames[--d->nframes];
         d->slot_out[slot] = 0;
     }
     plat_mutex_unlock(&lock);
