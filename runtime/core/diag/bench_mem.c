@@ -42,6 +42,7 @@ typedef struct {
     uint64_t ns;
     float v[M_N];
     uint32_t gov_soft, gov_hard, relieves, stg_deferred;   // since start
+    uint64_t astc_def_lookups, astc_def_frames;            // by_id() zero stand-ins from MKW_ASTC_FRAME_TEXELS
     float gov_freed;                                       // MiB, since start
 } Sample;
 
@@ -89,6 +90,7 @@ static void sample(Sample *s) {
     vk_mem_pressure(&vp);
     s->gov_soft = (uint32_t)vp.gov_soft, s->gov_hard = (uint32_t)vp.gov_hard, s->relieves = (uint32_t)vp.relieves;
     s->stg_deferred = (uint32_t)vp.stg_deferred, s->gov_freed = (float)(vp.gov_freed * MIB);
+    vk_tex_astc_deferred(&s->astc_def_lookups, &s->astc_def_frames);
 }
 
 static void log_sample(const Sample *s) {
@@ -189,12 +191,15 @@ void bench_mem_report(const char *label, uint64_t a_ns, uint64_t b_ns, int resul
     }
     uint32_t hard = l->gov_hard - f->gov_hard, soft = l->gov_soft - f->gov_soft, rel = l->relieves - f->relieves,
              def = l->stg_deferred - f->stg_deferred;
+    uint64_t astc_def = l->astc_def_lookups - f->astc_def_lookups, astc_def_f = l->astc_def_frames - f->astc_def_frames;
     rt_log("bench: mem %s  governor %u hard and %u soft passes freeing %.0f MiB, %u out-of-memory reliefs, %u staging "
-           "uploads deferred", label, hard, soft, l->gov_freed - f->gov_freed, rel, def);
+           "uploads deferred, %llu ASTC lookups deferred (%llu frames)", label, hard, soft, l->gov_freed - f->gov_freed,
+           rel, def, (unsigned long long)astc_def, (unsigned long long)astc_def_f);
     if (result) {
         if (o > (int)sizeof res - 1) o = (int)sizeof res - 1;
         rt_log("bench: memresult samples=%u secs=%.0f gov_hard=%u gov_soft=%u gov_freed=%.0f relieves=%u "
-               "stg_deferred=%u%s", b - a, (l->ns - f->ns) / 1e9, hard, soft, l->gov_freed - f->gov_freed, rel, def,
-               o ? res : "");
+               "stg_deferred=%u astc_deferred=%llu astc_deferred_frames=%llu%s", b - a, (l->ns - f->ns) / 1e9, hard,
+               soft, l->gov_freed - f->gov_freed, rel, def, (unsigned long long)astc_def,
+               (unsigned long long)astc_def_f, o ? res : "");
     }
 }

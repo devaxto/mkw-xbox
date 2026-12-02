@@ -166,6 +166,7 @@ int32_t sceKernelReleaseDirectMemory(int64_t offset, size_t bytes) {
 }
 
 static volatile unsigned private_maps;   // bumped in the fault handler too
+static volatile int fail_zp_maps;        // test hook: fail next N zero-pool window/private maps to exercise error paths
 
 int32_t sceKernelMapDirectMemory(void **address, size_t bytes, int protection, int flags, int64_t offset, size_t align) {
     assert(bytes && !(bytes % UNIT) && align == UNIT && offset >= 0 && (size_t)offset + bytes <= sizeof units * UNIT);
@@ -173,6 +174,10 @@ int32_t sceKernelMapDirectMemory(void **address, size_t bytes, int protection, i
     assert(protection == (PROT_READ | PROT_WRITE));
     if (!flags) {   // OS-chosen: the private map that writes the unit's first contents
         assert(!*address);
+        if (__atomic_load_n(&fail_zp_maps, __ATOMIC_ACQUIRE) > 0) {
+            __atomic_sub_fetch(&fail_zp_maps, 1, __ATOMIC_ACQ_REL);
+            return ERROR;
+        }
         void *p = mmap(NULL, bytes, protection, MAP_SHARED, phys_fd, offset);
         assert(p != MAP_FAILED);
         *address = p;
@@ -183,7 +188,13 @@ int32_t sceKernelMapDirectMemory(void **address, size_t bytes, int protection, i
     assert((uintptr_t)*address != unexpected && (!foreign || (uintptr_t)*address != sample));
     // Nothing stale may be seen at the guest address, even for an instant: the unit is filled before this map.
     const uint64_t *w = (const uint64_t *)(phys + offset);
-    if (in_window((uintptr_t)*address)) __atomic_add_fetch(&private_maps, 1, __ATOMIC_RELAXED);
+    if (in_window((uintptr_t)*address)) {
+        if (__atomic_load_n(&fail_zp_maps, __ATOMIC_ACQUIRE) > 0) {
+            __atomic_sub_fetch(&fail_zp_maps, 1, __ATOMIC_ACQ_REL);
+            return ERROR;
+        }
+        __atomic_add_fetch(&private_maps, 1, __ATOMIC_RELAXED);
+    }
     for (size_t k = 0; !in_window((uintptr_t)*address) && k < bytes / sizeof *w; ++k) assert(w[k] != STALE);
     void *p = mmap(*address, bytes, protection, MAP_SHARED | MAP_FIXED, phys_fd, offset);
     assert(p == *address);
@@ -915,6 +926,26 @@ static void test_guest_slab(uint64_t base) {
     assert(st[4] == fb_before + 3 && st[0] == 0);
     assert(plat_mem_decommit(base, 3 * UNIT));
     for (int s = 0; s < 4; s++) assert(!sceKernelReleaseDirectMemory(foreign_phys[s], UNIT));
+
+    // 5. Zero-pool map failure under GUEST_SLAB=1: zp_zero_batch must return failed units through slab_free_unit so
+    //    the slab table stays consistent and the slab drains completely (no leaked slab bit or physical double-use).
+    //    (ZP_TOP_AVAIL=UINT64_MAX in this test disables allocate-ahead, so commit+decommit 4 units to feed zp_dirty.)
+    assert(!ps5_mem_zero_pool(1));
+    assert(plat_mem_commit(base, 4 * UNIT));
+    for (int i = 0; i < 4; i++) ((volatile uint8_t *)(uintptr_t)(base + (uint64_t)i * UNIT))[0] = (uint8_t)(0x50 + i);
+    __atomic_store_n(&fail_zp_maps, 4, __ATOMIC_RELEASE);
+    assert(plat_mem_decommit(base, 4 * UNIT));
+    for (int tries = 0; tries < 250 && __atomic_load_n(&fail_zp_maps, __ATOMIC_ACQUIRE) > 0; tries++)
+        plat_sleep_ns(2000000);
+    assert(__atomic_load_n(&fail_zp_maps, __ATOMIC_ACQUIRE) == 0);
+    assert(!ps5_mem_zero_pool(0));
+    for (int tries = 0; tries < 250; tries++) {
+        plat_mem_guest_slab_trim();
+        ps5_mem_guest_slab_stats(st);
+        if (ps5_mem_zero_pool_bytes() == 0 && st[0] == 0 && st[1] == 0 && allocations == 0) break;
+        plat_sleep_ns(2000000);
+    }
+    assert(ps5_mem_zero_pool_bytes() == 0 && st[0] == 0 && st[1] == 0 && allocations == 0);
     assert(!plat_mem_guest_slab_mode(0));
     assert(allocations == 0);
     puts("guest slab: top-down slabs keep low direct memory free, best-fit packing returns emptied slabs, commit_run and fragmented fallback release cleanly");

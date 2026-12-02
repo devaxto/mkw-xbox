@@ -769,7 +769,7 @@ bool ps5_mem_commit_run_on(void) { return __atomic_load_n(&cr_on, __ATOMIC_ACQUI
 
 int ps5_mem_commit_run(Ps5MemBlock *const *blocks, int n) {
     // When MKW_ZERO_POOL is on, let single-unit commits consume pre-zeroed pooled units instead of bypassing them.
-    // When MKW_GUEST_SLAB is on, cap runs to a single slab and decline multi-unit runs once >=32 MiB sits free inside
+    // When MKW_GUEST_SLAB is on, cap runs to a single slab and decline multi-unit runs once >=16 MiB (256 units) sits free inside
     // partial slabs so single-unit commits refill those slots before allocating fresh OS slabs (ko-sw12: 517 MiB).
     int son = __atomic_load_n(&slab_on, __ATOMIC_ACQUIRE);
     if (n <= 0 || n > 32 || !ps5_mem_commit_run_on() || __atomic_load_n(&zp_on, __ATOMIC_ACQUIRE))
@@ -899,7 +899,7 @@ static uint64_t zp_avail(void) {
 static bool zp_zero(int64_t physical) {   // false: the private map failed (the unit is released) or stayed (leaked)
     void *at = NULL;
     if (sceKernelMapDirectMemory(&at, PS5_MEM_UNIT, cpu_rw, 0, physical, PS5_MEM_UNIT) || !at) {
-        sceKernelReleaseDirectMemory(physical, PS5_MEM_UNIT);
+        (void)slab_free_unit(physical);
         return false;
     }
     memset(at, 0, PS5_MEM_UNIT);
@@ -937,7 +937,7 @@ static int zp_zero_batch(int64_t *p, int n) {
             in[i] = true;
         } else {
             if (!rc && at && sceKernelMunmap(at, PS5_MEM_UNIT)) continue;   // still mapped elsewhere: kept, unused
-            sceKernelReleaseDirectMemory(p[i], PS5_MEM_UNIT);
+            (void)slab_free_unit(p[i]);
         }
     }
     size_t win = (size_t)ZP_WIN_UNITS * PS5_MEM_UNIT;

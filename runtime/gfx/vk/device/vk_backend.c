@@ -1183,7 +1183,11 @@ static int vk_be_pool_init(pool_t *p) { vk_sync_start(); return vk_pool_init(p);
 // MKW_POOL_FINI_DRAIN=1 restores the drain for diagnosis; vk_pool_fini still waits for the pool's own last_fence.
 static void vk_be_pool_fini(pool_t *p) {
     static int drain_on = -1;
+#ifdef MKW_PS5_NATIVE
     if (drain_on < 0) drain_on = rt_knob("POOL_FINI_DRAIN", "0");
+#else
+    if (drain_on < 0) drain_on = rt_knob("POOL_FINI_DRAIN", "1");
+#endif
     vk_sync_start();
     if (RT_KNOB_ON(drain_on) && vk_pool_needs_drain(p)) replay_drain(DR_POOL_FINI);
     else if (gfx_replay_async()) {

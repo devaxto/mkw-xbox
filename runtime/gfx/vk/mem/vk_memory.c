@@ -450,6 +450,7 @@ void vk_pool_fini(pool_t *p) {
     // loading a course, live35).
     int guest_storage = r->kind == POOL_IMPORT && r->mem;   // not a shadow, nor a lazy pool never backed
     if (r->used && guest_storage) {
+#ifdef MKW_PS5_NATIVE
         // Wait only for the last submission that resolved this pool (usually already done when the game calls
         // nvnMemoryPoolFinalize), never vkQueueWaitIdle across unrelated frames (ko-sw14: 15-50 ms stalls).
         uint64_t lf = __atomic_load_n(&r->last_fence, __ATOMIC_ACQUIRE);
@@ -459,8 +460,20 @@ void vk_pool_fini(pool_t *p) {
         } else if (lf > vk_sync_fence_done()) {
             vk_sync_fence_wait(lf, UINT64_MAX);
         }
+#else
+        vk_upload_flush(1);
+        vk_queue_lock();
+        const char *prev = hang_mark("pool free: vkQueueWaitIdle");
+        vkQueueWaitIdle(c->gfx_queue);
+        hang_mark(prev);
+        vk_queue_unlock();
+#endif
     } else if (r->used && r->kind != POOL_VIRT) {
+#ifdef MKW_PS5_NATIVE
         vk_upload_flush(0);
+#else
+        vk_upload_flush(1);
+#endif
     }
     vk_mem_collect();
     // A mirrored pool's record and buffers outlive the submission being recorded, whose sync copies and write-backs may
@@ -468,9 +481,17 @@ void vk_pool_fini(pool_t *p) {
     // A shadow or physical pool's storage goes once the GPU is done with what was submitted: the game used the pool last
     // before its wait, so neither the submission being recorded nor a queued one names it. Waiting for the next
     // submission instead held freed storage while loading, and a staging buffer found the host heap full (rt-b0).
+#ifdef MKW_PS5_NATIVE
+    // On PS5 final submission parts are deferred to submit_thread, so vk_sync_issued() can lag vk_sync_fence_reserved()
+    // by queued submissions still referencing the mirror; use last_fence (else reserved) and reserved + 1 for mirrors.
     uint64_t retire_f = __atomic_load_n(&r->last_fence, __ATOMIC_ACQUIRE);
     if (!retire_f) retire_f = vk_sync_fence_reserved();
-    if (r->mbuf) mirror_retiring(r), vk_completion_add(vk_sync_fence_reserved() + 1, mirror_retire, r);
+    uint64_t mbuf_f = vk_sync_fence_reserved() + 1;
+#else
+    uint64_t retire_f = vk_sync_issued();
+    uint64_t mbuf_f = retire_f + 1;
+#endif
+    if (r->mbuf) mirror_retiring(r), vk_completion_add(mbuf_f, mirror_retire, r);
     else if (r->used && !guest_storage && r->kind != POOL_VIRT) {
         if (vk_guard_on()) {
             uint64_t part, f = vk_sync_issued_pair(&part);

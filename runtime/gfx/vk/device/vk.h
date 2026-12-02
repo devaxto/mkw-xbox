@@ -590,6 +590,7 @@ typedef struct { uint64_t drv_usage, vma_block, vma_used, tex_live, tex_released
 void vk_mem_snap(VkMemSnap *s);
 typedef struct { uint64_t gov_soft, gov_hard, gov_freed, relieves, stg_deferred; } VkMemPressure;
 void vk_mem_pressure(VkMemPressure *p);
+void vk_tex_astc_deferred(uint64_t *lookups, uint64_t *frames);
 void vk_mem_shutdown(void);                        // before vk_shutdown: waits idle, frees every memory and texture object
 
 // Textures. Images are keyed by storage GPU address plus descriptor and stay in VK_IMAGE_LAYOUT_GENERAL. A mirrored

@@ -199,9 +199,13 @@ void vk_sync_parts_flush(void) {
         if (p.is_present) {
             if (r != VK_SUCCESS) {
                 rt_log("gfx: deferred present submit failed (%d)", (int)r);
+                // Signal the same semaphores (render_done, timeline) as the failed present batch so
+                // vkQueuePresentKHR does not wait forever on an unsignaled render_done semaphore.
                 VkSubmitInfo2 empty = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
                                        .waitSemaphoreInfoCount = p.si.waitSemaphoreInfoCount,
-                                       .pWaitSemaphoreInfos = p.si.pWaitSemaphoreInfos};
+                                       .pWaitSemaphoreInfos = p.si.pWaitSemaphoreInfos,
+                                       .signalSemaphoreInfoCount = p.si.signalSemaphoreInfoCount,
+                                       .pSignalSemaphoreInfos = p.si.pSignalSemaphoreInfos};
                 VkResult re = queue_submit_f(q, &empty, p.upload_fence);
                 if (re != VK_SUCCESS) rt_log("gfx: the empty batch after it failed too (%d)", (int)re);
             }
@@ -283,15 +287,25 @@ int vk_sync_submit_enabled(void) {
     return RT_KNOB_ON(submit_on) != 0;
 }
 int vk_sync_upload_defer_try(VkCommandBuffer cb, VkFence fence) {
+#ifdef MKW_PS5_NATIVE
     if (!vk_sync_submit_enabled() || !fence) return 0;
+#else
+    (void)cb, (void)fence;
+    return 0;
+#endif
     VkCommandBufferSubmitInfo cbi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cb};
     VkSubmitInfo2 si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .commandBufferInfoCount = 1, .pCommandBufferInfos = &cbi};
     return part_defer_locked(&si, &cbi, 1, NULL, fence, 0, 1, 0, 0, 0, 0);
 }
 int vk_sync_present_defer(const VkSubmitInfo2 *si, VkFence fence) {
+#ifdef MKW_PS5_NATIVE
     if (!vk_sync_submit_enabled() || !si || si->commandBufferInfoCount > 2 || si->waitSemaphoreInfoCount > 1 ||
         si->signalSemaphoreInfoCount > 2)
         return 0;
+#else
+    (void)si, (void)fence;
+    return 0;
+#endif
     for (;;) {
         plat_mutex_lock(&pend_mx);
         if (!submit_thread) {
@@ -808,12 +822,16 @@ uint64_t vk_sync_submit(const uint64_t *handles, int n) {
         __atomic_store_n(&rec_end_ns[fence & 1023], rec1_ns, __ATOMIC_RELAXED);
         __atomic_store_n(&rec_val[fence & 1023], fence, __ATOMIC_RELEASE);
     }
+#ifdef MKW_PS5_NATIVE
     if (vk_sync_submit_enabled()) {
-        // Defer the final submission part to submit_thread so the replay thread moves straight to the next submission
-        // while submit_thread runs RADV vkQueueSubmit2 (eliminating 20-42 ms post-replay g_ql stalls in ko-sw13).
+        // Defer the final submission part to submit_thread on PS5 so the replay thread moves straight to the next
+        // submission while submit_thread runs RADV vkQueueSubmit2 (eliminating 20-42 ms post-replay stalls in ko-sw13).
         part_defer_locked(&si, pro ? cbi : cbi + 1, (int)si.commandBufferInfoCount, sig, VK_NULL_HANDLE, fence,
                           1, 1, 1, 1, pv);
     } else {
+#else
+    {
+#endif
         vk_queue_lock();
         VkSparseOrder so = vk_sparse_order(fence, 1);   // sparse binds made for it, behind every earlier submission
         VkSemaphoreSubmitInfo bw = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = so.wsem, .value = so.wait,

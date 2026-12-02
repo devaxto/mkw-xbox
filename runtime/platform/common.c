@@ -1,6 +1,7 @@
 // The parts of platform.h built on its locks or its other calls rather than on the OS: recursive mutexes, one-time
 // initialisation, events and the clean-up of torn atomic writes. Every OS shares them.
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "platform.h"

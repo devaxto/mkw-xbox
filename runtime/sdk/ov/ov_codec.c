@@ -296,6 +296,7 @@ static void push_frame(Dec *d, uint8_t *nv12, uint64_t tok, uint32_t w, uint32_t
 // (02/12/2026), EdEmblem_SV01_00.webm (2560x1440) failed with VPX_CODEC_MEM_ERROR ("Failed to allocate frame buffer")
 // even with 509 MiB free (largest 48 MiB) because dlmalloc needed a 64 MiB mspace segment; direct-memory buffers need
 // only ~6-8 MiB contiguous and return 100% of their memory immediately in vpx_fb_drain (0 MiB c_heap growth).
+#ifdef MKW_PS5_NATIVE
 static int vpx_fb_get(void *priv, size_t min_size, vpx_codec_frame_buffer_t *fb) {
     Dec *d = priv;
     VpxFb *best = NULL;
@@ -309,6 +310,8 @@ static int vpx_fb_get(void *priv, size_t min_size, vpx_codec_frame_buffer_t *fb)
             mem = plat_mem_alloc_host(min_size, &tok);
         }
         if (!mem) return -1;
+        // Match libvpx's internal vpx_calloc: the C loop filter reads frame borders that are never written first.
+        memset(mem, 0, min_size);
         best = calloc(1, sizeof *best);
         if (!best) { plat_mem_free_host(mem, min_size, tok); return -1; }
         best->data = mem, best->size = min_size, best->tok = tok;
@@ -325,6 +328,7 @@ static int vpx_fb_release(void *priv, vpx_codec_frame_buffer_t *fb) {
     if (b) b->in_use = 0;
     return 0;
 }
+#endif
 
 static void vpx_fb_drain(Dec *d) {
     for (VpxFb *b = d->fbs, *nx; b; b = nx) {
@@ -349,8 +353,9 @@ static int vpx_open(Dec *d) {
         plat_heap_trim();
         if (vpx_codec_dec_init(&d->vpx, vpx_codec_vp9_dx(), &cfg, 0) != VPX_CODEC_OK) return 0;
     }
+#ifdef MKW_PS5_NATIVE
     vpx_codec_set_frame_buffer_functions(&d->vpx, vpx_fb_get, vpx_fb_release, d);
-#ifndef MKW_PS5_NATIVE
+#else
     vpx_codec_control(&d->vpx, VP9D_SET_ROW_MT, 1);
 #endif
     d->live = 1;

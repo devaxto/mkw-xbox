@@ -202,7 +202,14 @@ static const VkTexImage *by_id(int id, view_t *view, int *has_view, int sampled)
 #define ASTC_BUD_SMALL_MAX 32u
 static int64_t astc_bud_max_tx = -1;
 static uint64_t astc_bud_frame, astc_bud_tx;
-static uint32_t astc_bud_cnt, astc_bud_scnt, astc_bud_def;
+static uint32_t astc_bud_cnt, astc_bud_scnt, astc_bud_def, astc_bud_byid_def;
+static volatile uint64_t astc_bud_byid_total, astc_bud_byid_frames;
+
+// Total by_id() lookups (and distinct frames) that bound the zero stand-in due to MKW_ASTC_FRAME_TEXELS.
+void vk_tex_astc_deferred(uint64_t *lookups, uint64_t *frames) {
+    if (lookups) *lookups = __atomic_load_n(&astc_bud_byid_total, __ATOMIC_RELAXED);
+    if (frames) *frames = __atomic_load_n(&astc_bud_byid_frames, __ATOMIC_RELAXED);
+}
 
 static uint64_t astc_budget_limit(void) {
     if (astc_bud_max_tx < 0) {
@@ -230,6 +237,7 @@ static void astc_budget_sync_frame(void) {
         astc_bud_cnt = 0;
         astc_bud_scnt = 0;
         astc_bud_def = 0;
+        astc_bud_byid_def = 0;
     }
 }
 
@@ -298,6 +306,8 @@ static const VkTexImage *by_id(int id, view_t *view, int *has_view, int sampled)
                     astc_budget_sync_frame();
                     if (!astc_budget_try(btx, bsmall, &astc_bud_cnt, &astc_bud_scnt, &astc_bud_tx)) {
                         astc_bud_def++;
+                        __atomic_add_fetch(&astc_bud_byid_total, 1, __ATOMIC_RELAXED);
+                        if (!astc_bud_byid_def++) __atomic_add_fetch(&astc_bud_byid_frames, 1, __ATOMIC_RELAXED);
                         if (view) *view = s->v;
                         if (has_view) *has_view = s->has_view;
                         return NULL;   // zero stand-in this frame; precheck_make/by_id creates it on a following frame
