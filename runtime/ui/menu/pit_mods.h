@@ -25,6 +25,8 @@ void pit_mods_open(uint32_t owner, const char *page);
 // leaves the mod screen.
 bool pit_mods_back(void);
 const char *pit_mods_title(void);
+// The breadcrumb under the title: the screen below on the stack ("MKWMP" over its Profile), else the mod's name.
+const char *pit_mods_parent(void);
 // The page of rows the mod screen's top shows now (its own cursor and scroll, one per stack entry).
 OptPitPage *pit_mods_page(void);
 // The mod screen's rows, between Pit Stop's opt_pit_begin and opt_pit_end. in: this frame's navigation; next: the
@@ -40,3 +42,6 @@ void pit_mods_keyboard_draw(float x, float y, float width, float scale, const Op
 // the mod screen (pit_mods_wanted says so once).
 bool pit_mods_tick(void);
 bool pit_mods_wanted(void);
+// The menu's test hook (menu.cpp MKW_MENU_TEST_MODS): shows spec, "<mod>:<page>[/<entry>]" (the mod's folder name), on
+// an empty stack. false when no open mod has that name or the page is not registered.
+bool pit_mods_test_open(const char *spec);

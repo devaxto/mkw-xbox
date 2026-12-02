@@ -101,7 +101,29 @@ struct PitOption {
     PitRowKind kind = PitRowKind::Action;
     bool locked = false, at_min = false, at_max = false;
     int pad = 0, icon_kind = 0;
+    const char *title = nullptr;   // the pane's title (opt_pit_row); nullptr: label
 };
+
+// t cut to the last whole UTF-8 character that fits room at size, with an ellipsis, into out.
+static const char *ellipsize(const char *t, float size, float room, char *out, size_t cap) {
+    ImFont *font = ImGui::GetFont();
+    if (font->CalcTextSizeA(size, FLT_MAX, 0, t).x <= room) return t;
+    float dots = font->CalcTextSizeA(size, FLT_MAX, 0, "...").x;
+    size_t n = strlen(t), lo = 0;
+    if (n + 4 > cap) n = cap - 4;
+    size_t hi = n;
+    while (lo < hi) {   // the longest prefix that fits with the dots
+        size_t mid = (lo + hi + 1) / 2;
+        while (mid > 0 && (t[mid] & 0xc0) == 0x80) mid--;
+        if (mid <= lo) break;
+        if (font->CalcTextSizeA(size, FLT_MAX, 0, t, t + mid).x + dots <= room) lo = mid;
+        else hi = mid - 1;
+    }
+    while (lo > 0 && t[lo - 1] == ' ') lo--;
+    memcpy(out, t, lo);
+    memcpy(out + lo, "...", 4);
+    return out;
+}
 
 static int pit_row(const PitOption &v) {
     int index = pit.index++;
@@ -130,7 +152,7 @@ static int pit_row(const PitOption &v) {
     bool clear = !v.locked && v.kind == PitRowKind::Binding;
     if (focus) {
         OptPitDetail &d = pit.detail;
-        snprintf(d.label, sizeof d.label, "%s", v.label);
+        snprintf(d.label, sizeof d.label, "%s", v.title ? v.title : v.label);
         snprintf(d.text, sizeof d.text, "%s%s%s%s%s", v.description,
                  v.status ? "\n\n" : "", v.status ? v.status : "", v.note ? "\n\n" : "", v.note ? v.note : "");
         d.adjust = adjust;
@@ -145,7 +167,9 @@ static int pit_row(const PitOption &v) {
     if (v.kind == PitRowKind::Text) {   // a paragraph: a quiet line, whole in the description pane while selected
         if (focus) dl->AddRect(p, end, kPitFocus, r, 0, 2 * s);
         else if (hover) dl->AddRect(p, end, kPitLine, r);
-        fit_text(dl, p.x + 20 * s, end.x - 20 * s, p.y, l.row_height, focus ? kPitWhite : kPitIce, v.label, false,
+        char cut[512];
+        const char *line = ellipsize(v.label, 22 * s, end.x - p.x - 40 * s, cut, sizeof cut);   // cut, not shrunk
+        fit_text(dl, p.x + 20 * s, end.x - 20 * s, p.y, l.row_height, focus ? kPitWhite : kPitIce, line, false,
                  22 * s);
         return 0;
     }
@@ -220,7 +244,7 @@ int opt_pit_row(const OptPitRow &r) {
     static const PitRowKind kinds[] = {PitRowKind::Action, PitRowKind::Link, PitRowKind::Toggle, PitRowKind::Stepper,
                                        PitRowKind::Heading, PitRowKind::Text};
     PitOption v{r.label ? r.label : "", r.description ? r.description : "", r.value ? r.value : "", r.status, r.note,
-                kinds[(int)r.kind], r.locked, r.at_min, r.at_max};
+                kinds[(int)r.kind], r.locked, r.at_min, r.at_max, 0, 0, r.title};
     return pit_row(v);
 }
 

@@ -246,10 +246,12 @@ extern "C" void menu_vk_release(void) {
 // MKW_MENU_TEST=<frame>[:<frames per page>]: at that presented frame the menu opens on Display; each category stays
 // <frames per page> frames (default 30) and its last frame's swapchain image goes to MKW_MENU_TEST_DIR (default: the
 // working directory) as menu-test-<frame>-<page>.png; after the last category the menu closes.
+// MKW_MENU_TEST_MODS=<mod>:<page>[/<entry>][;...]: with MKW_MENU_TEST, the pages shot are those mods' pages
+// (pit_mods.cpp), one each, instead of Pit Stop's categories: menu-test-<frame>-<n>.png.
 // MKW_MENU_TEST_SET=<frame>:<key>=<value>[,<key>=<value>...][;<frame>:...]: cfg_set of each key (MKW_ prefix
 // optional) at that presented frame; changes live settings with no input, menu open or not. mkw.ini is written only by
 // the pseudo-key SAVE=1 (cfg_save, as a row change does; a failed write shows the menu's save note).
-enum { TEST_PAGE_FRAMES = 30, TEST_SETS = 16 };
+enum { TEST_PAGE_FRAMES = 30, TEST_SETS = 16, TEST_MODS = 16 };
 struct TestSet { uint64_t frame; char key[64], value[64]; };
 static struct {
     int parsed;
@@ -259,7 +261,21 @@ static struct {
     int page;             // the tab being shot; -1 none
     TestSet sets[TEST_SETS];
     int n_sets, next_set; // MKW_MENU_TEST_SET, in frame order
-} g_test = {0, 0, 0, 0, -1, {}, 0, 0};
+    char mods[TEST_MODS][128];
+    int n_mods;           // MKW_MENU_TEST_MODS; 0: the categories
+} g_test = {0, 0, 0, 0, -1, {}, 0, 0, {}, 0};
+
+static int test_pages(void) { return g_test.n_mods ? g_test.n_mods : TAB_COUNT; }
+// The page the test hook shows: a mod's (it opens it in pit_mods.cpp) or a category (pit_frame's test_page).
+static int test_pit_page(void) {
+    static int shown = -1;
+    if (!g_test.n_mods || g_test.page < 0) return g_test.page;
+    if (shown != g_test.page) {
+        shown = g_test.page;
+        if (!pit_mods_test_open(g_test.mods[g_test.page])) rt_log("menu: test hook: %s not shown", g_test.mods[g_test.page]);
+    }
+    return -1;   // pit_frame follows pit_mods_wanted to the mod screen
+}
 
 static void test_parse(void) {
     g_test.parsed = 1;
@@ -268,6 +284,12 @@ static void test_parse(void) {
         if (const char *c = strchr(e, ':')) per = atoll(c + 1);
         g_test.at = at > 0 ? (uint64_t)at : 0;
         g_test.per_page = per > 0 ? (uint64_t)per : TEST_PAGE_FRAMES;
+    }
+    for (const char *m = cfg_get("MKW_MENU_TEST_MODS"); m && *m && g_test.n_mods < TEST_MODS;) {
+        size_t n = strcspn(m, ";");
+        if (n && n < sizeof g_test.mods[0]) snprintf(g_test.mods[g_test.n_mods++], sizeof g_test.mods[0], "%.*s", (int)n, m);
+        m += n;
+        if (*m == ';') m++;
     }
     const char *s = cfg_get("MKW_MENU_TEST_SET");
     while (s && *s) {   // groups "<frame>:<key>=<value>,..." separated by ';'
@@ -669,7 +691,7 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
     if (placeholder) {
         placeholder((float)t->width, (float)t->height, placeholder_ctx);
     } else if (open) {
-        PitResult result = pit_frame((float)t->width, (float)t->height, pad, g_test.page);
+        PitResult result = pit_frame((float)t->width, (float)t->height, pad, test_pit_page());
         if (result == PitResult::Resume) set_open(0);
         else if (result == PitResult::Quit) {
             opt_save_tick(1);
@@ -688,7 +710,7 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
         const char *dir = cfg_get("MKW_MENU_TEST_DIR");
         snprintf(path, sizeof path, "%s/menu-test-%llu-%d.png", dir ? dir : ".", (unsigned long long)frame, g_test.page);
         *shot = path;
-        if (++g_test.page == TAB_COUNT) {
+        if (++g_test.page == test_pages()) {
             g_test.page = -1;
             set_open(0);   // the next frame lays out nothing
         }

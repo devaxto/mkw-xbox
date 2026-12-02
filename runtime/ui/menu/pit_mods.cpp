@@ -159,6 +159,11 @@ void open_keyboard(uint32_t serial, const UiItem &it) {
     k.rules = it.style;
 }
 
+// A paragraph: cut to one line in its row, whole in the description pane under title (its section, or the page).
+void text_row(const char *text, const char *title) {
+    opt_pit_row({text, text, "", nullptr, nullptr, OptPitKind::Text, false, false, false, title && *title ? title : nullptr});
+}
+
 // One frame of a content's rows. Returns false when the content is gone (its page or entry was removed).
 bool content_rows(Screen &s, float scale) {
     UiBuildInfo info = build_info(s, scale);
@@ -167,6 +172,7 @@ bool content_rows(Screen &s, float scale) {
     int n = 0;
     const UiItem *items = ui_pass_items(S.pass, &n);
     int rows = 0;
+    const char *section = s.title;   // a paragraph's pane title: the section it is under, else the page
     for (int i = 0; i < n && rows < ROWS_MAX; i++) {
         const UiItem &it = items[i];
         bool locked = (it.flags & UI_ITEMF_DISABLED) != 0;
@@ -175,10 +181,11 @@ bool content_rows(Screen &s, float scale) {
         switch (it.kind) {
         case UI_ITEM_SECTION:
             opt_pit_row({it.label, "", "", nullptr, nullptr, OptPitKind::Heading});
+            if (it.label[0]) section = it.label;
             break;
         case UI_ITEM_TEXT:
         case UI_ITEM_BUSY:
-            opt_pit_row({it.label, it.label, "", nullptr, nullptr, OptPitKind::Text});
+            text_row(it.label, section);
             break;
         case UI_ITEM_TOGGLE:
             r = opt_pit_row({it.label, it.desc, on_off(it.ivalue), nullptr, nullptr, OptPitKind::Toggle, locked});
@@ -224,12 +231,15 @@ bool content_rows(Screen &s, float scale) {
                 ui_reg_event(s.content, it.id, UI_EV_ACTIVATE, 0, 0, nullptr);
             break;
         case UI_ITEM_CARD:
-            r = opt_pit_row({it.label, it.value, "", nullptr, nullptr,
-                             it.id[0] ? OptPitKind::Action : OptPitKind::Text, locked});
-            if (r == 2 && it.id[0]) ui_reg_event(s.content, it.id, UI_EV_ACTIVATE, 0, 0, nullptr);
+            if (it.id[0]) {
+                r = opt_pit_row({it.label, it.value, "", nullptr, nullptr, OptPitKind::Action, locked});
+                if (r == 2) ui_reg_event(s.content, it.id, UI_EV_ACTIVATE, 0, 0, nullptr);
+            } else {
+                opt_pit_row({it.label, it.value, "", nullptr, nullptr, OptPitKind::Text, false, false, false, it.label});
+            }
             break;
         case UI_ITEM_LIST_BEGIN:
-            if (it.ivalue == 0 && it.value[0]) opt_pit_row({it.value, it.value, "", nullptr, nullptr, OptPitKind::Text});
+            if (it.ivalue == 0 && it.value[0]) text_row(it.value, section);
             break;
         case UI_ITEM_LIST_ITEM: {
             char desc[UI_TEXT_MAX * 2];
@@ -266,7 +276,7 @@ bool content_rows(Screen &s, float scale) {
         }
         case UI_ITEM_ASK: {   // a question inside the page: its text, then one row per answer
             opt_pit_row({it.label, it.value, "", nullptr, nullptr, OptPitKind::Heading});
-            if (it.value[0]) opt_pit_row({it.value, it.value, "", nullptr, nullptr, OptPitKind::Text});
+            if (it.value[0]) text_row(it.value, it.label);
             for (int j = 0; j < it.n_names; j++)
                 if (opt_pit_row({it.names[j], it.value, "", nullptr, nullptr, OptPitKind::Action}) == 2)
                     ui_reg_event(s.content, it.id, UI_EV_ACTIVATE, j, 0, nullptr);
@@ -279,7 +289,7 @@ bool content_rows(Screen &s, float scale) {
             for (char *p = doc; p && *p && lines < DOC_LINES; lines++) {
                 char *nl = strchr(p, '\n');
                 if (nl) *nl = 0;
-                if (*p) opt_pit_row({p, p, "", nullptr, nullptr, OptPitKind::Text});
+                if (*p) text_row(p, section);
                 p = nl ? nl + 1 : p + strlen(p);
             }
             free(doc);
@@ -290,7 +300,7 @@ bool content_rows(Screen &s, float scale) {
         }
         rows++;
     }
-    if (!rows) opt_pit_row({menu_text(UI_PIT_MOD_EMPTY), "", "", nullptr, nullptr, OptPitKind::Text});
+    if (!rows) text_row(menu_text(UI_PIT_MOD_EMPTY), s.title);
     return true;
 }
 
@@ -305,8 +315,7 @@ bool sidebar_rows(Screen &s) {
         shown++;
         char badge[16];
         if (navs[i].badge > 0) snprintf(badge, sizeof badge, "%d", navs[i].badge);
-        if (opt_pit_row({navs[i].title, navs[i].title, "", navs[i].badge > 0 ? badge : nullptr, nullptr,
-                         OptPitKind::Link}) == 2) {
+        if (opt_pit_row({navs[i].title, "", "", navs[i].badge > 0 ? badge : nullptr, nullptr, OptPitKind::Link}) == 2) {
             Screen c = {};
             c.kind = Kind::Content;
             c.owner = s.owner;
@@ -324,7 +333,7 @@ bool sidebar_rows(Screen &s) {
         if (!content_rows(own, 1.0f)) return shown > 0;
         s.opened = own.opened;
     } else if (!shown) {
-        opt_pit_row({menu_text(UI_PIT_MOD_EMPTY), "", "", nullptr, nullptr, OptPitKind::Text});
+        text_row(menu_text(UI_PIT_MOD_EMPTY), s.title);
     }
     return true;
 }
@@ -350,15 +359,15 @@ bool actions_rows(Screen &s) {
 bool ask_rows(void) {
     UiAsk &a = S.ask;
     if (a.kind == UI_ASK_URL) {
-        opt_pit_row({menu_text(UI_PIT_MOD_URL), a.text, "", nullptr, nullptr, OptPitKind::Text});
-        opt_pit_row({a.text, a.text, "", nullptr, nullptr, OptPitKind::Text});
+        text_row(menu_text(UI_PIT_MOD_URL), a.title);
+        text_row(a.text, menu_text(UI_PIT_MOD_URL));
         if (opt_pit_row({menu_text(UI_PIT_CLOSE), "", "", nullptr, nullptr, OptPitKind::Action}) == 2) {
             ui_reg_ask_answer(a.token, -1);
             a.token = 0;
         }
         return true;
     }
-    if (a.text[0]) opt_pit_row({a.text, a.text, "", nullptr, nullptr, OptPitKind::Text});
+    if (a.text[0]) text_row(a.text, a.title);
     for (int j = 0; j < a.n_answers && j < UI_ANSWERS; j++)
         if (opt_pit_row({a.answers[j], a.text, "", nullptr, nullptr, OptPitKind::Action}) == 2) {
             ui_reg_ask_answer(a.token, j);
@@ -507,6 +516,20 @@ const char *pit_mods_title(void) {
     if (S.kb.up) return S.kb.label;
     Screen *t = top();
     return t ? t->title : "";
+}
+
+const char *pit_mods_parent(void) {
+    static char name[UI_TITLE_MAX];
+    if (S.depth >= 2) return S.stack[S.depth - 2].title;
+    Screen *t = top();
+    if (!t) return "";
+    UiReg options;   // the mod as the player knows it: its Options page's title ("MKWMP"), else its folder's name
+    if (strcmp(t->page, "options") && find_serial(t->owner, MKW_UI_PAGE, "options", &options) && options.title[0]) {
+        snprintf(name, sizeof name, "%s", options.title);
+        return name;
+    }
+    if (!ui_reg_owner_name(t->owner, name, sizeof name)) return "";
+    return name;
 }
 
 OptPitPage *pit_mods_page(void) {
@@ -671,4 +694,23 @@ bool pit_mods_wanted(void) {
     bool w = S.wanted;
     S.wanted = false;
     return w;
+}
+
+bool pit_mods_test_open(const char *spec) {
+    char mod[UI_ID_MAX], page[UI_ID_MAX * 2];
+    const char *colon = spec ? strchr(spec, ':') : nullptr;
+    if (!colon || colon == spec || (size_t)(colon - spec) >= sizeof mod) return false;
+    snprintf(mod, sizeof mod, "%.*s", (int)(colon - spec), spec);
+    snprintf(page, sizeof page, "%s", colon + 1);
+    for (uint32_t owner = 1; owner < UI_OWNERS; owner++) {
+        char name[UI_ID_MAX];
+        if (!ui_reg_owner_name(owner, name, sizeof name) || strcmp(name, mod)) continue;
+        S.depth = 0;
+        S.kb.up = false;
+        pit_mods_open(owner, page);
+        S.wanted = S.depth > 0;
+        return S.depth > 0;
+    }
+    rt_log("pit: test: no open mod named %s", mod);
+    return false;
 }

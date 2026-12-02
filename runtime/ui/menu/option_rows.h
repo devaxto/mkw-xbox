@@ -115,6 +115,8 @@ struct OptPitRow {
     const char *value = "", *status = nullptr, *note = nullptr;
     OptPitKind kind = OptPitKind::Action;
     bool locked = false, at_min = false, at_max = false;
+    const char *title = nullptr;   // the description pane's title while selected; nullptr: label (a paragraph's
+                                   // section name, so its text is not shown twice)
 };
 int opt_pit_row(const OptPitRow &r);
 // Returns 1 to capture, 2 to clear, or 0. The binding cells can supply their physical icon.

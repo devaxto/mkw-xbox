@@ -249,7 +249,8 @@ static void heading(const Geometry &g, int screen) {
     const char *parent = screen == ALL ? menu_text(UI_PIT_TITLE) :
                          screen == PAD_BINDS || screen == KEY_BINDS ? menu_text(UI_MENU_TAB_CONTROLS) :
                          screen == CAPTURE || screen == RESET_BINDS ? screen_title(pit.binding_page) :
-                         screen == RESET ? menu_text(UI_MENU_TAB_ADVANCED) : menu_text(UI_PIT_ALL);
+                         screen == RESET ? menu_text(UI_MENU_TAB_ADVANCED) :
+                         screen == MOD && *pit_mods_parent() ? pit_mods_parent() : menu_text(UI_PIT_ALL);
     dl->AddText(font, 23 * s, ImVec2(g.left, g.top + 109 * s), kPitIce, parent);
 }
 
