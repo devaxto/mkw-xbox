@@ -21,6 +21,7 @@
 #include "ui/menu/settings_tabs.h"
 #include "ui/menu/option_rows.h"
 #include "ui/menu/perf_lows.h"
+#include "ui/menu/pit_mods.h"
 #include "ui/menu/text_entry.h"
 
 extern "C" {
@@ -592,6 +593,12 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
     MenuPlaceholderDraw placeholder = g_placeholder_fn.load(std::memory_order_acquire);
     void *placeholder_ctx = g_placeholder_ctx;
     bool open = g_open.load(std::memory_order_relaxed);
+    // the mods' pages (pit_mods.cpp): a page one asked to show or a question opens the menu on it; toasts and fault
+    // notices go to the notice line, menu open or not
+    if (pit_mods_tick() && !open && !placeholder && !g_failed_flag()) {
+        set_open(1);
+        open = true;
+    }
     if (!open && !placeholder) {
         if (g_save_pending) g_save_pending = opt_save_tick(1);   // closed: the last change goes to mkw.ini now
         if (g_test.at && !g_test.opened && frame >= g_test.at) {

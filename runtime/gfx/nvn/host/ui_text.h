@@ -331,6 +331,11 @@ typedef enum {
     UI_PIT_MENU_DESC,
     UI_PIT_TOUCHPAD,
     UI_PIT_BIND_LOCKED, UI_PIT_BIND_RESET_ASK, UI_PIT_BIND_RESET_DESC,
+    // Mods' pages in Pit Stop (ui/menu/pit_mods.cpp): PAGE_DESC "%s" (the mod), TAB_DESC "%s ... %s" (the tab, the
+    // mod), STOPPED "%s" (the mod); the on-screen keyboard's keys and hint
+    UI_PIT_MOD_PAGE_DESC, UI_PIT_MOD_TAB_DESC, UI_PIT_MOD_OPEN, UI_PIT_MOD_ACTIONS_DESC, UI_PIT_MOD_EMPTY,
+    UI_PIT_MOD_STOPPED, UI_PIT_MOD_URL, UI_PIT_MOD_EDIT_DESC,
+    UI_PIT_KB_SPACE, UI_PIT_KB_DELETE, UI_PIT_KB_SHIFT, UI_PIT_KB_DONE, UI_PIT_KB_HINT,
     // Boot screen (ui/menu/boot_screen.cpp): its heading, one row per boot task, the rows' states, the files the RomFS
     // index has found ("%s files", the count with thousands separators) and the footer ("%d s": seconds since start)
     UI_BOOT_TITLE, UI_BOOT_CODE, UI_BOOT_SHADERS, UI_BOOT_FILES, UI_BOOT_GAME,

@@ -12,6 +12,7 @@
 // key: the setting's MKW_ name, which must have a cfg_meta row. Present path only (ImGui).
 #pragma once
 #include "imgui.h"
+#include <stdint.h>
 
 extern "C" {
 #include "ui_text.h"
@@ -88,7 +89,10 @@ bool opt_slider_auto(const char *key, UiTextId label, int lo, int hi, UiTextId d
 
 // Pit Stop uses the same option edits with its own focus and viewport. Rows are submitted in order, including
 // those outside the viewport. The preceding frame's row count bounds navigation before drawing.
-struct OptPitPage { int row, top, count; };
+struct OptPitPage {
+    int row, top, count;
+    uint64_t skip[4];   // rows the cursor passes over (headings), as the last frame drew them; rows 0..255
+};
 struct OptPitLayout { ImVec2 pos; float width, row_height, gap, scale; int visible; };
 struct OptPitInput { int move, adjust; bool select, clear; };
 struct OptPitDetail { char label[160], text[768]; bool adjust, select, clear; };
@@ -101,6 +105,18 @@ inline constexpr ImU32 kPitLine = IM_COL32(80, 108, 149, 255);
 void opt_pit_begin(OptPitPage &page, const OptPitLayout &layout, const OptPitInput &input);
 OptPitDetail opt_pit_end(void);
 bool opt_pit_action(const char *label, const char *description, bool enter = false);
+// A row of a value that is not a setting of the cfg table (a mod's page, ui/menu/pit_mods.cpp). Heading: a group's
+// title, drawn without a box, which the cursor passes over; Text: a paragraph, cut to one line in the row and whole in
+// the description pane while selected. Returns 2 (A / a click), -1 / +1 (left / right on a Toggle or Stepper) or 0;
+// always 0 for a locked row, a Heading or a Text.
+enum class OptPitKind { Action, Link, Toggle, Stepper, Heading, Text };
+struct OptPitRow {
+    const char *label, *description;
+    const char *value = "", *status = nullptr, *note = nullptr;
+    OptPitKind kind = OptPitKind::Action;
+    bool locked = false, at_min = false, at_max = false;
+};
+int opt_pit_row(const OptPitRow &r);
 // Returns 1 to capture, 2 to clear, or 0. The binding cells can supply their physical icon.
 int opt_pit_bind(const char *label, const char *description, const char *value, const char *lock, const char *note,
                  int pad, int kind);

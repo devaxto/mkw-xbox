@@ -430,6 +430,7 @@ void rt_ext_start(void);                                   // core/ext: start th
 int probe_cfg(void);                                       // cfg_probe.c
 int probe_loader(void), probe_kernel(void), probe_audio(void), probe_services(void), probe_fs(void);
 int probe_plugin(void);                                    // plugin_probe.c
+int probe_ui(void);                                        // ui_probe.c
 int probe_gfx_abi(void);                                   // gfx_abi_probe.c
 int probe_vkdevice(void);                                 // vk_device.c
 int probe_nvn(void), probe_nvn_tex(void);                  // nvn_probe.c, nvn_tex_probe.c
