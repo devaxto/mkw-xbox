@@ -60,7 +60,9 @@ title), so leave it where it is after the build. A dump on a USB drive needs the
    A folder that holds the game shows **Mario Kart World 1.8.0** (or 1.0.0) beside its name. Open it: the bottom of
    the screen then says **Mario Kart World 1.8.0 found here**. Press **Square**. For a `.nup` dump, select the file and
    press **Cross**: its version is read from it.
-3. Check the confirmation (the version, the folder, the free space: about 700 MB is needed) and press **Cross**.
+3. Check the confirmation (the version, the folder, the free space: about 800 MB is needed) and press **Cross**.
+   The PS5 does not let a title read the free space on every console; the screen then says **Free space could not
+   be read** and the build is still allowed, so make sure about 800 MB is free.
 4. The build runs: it lifts and compiles the game's code, links and signs `eboot.bin`, then translates and compiles
    the game's 11,604 shaders. The screen shows the step, a progress bar, the time so far and an estimate of the time
    left. On a base PS5 it takes **about 17 minutes**. Keep the console on and the screen open; **Circle** asks before
