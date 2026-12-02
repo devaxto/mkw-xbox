@@ -45,8 +45,9 @@ def checkout(repo: Path) -> dict:
     return dict(kind="git", path=str(repo), remote=remote.removesuffix(".git"), revision=rev, dirty=dirty)
 
 
-def parts() -> list[dict]:
-    """Every part of the PS5 release: licence, copyright, where it is, its texts and its source."""
+def parts(console_builder: bool = False) -> list[dict]:
+    """Every part of the PS5 release: licence, copyright, where it is, its texts and its source. console_builder adds
+    what the placeholder with "Build on this PS5" links in (ps5build/: clang, lld, shaderc)."""
     title = WORK / "title"
     template = STACK / "PS5_VulkanTemplate"
     vulkan, mesa, sdk = STACK / "PS5_Vulkan", STACK / "PS5_Mesa", STACK / "PS5_PayloadSDK"
@@ -55,7 +56,7 @@ def parts() -> list[dict]:
     own["remote"] = "this release (source/)"   # the fork's public address is the release page itself
     t = checkout(title)
     t["based_on"] = dict(remote="https://github.com/mihawk-99/PS5_VulkanTemplate", revision=git(template, "rev-parse", "HEAD"))
-    return [
+    ps = [
         dict(id="mkw-recomp", name="mkw-recomp: the runtime (kernel, SDK replacements, NVN2 over Vulkan), the PS5 "
              "platform layer, the Pit Stop overlay and the PC builder (recomp/, sm86/, tools/)",
              licence="MIT", copyright=["Copyright (c) 2026 Adrià and the mkw-recomp contributors"],
@@ -122,13 +123,44 @@ def parts() -> list[dict]:
              texts=[("file", zlib / "LICENSE", None, "LICENSE")],
              source=dict(kind="fixed", revision="1.3.2", remote="https://zlib.net"), archive=False),
     ]
+    if console_builder:
+        clang, shaderc = ROOT / "build/ps5-clang/src", ROOT / "build/ps5-shaderc/src"
+        ps += [
+            dict(id="llvm-clang-lld", name="clang and lld 21.1.8, built to run on the PS5 for \"Build on this PS5\" "
+                 "(linked into the placeholder's eboot.bin), with mkw-recomp's patches tools/ps5/ps5_llvm-*.patch",
+                 licence="Apache-2.0 WITH LLVM-exception",
+                 copyright=["Copyright (c) 2003-2026 University of Illinois at Urbana-Champaign and the LLVM project "
+                            "contributors"],
+                 artifacts=["eboot.bin (the placeholder's)", "builder/kit/include/clang/"],
+                 texts=[("file", clang / "llvm/LICENSE.TXT", None, "LICENSE.TXT")],
+                 source=dict(kind="fixed", revision="llvmorg-21.1.8, patched by tools/ps5/ps5_llvm-*.patch "
+                             "(in mkw-recomp's source)", remote="https://github.com/llvm/llvm-project"), archive=False),
+            dict(id="shaderc", name="shaderc 2026.4 with glslang 16.6.0, SPIRV-Tools 2026.4 and SPIRV-Headers "
+                 "(linked into the placeholder's eboot.bin for \"Build on this PS5\")",
+                 licence="Apache-2.0 (shaderc, SPIRV-Tools); BSD-3-Clause and others stated per file (glslang); MIT "
+                 "(SPIRV-Headers)",
+                 copyright=["Copyright 2015-2026 The Shaderc Authors", "Copyright the glslang, SPIRV-Tools and "
+                            "SPIRV-Headers authors (The Khronos Group Inc. and others)"],
+                 artifacts=["eboot.bin (the placeholder's)"],
+                 texts=[("file", shaderc / "LICENSE", None, "shaderc-LICENSE"),
+                        ("file", shaderc / "third_party/glslang/LICENSE.txt", None, "glslang-LICENSE.txt"),
+                        ("file", shaderc / "third_party/spirv-tools/LICENSE", None, "SPIRV-Tools-LICENSE"),
+                        ("file", shaderc / "third_party/spirv-headers/LICENSE", None, "SPIRV-Headers-LICENSE")],
+                 source=dict(kind="fixed", revision="shaderc v2026.4, glslang 16.6.0, SPIRV-Tools v2026.4, "
+                             "SPIRV-Headers 496543121ce6 (tools/ps5/build_shaderc_ps5.py)",
+                             remote="https://github.com/google/shaderc"), archive=False),
+        ]
+        for p in ps:   # the kit carries the runtime object, the SDK's headers and stubs, the link inputs
+            if p["id"] in ("mkw-recomp", "platform", "ps5-vulkan", "radv", "opus", "libvpx", "zstd"):
+                p["artifacts"] = [*p["artifacts"], "builder/kit/"]
+    return ps
 
 
 LEGAL = """Mario Kart World: Pit Stop - licences and legal use
 ===================================================
 
 This release contains no game: no game code, no game files, no console firmware and no keys. It builds the PS5
-title from your own dump of Mario Kart World, on your own PC. Do not share the title folder it builds: it holds the
+title from your own dump of Mario Kart World, on your own PC or on the PS5 itself. Do not share the title folder it builds: it holds the
 game's code and files.
 
 Licences: mkw-recomp's own code is MIT. The PS5 title links the PS5 payload SDK fork's platform layer and PS5_Vulkan's

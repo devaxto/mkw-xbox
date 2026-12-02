@@ -64,7 +64,8 @@ void ps5_game_set_main_sha256(const char *hex);
 // the console elsewhere), each with romfs/ or romfs.nup; matched by exefs/main's SHA-256 when more than one is there. NULL when none is.
 const char *ps5_game_dir(const char *root_dir, char *why, size_t why_cap);
 
-// The RomFS of a game folder (ps5_game_dir's): dir/romfs.nup when there, else dir/romfs; 0 when neither exists.
+// The RomFS of a game folder (ps5_game_dir's): the package dir/pitstop-romfs.txt names (a .nup dump read in place),
+// else dir/romfs.nup, else dir/romfs; 0 when none exists.
 int ps5_game_romfs(const char *dir, char *out, size_t cap);
 
 // After a clean ProsperoStore update (the app's folder replaced by the release zip, the old one moved to

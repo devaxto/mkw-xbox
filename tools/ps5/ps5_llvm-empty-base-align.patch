@@ -1,0 +1,35 @@
+diff -ru a/llvm/include/llvm/ADT/SmallVector.h b/llvm/include/llvm/ADT/SmallVector.h
+--- a/llvm/include/llvm/ADT/SmallVector.h	2026-12-01 09:27:42.586928050 +1000
++++ b/llvm/include/llvm/ADT/SmallVector.h	2026-12-01 09:27:42.590032490 +1000
+@@ -1115,7 +1115,12 @@
+ /// We need the storage to be properly aligned even for small-size of 0 so that
+ /// the pointer math in \a SmallVectorTemplateCommon::getFirstEl() is
+ /// well-defined.
+-template <typename T> struct alignas(T) SmallVectorStorage<T, 0> {};
++template <typename T> struct alignas(T) SmallVectorStorage<T, 0> {
++#ifdef __SCE__
++  // See TrailingObjectsImpl: the PlayStation ABI ignores an empty base's alignment.
++  char PS5AlignAnchor[0];
++#endif
++};
+ 
+ /// Forward declaration of SmallVector so that
+ /// calculateSmallVectorDefaultInlinedElements can reference
+diff -ru a/llvm/include/llvm/Support/TrailingObjects.h b/llvm/include/llvm/Support/TrailingObjects.h
+--- a/llvm/include/llvm/Support/TrailingObjects.h	2026-12-01 09:27:42.585415510 +1000
++++ b/llvm/include/llvm/Support/TrailingObjects.h	2026-12-01 09:27:42.588485740 +1000
+@@ -189,6 +189,14 @@
+ template <int Align, typename BaseTy, typename TopTrailingObj, typename PrevTy>
+ class alignas(Align) TrailingObjectsImpl<Align, BaseTy, TopTrailingObj, PrevTy>
+     : public TrailingObjectsBase {
++#ifdef __SCE__
++  // The PlayStation ABI ignores the alignment of an empty base class, so the alignas above would not raise the
++  // alignment of the class that derives from TrailingObjects. totalSizeToAlloc() assumes that alignment, so an
++  // under-aligned object's realigned trailing array ran past its allocation (corrupted MachineInstr::ExtraInfo
++  // and a crash in tail merging, 01/12/2026). A zero-length member makes the base non-empty without making it
++  // bigger, and a non-empty base's alignment counts there.
++  char PS5AlignAnchor[0];
++#endif
+ protected:
+   // This is a dummy method, only here so the "using" doesn't fail --
+   // it will never be called, because this function recurses backwards
