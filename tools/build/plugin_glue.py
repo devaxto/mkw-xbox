@@ -14,6 +14,7 @@ What stays undefined (the C library, pthreads, sockets) is the executable's to r
 and tools/ps5/build_game.py; not run on its own.
 """
 
+import json
 import re
 import shlex
 from pathlib import Path
@@ -63,14 +64,54 @@ def read_list(folder: Path) -> tuple[str | None, list[Path], list[str], list[str
     return name, srcs, cflags, cxxflags
 
 
+MANIFEST = "builtin-plugin.json"
+MANIFEST_MAX = 256 * 1024   # bytes: a description, not a payload
+
+
+def read_manifest(folder: Path, target: str) -> tuple[str | None, list[Path], list[str], list[str]] | None:
+    """A folder's builtin-plugin.json (MKWMP's build_builtin.py writes one), if it has one and no plugin.list: `name`,
+    `sources` (relative to the folder; a `*` in a file name globs), `include` folders, `defines` and `cflags`, each
+    joined by its `targets.<target>` list ("ps5", "linux"). Its includes, defines and flags go to the C and the C++
+    alike. Only `mkw_plugin_init` is kept: in the game a plugin's pages come through extension("ui") from it (a
+    `ui_init` the manifest names is the start screen's, which this fork does not run for linked plugins). None
+    without the file."""
+    path = folder / MANIFEST
+    if not path.is_file() or (folder / LIST).is_file():
+        return None
+    if path.stat().st_size > MANIFEST_MAX:
+        raise SystemExit(f"{path}: more than {MANIFEST_MAX} bytes")
+    d = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(d, dict) or d.get("init", "mkw_plugin_init") != "mkw_plugin_init":
+        raise SystemExit(f"{path}: not a plugin description this build knows (its init must be mkw_plugin_init)")
+    t = d.get("targets", {}).get(target, {})
+
+    def strings(key: str) -> list[str]:
+        v = [*d.get(key, []), *t.get(key, [])]
+        if not all(isinstance(x, str) for x in v):
+            raise SystemExit(f"{path}: {key}: not a list of strings")
+        return v
+
+    srcs = []
+    for rel in strings("sources"):
+        if Path(rel).is_absolute() or ".." in Path(rel).parts:
+            raise SystemExit(f"{path}: {rel}: a source outside the folder")
+        found = sorted(folder.glob(rel)) if "*" in rel else [folder / rel]
+        if not found or not all(f.is_file() and f.suffix in (".c", ".cpp") for f in found):
+            raise SystemExit(f"{path}: {rel}: no such .c or .cpp file (MKWMP: run build_builtin.py first)")
+        srcs += [f.resolve() for f in found]
+    flags = [f"-I{(folder / inc).resolve()}" for inc in strings("include")]
+    flags += [f"-D{x}" for x in strings("defines")] + strings("cflags")
+    return d.get("name"), srcs, flags, flags
+
+
 def plugin_name(folder: Path) -> str:
     """A C identifier: plugin.list's name, else the folder's (the mod the plugin stands for: mods/<name>)."""
-    listed = read_list(folder.resolve())
+    listed = read_list(folder.resolve()) or read_manifest(folder.resolve(), "linux")
     name = listed[0] if listed and listed[0] else folder.resolve().name
     return re.sub(r"\W", "_", name)
 
 
-def plugin_sources(folders: list[Path]) -> list[tuple[str, Path, list[Path], list[str], list[str]]]:
+def plugin_sources(folders: list[Path], target: str = "linux") -> list[tuple[str, Path, list[Path], list[str], list[str]]]:
     """(name, folder, sources, cflags, cxxflags) of each folder: plugin.list's, else every .c and .cpp under it."""
     out, names = [], set()
     for folder in folders:
@@ -80,7 +121,7 @@ def plugin_sources(folders: list[Path]) -> list[tuple[str, Path, list[Path], lis
         if name in names:
             raise SystemExit(f"--plugin {folder}: another plugin folder has the name {name}")
         names.add(name)
-        listed = read_list(folder.resolve())
+        listed = read_list(folder.resolve()) or read_manifest(folder.resolve(), target)
         srcs = listed[1] if listed else sorted(p for pattern in ("*.c", "*.cpp") for p in folder.resolve().rglob(pattern))
         if not srcs:
             raise SystemExit(f"--plugin {folder}: no .c or .cpp files")
@@ -100,9 +141,15 @@ def plugin_table(folders: list[Path]) -> str:
     return "\n".join(lines)
 
 
-def plugin_ninja(folders: list[Path], out: Path, cc: str, cxx: str, flags: list[str], ld: str,
-                 objcopy: str) -> tuple[list[str], list[str]]:  # fmt: skip
-    """Ninja lines (rules and builds) and the sealed object of each folder, under out/plugin/<name>/."""
+def plugin_ninja(folders: list[Path], out: Path, cc: str, cxx: str, flags: list[str], ld: str, objcopy: str,
+                 target: str = "linux") -> tuple[list[str], list[str]]:  # fmt: skip
+    """Ninja lines (rules and builds) and the sealed object of each folder, under out/plugin/<name>/. target: which
+    of a builtin-plugin.json's targets ("linux", "ps5")."""
+    return _plugin_ninja(folders, out, cc, cxx, flags, ld, objcopy, target)
+
+
+def _plugin_ninja(folders: list[Path], out: Path, cc: str, cxx: str, flags: list[str], ld: str, objcopy: str,
+                  target: str) -> tuple[list[str], list[str]]:  # fmt: skip
     if not folders:
         return [], []
     plugflags = " ".join([*flags, "-fvisibility=hidden", "-DMKW_PLUGIN_LINKED=1", f"-I{RUNTIME_PLUGIN}"])
@@ -119,7 +166,7 @@ def plugin_ninja(folders: list[Path], out: Path, cc: str, cxx: str, flags: list[
          "\n  description = seal plugin $name"),
     ]  # fmt: skip
     sealed = []
-    for name, folder, srcs, cflags, cxxflags in plugin_sources(folders):
+    for name, folder, srcs, cflags, cxxflags in plugin_sources(folders, target):
         base = out / "plugin" / name
         objs = []
         for src in srcs:

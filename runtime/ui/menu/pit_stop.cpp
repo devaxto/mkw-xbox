@@ -5,6 +5,7 @@
 #include "ui/menu/binds_page.h"
 #include "ui/menu/menu_look.h"
 #include "ui/menu/option_rows.h"
+#include "ui/menu/pit_mods.h"
 #include "ui/menu/settings_tabs.h"
 
 extern "C" {
@@ -20,7 +21,9 @@ extern "C" {
 #include <stdlib.h>
 
 enum { HOME, ALL, DISPLAY, GRAPHICS, CONTROLS, AUDIO, GENERAL, ADVANCED, HACKS, MULTI,
-       PAD_BINDS, KEY_BINDS, QUIT, RESET, RESET_BINDS, CAPTURE, PAGE_COUNT };
+       PAD_BINDS, KEY_BINDS, QUIT, RESET, RESET_BINDS, CAPTURE,
+       MOD,   // a mod's pages (pit_mods.cpp: its own stack of screens, each with its own cursor)
+       PAGE_COUNT };
 
 struct Category { int tab; UiTextId title, description; };
 static const Category categories[] = {
@@ -148,6 +151,10 @@ static PitResult back(void) {
         binds_pit_cancel();
         go(pit.binding_page);
         break;
+    case MOD:
+        if (!pit_mods_back()) go(ALL);
+        else go(MOD);   // the screen below: its cursor waits for the buttons to be let go, as any screen's
+        break;
     default:
         go(ALL);
         break;
@@ -165,6 +172,7 @@ static const char *screen_title(int page) {
     case QUIT: return menu_text(UI_PIT_QUIT_ASK);
     case RESET: return menu_text(UI_MENU_RESET_CONFIRM);
     case RESET_BINDS: return menu_text(UI_PIT_BIND_RESET_ASK);
+    case MOD: return pit_mods_title();
     default: return "";
     }
 }
@@ -241,7 +249,8 @@ static void heading(const Geometry &g, int screen) {
     const char *parent = screen == ALL ? menu_text(UI_PIT_TITLE) :
                          screen == PAD_BINDS || screen == KEY_BINDS ? menu_text(UI_MENU_TAB_CONTROLS) :
                          screen == CAPTURE || screen == RESET_BINDS ? screen_title(pit.binding_page) :
-                         screen == RESET ? menu_text(UI_MENU_TAB_ADVANCED) : menu_text(UI_PIT_ALL);
+                         screen == RESET ? menu_text(UI_MENU_TAB_ADVANCED) :
+                         screen == MOD && *pit_mods_parent() ? pit_mods_parent() : menu_text(UI_PIT_ALL);
     dl->AddText(font, 23 * s, ImVec2(g.left, g.top + 109 * s), kPitIce, parent);
 }
 
@@ -286,11 +295,18 @@ static void footer(const Geometry &g, int screen, const OptPitDetail &d) {
     struct Prompt { UiTextId label; int first, second; const char *key1, *key2; };
     Prompt prompts[6];
     int n = 0;
-    if (pit.pages[screen].count > 1)
+    const OptPitPage &shown = screen == MOD ? *pit_mods_page() : pit.pages[screen];
+    if (shown.count > 1 || (screen == MOD && pit_mods_keyboard_up()))
         prompts[n++] = {UI_PIT_MOVE, PAD_DPAD_UP, PAD_DPAD_DOWN, "^", "v"};
     if (d.adjust) prompts[n++] = {UI_PIT_ADJUST, PAD_DPAD_LEFT, PAD_DPAD_RIGHT, "<", ">"};
     if (d.select) prompts[n++] = {UI_PIT_SELECT, pit.accept, PAD_NONE, "Enter", nullptr};
     if (d.clear) prompts[n++] = {UI_PIT_CLEAR, PAD_NORTH, PAD_NONE, "Del", nullptr};
+    if (screen == MOD && pit_mods_keyboard_up()) {
+        prompts[n++] = {UI_PIT_ADJUST, PAD_DPAD_LEFT, PAD_DPAD_RIGHT, "<", ">"};
+        prompts[n++] = {UI_PIT_SELECT, pit.accept, PAD_NONE, "Enter", nullptr};
+        prompts[n++] = {UI_PIT_KB_DELETE, PAD_NORTH, PAD_NONE, "Del", nullptr};
+        prompts[n++] = {UI_PIT_KB_DONE, PAD_R, PAD_NONE, "Enter", nullptr};
+    }
     if (is_category(screen)) prompts[n++] = {UI_PIT_CATEGORY, PAD_L, PAD_R, "Q", "E"};
     if (screen != CAPTURE || !pit.pad_prompts || binds_pit_keyboard())
         prompts[n++] = {screen == HOME ? UI_PIT_CLOSE : UI_LAUNCH_BACK, pit.back, PAD_NONE, "Esc", nullptr};
@@ -344,6 +360,16 @@ static PitResult draw_rows(int screen) {
     case ALL:
         for (int i = DISPLAY; i <= MULTI; ++i)
             if (action(categories[i - DISPLAY].title, categories[i - DISPLAY].description, true)) go(i);
+        {   // the mods' pages (their overlay tabs, their Options pages), registered through the "ui" extension
+            PitModEntry mods[8];
+            int n = pit_mods_entries(mods, 8);
+            for (int i = 0; i < n; ++i)
+                if (opt_pit_action(mods[i].title, mods[i].description, true)) {
+                    pit_mods_open(mods[i].owner, mods[i].page);
+                    pit.pages[MOD] = {};
+                    go(MOD);
+                }
+        }
         if (action(UI_MENU_QUIT, UI_PIT_QUIT_DESC, true)) show_confirmation(QUIT);
         break;
     case PAD_BINDS: case KEY_BINDS:
@@ -431,6 +457,10 @@ PitResult pit_frame(float width, float height, const InputMenuPad &pad, int test
                   : input_pad_label(PAD_EAST) == PAD_LABEL_A    ? GLYPHS_NINTENDO
                                                                 : GLYPHS_XBOX;
     Command key = Command::None, cmd = Command::None;
+    if (pit_mods_wanted() && pit.screen != MOD) {   // a mod asked for its page, or asks a question (pit_mods_tick)
+        pit.pages[MOD] = {};
+        go(MOD);
+    }
     if (test_page >= 0) {
         for (int i = DISPLAY; i <= MULTI; ++i)
             if (categories[i - DISPLAY].tab == test_page) pit.screen = i;
@@ -469,7 +499,7 @@ PitResult pit_frame(float width, float height, const InputMenuPad &pad, int test
     backdrop(width, height, g);
     heading(g, screen);
     ImGui::PushID(screen);
-    OptPitPage &page = pit.pages[screen];
+    OptPitPage &page = screen == MOD ? *pit_mods_page() : pit.pages[screen];
     OptPitInput in = {cmd == Command::Up ? -1 : cmd == Command::Down ? 1 : 0,
                       cmd == Command::Left ? -1 : cmd == Command::Right ? 1 : 0,
                       cmd == Command::Select, cmd == Command::Clear};
@@ -489,6 +519,11 @@ PitResult pit_frame(float width, float height, const InputMenuPad &pad, int test
             snprintf(hint, sizeof hint, "%s", label);
         }
         if (opt_pit_action(menu_text(UI_MENU_RESET_NO), hint)) back();
+    } else if (screen == MOD) {
+        if (pit_mods_keyboard_up())
+            pit_mods_keyboard_draw(g.left, g.list_top, g.list_w, g.scale, in, cmd == Command::Next);
+        else if (!pit_mods_rows(in, cmd == Command::Next, g.scale))
+            go(ALL);   // its pages went away (the mod closed them, or it faulted)
     } else {
         result = draw_rows(screen);
     }

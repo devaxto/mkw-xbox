@@ -356,6 +356,7 @@ static const CfgRow rows[] = {
     K("MEMCPY_HOLD"),
     K("MENU_TEST"),
     K("MENU_TEST_DIR"),
+    K("MENU_TEST_MODS"),
     K("MENU_TEST_SET"),
     K("MESH_COMPUTE"),
     K("MINIMAL_LAYOUT"),

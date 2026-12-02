@@ -57,3 +57,15 @@ extern "C" void plugins_overlay_draw(float width, float height, float scale) {
     for (int i = 0, n = g_n.load(); i < n; i++)
         if (g_draws[i].shown.load(std::memory_order_relaxed)) g_draws[i].fn(&o, g_draws[i].user);
 }
+
+// plugin.h: no textures yet (the overlay draws with the menu's ImGui; textures of the plugins' own come with plugin
+// API 5's drawing). 0 is "none" to every caller: the "ui" extension's images and canvases fall back to plain colour.
+extern "C" uint32_t plugin_texture_create(int w, int h, const uint8_t *rgba, int row_bytes, int flags) {
+    (void)w, (void)h, (void)rgba, (void)row_bytes, (void)flags;
+    return 0;
+}
+extern "C" int plugin_texture_update(uint32_t handle, const uint8_t *rgba, int row_bytes) {
+    (void)handle, (void)rgba, (void)row_bytes;
+    return 0;
+}
+extern "C" void plugin_texture_destroy(uint32_t handle) { (void)handle; }

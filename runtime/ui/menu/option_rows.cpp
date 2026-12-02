@@ -65,11 +65,25 @@ static struct {
 static void fit_text(ImDrawList *dl, float x0, float x1, float y, float h, ImU32 col, const char *t, bool centred,
                      float font_size = 0);
 
+static bool pit_skipped(const OptPitPage &page, int row) {
+    return row >= 0 && row < 256 && (page.skip[row >> 6] >> (row & 63)) & 1;
+}
+
 void opt_pit_begin(OptPitPage &page, const OptPitLayout &layout, const OptPitInput &input) {
-    page.row = ImClamp(page.row + input.move, 0, ImMax(page.count - 1, 0));
+    int last = ImMax(page.count - 1, 0);
+    page.row = ImClamp(page.row + input.move, 0, last);
+    // past the headings, in the direction moved (down from the top when nothing moved), as last frame's rows were
+    int step = input.move < 0 ? -1 : 1;
+    for (int guard = 0; guard <= last && pit_skipped(page, page.row); guard++) {
+        int next = page.row + step;
+        if (next < 0 || next > last) { step = -step; next = page.row + step; }
+        if (next < 0 || next > last) break;
+        page.row = next;
+    }
     page.top = ImClamp(page.top, ImMax(0, page.row - layout.visible + 1), page.row);
     page.top = ImMin(page.top, ImMax(0, page.count - layout.visible));
     pit = {&page, layout, input, {}, 0};
+    memset(page.skip, 0, sizeof page.skip);
     g_disable_next = false;
 }
 
@@ -79,7 +93,7 @@ OptPitDetail opt_pit_end(void) {
     return pit.detail;
 }
 
-enum class PitRowKind { Action, Link, Toggle, Stepper, Binding };
+enum class PitRowKind { Action, Link, Toggle, Stepper, Binding, Heading, Text };
 
 struct PitOption {
     const char *label, *description;
@@ -87,13 +101,42 @@ struct PitOption {
     PitRowKind kind = PitRowKind::Action;
     bool locked = false, at_min = false, at_max = false;
     int pad = 0, icon_kind = 0;
+    const char *title = nullptr;   // the pane's title (opt_pit_row); nullptr: label
 };
+
+// t cut to the last whole UTF-8 character that fits room at size, with an ellipsis, into out.
+static const char *ellipsize(const char *t, float size, float room, char *out, size_t cap) {
+    ImFont *font = ImGui::GetFont();
+    if (font->CalcTextSizeA(size, FLT_MAX, 0, t).x <= room) return t;
+    float dots = font->CalcTextSizeA(size, FLT_MAX, 0, "...").x;
+    size_t n = strlen(t), lo = 0;
+    if (n + 4 > cap) n = cap - 4;
+    size_t hi = n;
+    while (lo < hi) {   // the longest prefix that fits with the dots
+        size_t mid = (lo + hi + 1) / 2;
+        while (mid > 0 && (t[mid] & 0xc0) == 0x80) mid--;
+        if (mid <= lo) break;
+        if (font->CalcTextSizeA(size, FLT_MAX, 0, t, t + mid).x + dots <= room) lo = mid;
+        else hi = mid - 1;
+    }
+    while (lo > 0 && t[lo - 1] == ' ') lo--;
+    memcpy(out, t, lo);
+    memcpy(out + lo, "...", 4);
+    return out;
+}
 
 static int pit_row(const PitOption &v) {
     int index = pit.index++;
     const OptPitLayout &l = pit.layout;
+    if (v.kind == PitRowKind::Heading && index < 256) pit.page->skip[index >> 6] |= 1ull << (index & 63);
     int slot = index - pit.page->top;
     if (slot < 0 || slot >= l.visible) return 0;
+    if (v.kind == PitRowKind::Heading) {   // a group's title: no box, no cursor
+        ImVec2 p(l.pos.x, l.pos.y + slot * (l.row_height + l.gap));
+        fit_text(ImGui::GetWindowDrawList(), p.x + 6 * l.scale, p.x + l.width, p.y + l.row_height * 0.25f,
+                 l.row_height * 0.75f, kPitIce, v.label, false, 26 * l.scale);
+        return 0;
+    }
     ImVec2 p(l.pos.x, l.pos.y + slot * (l.row_height + l.gap));
     ImVec2 end(p.x + l.width, p.y + l.row_height);
     ImGui::SetCursorScreenPos(p);
@@ -105,11 +148,11 @@ static int pit_row(const PitOption &v) {
     if (clicked) pit.page->row = index;
     bool focus = pit.page->row == index;
     bool adjust = !v.locked && (v.kind == PitRowKind::Stepper || v.kind == PitRowKind::Toggle);
-    bool select = !v.locked && v.kind != PitRowKind::Stepper;
+    bool select = !v.locked && v.kind != PitRowKind::Stepper && v.kind != PitRowKind::Text;
     bool clear = !v.locked && v.kind == PitRowKind::Binding;
     if (focus) {
         OptPitDetail &d = pit.detail;
-        snprintf(d.label, sizeof d.label, "%s", v.label);
+        snprintf(d.label, sizeof d.label, "%s", v.title ? v.title : v.label);
         snprintf(d.text, sizeof d.text, "%s%s%s%s%s", v.description,
                  v.status ? "\n\n" : "", v.status ? v.status : "", v.note ? "\n\n" : "", v.note ? v.note : "");
         d.adjust = adjust;
@@ -121,6 +164,15 @@ static int pit_row(const PitOption &v) {
     float s = l.scale, fs = 30 * s, pad = 20 * s, r = 7 * s;
     float center = (p.y + end.y) * 0.5f;
     ImU32 ink = focus ? kPitInk : kPitWhite;
+    if (v.kind == PitRowKind::Text) {   // a paragraph: a quiet line, whole in the description pane while selected
+        if (focus) dl->AddRect(p, end, kPitFocus, r, 0, 2 * s);
+        else if (hover) dl->AddRect(p, end, kPitLine, r);
+        char cut[512];
+        const char *line = ellipsize(v.label, 22 * s, end.x - p.x - 40 * s, cut, sizeof cut);   // cut, not shrunk
+        fit_text(dl, p.x + 20 * s, end.x - 20 * s, p.y, l.row_height, focus ? kPitWhite : kPitIce, line, false,
+                 22 * s);
+        return 0;
+    }
     dl->AddRectFilled(ImVec2(p.x, p.y + 3 * s), ImVec2(end.x, end.y + 3 * s),
                       focus ? IM_COL32(171, 117, 25, 255) : IM_COL32(5, 15, 29, 255), r);
     dl->AddRectFilled(p, end, focus ? kPitFocus : hover ? IM_COL32(34, 67, 120, 255) : kPitNavy, r);
@@ -186,6 +238,14 @@ static int pit_row(const PitOption &v) {
 
 bool opt_pit_action(const char *label, const char *description, bool enter) {
     return pit_row({label, description, "", nullptr, nullptr, enter ? PitRowKind::Link : PitRowKind::Action}) == 2;
+}
+
+int opt_pit_row(const OptPitRow &r) {
+    static const PitRowKind kinds[] = {PitRowKind::Action, PitRowKind::Link, PitRowKind::Toggle, PitRowKind::Stepper,
+                                       PitRowKind::Heading, PitRowKind::Text};
+    PitOption v{r.label ? r.label : "", r.description ? r.description : "", r.value ? r.value : "", r.status, r.note,
+                kinds[(int)r.kind], r.locked, r.at_min, r.at_max, 0, 0, r.title};
+    return pit_row(v);
 }
 
 int opt_pit_bind(const char *label, const char *description, const char *value, const char *lock, const char *note,

@@ -3501,6 +3501,62 @@ msgctxt "UI_PIT_BIND_RESET_DESC"
 msgid "Restore default keyboard and controller bindings."
 msgstr ""
 
+msgctxt "UI_PIT_MOD_PAGE_DESC"
+msgid "Pages of the mod %s: its settings, its account and what it adds to the game."
+msgstr ""
+
+msgctxt "UI_PIT_MOD_TAB_DESC"
+msgid "%s, from the mod %s."
+msgstr ""
+
+msgctxt "UI_PIT_MOD_OPEN"
+msgid "Open"
+msgstr ""
+
+msgctxt "UI_PIT_MOD_ACTIONS_DESC"
+msgid "What to do with this item."
+msgstr ""
+
+msgctxt "UI_PIT_MOD_EMPTY"
+msgid "Nothing here yet."
+msgstr ""
+
+msgctxt "UI_PIT_MOD_STOPPED"
+msgid "The mod %s stopped: its pages are closed until the next start (mkw.log says why)."
+msgstr ""
+
+msgctxt "UI_PIT_MOD_URL"
+msgid "Open this address on a phone or a computer:"
+msgstr ""
+
+msgctxt "UI_PIT_MOD_EDIT_DESC"
+msgid "Select to type with the on-screen keyboard."
+msgstr ""
+
+msgctxt "UI_PIT_MOD_ENTRY_DESC"
+msgid "The %s page of %s."
+msgstr ""
+
+msgctxt "UI_PIT_KB_SPACE"
+msgid "Space"
+msgstr ""
+
+msgctxt "UI_PIT_KB_DELETE"
+msgid "Delete"
+msgstr ""
+
+msgctxt "UI_PIT_KB_SHIFT"
+msgid "Shift"
+msgstr ""
+
+msgctxt "UI_PIT_KB_DONE"
+msgid "Done"
+msgstr ""
+
+msgctxt "UI_PIT_KB_HINT"
+msgid "Move to a key and press it to type. Done keeps the text; going back leaves it as it was."
+msgstr ""
+
 msgctxt "UI_BOOT_TITLE"
 msgid "Starting up"
 msgstr ""

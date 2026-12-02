@@ -3,6 +3,7 @@
 | File | What it is |
 |---|---|
 | `platform.h` | The operating system interface the rest of the runtime uses |
+| `plat_jmp.h`, `win32_jmp.c` | Windows: our own `plat_setjmp` / `plat_longjmp` (upstream mkw-recomp's, 27dd4f0f), with which `plat_guard_run` (win32_mem.c) leaves a plugin's faulted callback: ucrtbase's `longjmp` fast-failed with 0xC0000409/0xD on some Windows 11 machines, and ours pops the CET shadow stack itself. Linux and PS5 use `sigsetjmp` (`fault_guard.c`) |
 | `linux.c`, `linux_int.h` | Linux: threads, preemption through signals, fibers; the header is what the `linux_*.c` parts share |
 | `linux_sync.c` | Linux: clock, locks and condition variables on futex |
 | `linux_fs.c` | Linux: files and file system (atomic write, rename without replace) |

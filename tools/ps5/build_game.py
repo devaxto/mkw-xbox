@@ -264,7 +264,7 @@ def compile_objects(sdk: Path, template: Path, includes: list[Path], env: dict[s
     tool = lambda name: str(sdk / "bin" / name) if (sdk / "bin" / name).is_file() else name  # noqa: E731
     plug_lines, plug_objs = plugin_ninja(
         plugins or [], out, tool("prospero-clang"), tool("prospero-clang++"),
-        [*common, "-O2", "-DMKW_PS5_NATIVE"], tool("ld.lld"), tool("llvm-objcopy"))  # fmt: skip
+        [*common, "-O2", "-DMKW_PS5_NATIVE"], tool("ld.lld"), tool("llvm-objcopy"), "ps5")  # fmt: skip
     ninja += plug_lines
     objects += [Path(obj) for obj in plug_objs]
     manifest = out / "build.ninja"

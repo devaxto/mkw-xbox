@@ -9,4 +9,5 @@ by name.
 | [menu/](menu/README.md) | Menu core, look, settings tabs and rows, control remapping |
 | [launcher/](launcher/README.md) | Start screen and setup of the game files |
 | [glyphs/](glyphs/README.md) | Button icons matching the controller, in the game and in the menu |
+| [shell/](shell/README.md) | The registry of the mods' pages, tabs, home items and toasts (the plugins' `ui` extension), which Pit Stop draws |
 | `fonts/` | Roboto (Apache-2.0, license next to it) |

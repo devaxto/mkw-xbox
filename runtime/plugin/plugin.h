@@ -25,6 +25,12 @@ void plugins_tab_draw(int i, float scale);   // the tab's page, inside the curre
 void plugins_tab_shown(int i);               // the tab was selected: its next frame is the page's first (opened)
 void plugins_exit(void);          // the game ends normally (window closed, the guest's exit): the on_exit callbacks, once
 
+// Textures for the plugins (plugin API 5, and the "ui" extension's images and canvases: ui_ext.c). Not yet in this
+// runtime: create answers 0 (no texture), so a mod's page draws its images and canvases in plain colour.
+uint32_t plugin_texture_create(int w, int h, const uint8_t *rgba, int row_bytes, int flags);
+int plugin_texture_update(uint32_t handle, const uint8_t *rgba, int row_bytes);
+void plugin_texture_destroy(uint32_t handle);
+
 // The plugins' overlay drawings (plugin_overlay.cpp): registered and switched by the API, laid out by ui/menu/menu.cpp
 int plugin_overlay_add(MkwOverlayFn fn, void *user);   // 0 when full
 void plugin_overlay_show(MkwOverlayFn fn, int on);

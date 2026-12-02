@@ -13,6 +13,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <setjmp.h>
+#include <signal.h>
 #include <string.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -33,6 +34,39 @@ int plat_mem_copy_guarded(void *dst, const void *src, size_t n) {
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
     __atomic_store_n(&guard_jmp, NULL, __ATOMIC_RELAXED);
     return 1;
+}
+
+// plat_guard_run (platform.h): the thread's innermost guard and the fault that ended it. The fault handlers call
+// plat_guard_fault after the memory hooks (write watch, lazy backing, emulated loads) had their turn, so a fault the
+// runtime handles inside a plugin's callback is handled as anywhere else; only one that would end the process ends
+// the callback instead.
+static _Thread_local sigjmp_buf *run_jmp;
+static _Thread_local PlatCrash run_why;
+
+int plat_guard_run(void (*fn)(void *arg), void *arg, PlatCrash *why) {
+    sigjmp_buf jb;
+    sigjmp_buf *outer = run_jmp;
+    if (sigsetjmp(jb, 1)) {   // 1: the signal mask comes back as it was
+        run_jmp = outer;
+        if (why) *why = run_why;
+        return 0;
+    }
+    __atomic_store_n(&run_jmp, &jb, __ATOMIC_RELAXED);
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    fn(arg);
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    __atomic_store_n(&run_jmp, outer, __ATOMIC_RELAXED);
+    return 1;
+}
+
+void plat_guard_fault(int sig, uintptr_t rip, int access, uint64_t addr) {
+    sigjmp_buf *j = __atomic_load_n(&run_jmp, __ATOMIC_RELAXED);
+    if (!j) return;
+    run_why = (PlatCrash){sig == SIGSEGV ? "access violation" : sig == SIGBUS ? "bus error"
+                          : sig == SIGILL ? "illegal instruction" : "arithmetic exception",
+                          (uint32_t)sig, rip, rip, access, access >= 0 ? addr : 0, "plugin", 0};
+    __atomic_store_n(&run_jmp, NULL, __ATOMIC_RELAXED);   // the guard's own setjmp restores the outer one
+    siglongjmp(*j, 1);
 }
 
 void plat_fault_guarded(void) {
