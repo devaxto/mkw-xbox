@@ -787,6 +787,8 @@ static void fault_handler(int sig, siginfo_t *si, void *uc) {
         if (is_write && watch_fn && watch_fn(addr, rip)) { ps5_mem_batch_swap(batch); return; }
     }
 
+    if (!back_failed)   // inside plat_guard_run (a plugin's callback): it ends there, the process goes on
+        plat_guard_fault(sig, rip, sig == SIGSEGV || sig == SIGBUS ? (is_write ? 1 : 0) : -1, addr);
     void (*crash_fn)(const PlatCrash *) = __atomic_load_n(&g_crash_hook, __ATOMIC_ACQUIRE);
     if (crash_fn) {
         PlatCrash c = {

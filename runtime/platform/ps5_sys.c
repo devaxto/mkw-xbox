@@ -177,6 +177,17 @@ int plat_open_folder(const char *path) {
     return 0;
 }
 
+// The console's web browser over the title, for an http or https address (a mod's sign-in page). A strong reference:
+// the title links libSceSystemService already (sceSystemServiceParamGetInt, below).
+int sceSystemServiceLaunchWebBrowser(const char *uri, void *param);
+
+int plat_open_url(const char *url) {
+    if (!url || (strncmp(url, "http://", 7) && strncmp(url, "https://", 8))) return 0;
+    int r = sceSystemServiceLaunchWebBrowser(url, NULL);
+    if (r) fprintf(stderr, "plat: the web browser did not open (%#x)\n", (unsigned)r);
+    return r == 0;
+}
+
 int plat_clipboard_set(const char *utf8) {
     (void)utf8;
     return 0;

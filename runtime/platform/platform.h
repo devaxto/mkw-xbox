@@ -457,6 +457,15 @@ typedef struct {
     uintptr_t ret;             // rip in no module: the word at rsp, the caller's return address after a wild call
 } PlatCrash;
 void plat_crash_hook(void (*fn)(const PlatCrash *c));
+// Runs fn(arg) on this thread and returns 1. If a fault of the kinds above except a stack overflow happens inside it,
+// in any module, and no memory hook takes it, fn is abandoned where it faulted and this returns 0 with the fault in
+// *why: for a plugin's callback that must not end the game (the "ui" extension's pages, ui/shell/registry). What fn
+// held (locks, memory) stays held; nothing of the runtime's may be locked inside it. Nests; the innermost one takes the
+// fault. Linux and PS5: fault_guard.c (the fault handlers call plat_guard_fault last); Windows: win32_mem.c.
+int plat_guard_run(void (*fn)(void *arg), void *arg, PlatCrash *why);
+// From a fault handler, after every memory hook said no and before the crash is reported (Linux, PS5): ends the
+// innermost plat_guard_run of this thread with that fault, when there is one; returns otherwise.
+void plat_guard_fault(int sig, uintptr_t rip, int access, uint64_t addr);
 // Windows: is hardware-enforced stack protection (CET shadow stacks) on for this process: 1 yes, 0 no, -1 not
 // reported (older Windows, and always on Linux). Logged at start: a silent 0xC0000409 exit was seen only on Windows.
 int plat_shadow_stack(void);
@@ -631,6 +640,10 @@ int plat_stderr_path(char *out, size_t cap);
 // ---- desktop: the in-game menu's "Copy system info" and "Open log folder"
 int plat_clipboard_set(const char *utf8);                 // replaces the clipboard's text; 1 on success
 int plat_open_folder(const char *path);                   // shows the folder in the file manager; 1 on success
+// Hands an address (http:, https:, steam: on the PC; the caller checked what it is made of) to the system's handler
+// for it, the browser as a rule, without waiting for it: xdg-open, ShellExecute, the PS5's web browser. 1 when the
+// system took it; whether a window then opened is not known.
+int plat_open_url(const char *url);
 // A desktop shortcut named name that starts exe with dir as its working directory, each system in its own way: a .lnk
 // made by the shell's IShellLink on Windows; a .desktop entry on the XDG desktop folder on Linux, executable and marked
 // trusted so KDE and GNOME start it without asking, with a copy in ~/.local/share/applications for the menu. Writes the

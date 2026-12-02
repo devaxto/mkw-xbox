@@ -34,7 +34,6 @@
 #include <time.h>
 #include <unistd.h>
 
-#include <SDL3/SDL_clipboard.h>
 
 #include "platform.h"
 #include "linux_int.h"
@@ -530,6 +529,9 @@ static void fault_handler(int sig, siginfo_t *si, void *uc) {
         return;
     }
     uintptr_t rip = (uintptr_t)UC_PC(u);
+    // inside plat_guard_run (a plugin's callback): it ends there, the process goes on
+    plat_guard_fault(sig, rip, sig == SIGSEGV || sig == SIGBUS ? ((err & 16) ? 8 : (err & 2) ? 1 : 0) : -1,
+                     (uint64_t)(uintptr_t)si->si_addr);
     Dl_info at = {0}, self = {0};
     // Ours: this executable, the game code library (mkwgame.so), or no module at all (a jump to a wild address)
     int in_module = dladdr((void *)rip, &at) != 0, ours_exe = 0, ours_game = 0;

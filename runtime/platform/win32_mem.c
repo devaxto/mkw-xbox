@@ -2,6 +2,7 @@
 #include <io.h>
 #include <stdio.h>
 #include <windows.h>
+#include "plat_jmp.h"
 #include <bcrypt.h>
 #include <pdh.h>
 #include <pdhmsg.h>
@@ -143,6 +144,31 @@ void plat_mem_watch_hook(int (*fn)(uint64_t addr, uint64_t rip)) {
 
 static void (*crash_fn)(const PlatCrash *c);
 
+// plat_guard_run: the thread's innermost guard and the fault it took. The handler below leaves the exception's
+// dispatch with plat_longjmp, our own (plat_jmp.h): it restores the registers the guard saved and pops the CET shadow
+// stack itself, where a changed context handed back to the system is refused on machines that check it. From
+// upstream mkw-recomp (27dd4f0f win32_mem.c). Needs plat_crash_hook installed: the handler is that hook's.
+static _Thread_local PlatJmpBuf *guard_jb;
+static _Thread_local PlatCrash guard_why;
+
+int plat_guard_run(void (*fn)(void *arg), void *arg, PlatCrash *why) {
+    PlatJmp jb;
+    PlatJmpBuf *outer = guard_jb;
+    if (plat_setjmp(jb)) {
+        guard_jb = outer;
+        if (why) *why = guard_why;
+        return 0;
+    }
+    guard_jb = jb;
+    fn(arg);
+    guard_jb = outer;
+    return 1;
+}
+
+void plat_guard_fault(int sig, uintptr_t rip, int access, uint64_t addr) {   // the signal handlers' (Linux, PS5)
+    (void)sig, (void)rip, (void)access, (void)addr;
+}
+
 static LONG CALLBACK crash_veh(EXCEPTION_POINTERS *ep) {
     DWORD code = ep->ExceptionRecord->ExceptionCode;
     const char *what = code == EXCEPTION_ACCESS_VIOLATION ? "access violation"
@@ -158,15 +184,21 @@ static LONG CALLBACK crash_veh(EXCEPTION_POINTERS *ep) {
     HMODULE at = NULL, exe = GetModuleHandleW(NULL), game = GetModuleHandleW(L"mkwgame.dll");
     int in_module = GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                                        (LPCWSTR)rip, &at);
-    if (in_module && at != exe && (!game || at != game)) return EXCEPTION_CONTINUE_SEARCH;
+    PlatJmpBuf *guard = code == EXCEPTION_STACK_OVERFLOW ? NULL : guard_jb;   // (its guard page is gone: not resumed)
+    if (in_module && at != exe && (!game || at != game) && !guard) return EXCEPTION_CONTINUE_SEARCH;
     MODULEINFO mi = {0};
     if (in_module) GetModuleInformation(GetCurrentProcess(), at, &mi, sizeof mi);
     PlatCrash c = {what, (uint32_t)code, rip, in_module ? rip - (uintptr_t)mi.lpBaseOfDll : rip, -1, 0};
-    c.module = !in_module ? "no module" : at == exe ? "mkw" : "mkwgame";
+    c.module = !in_module ? "no module" : at == exe ? "mkw" : game && at == game ? "mkwgame" : "plugin";
     uintptr_t sp = (uintptr_t)ep->ContextRecord->Rsp;   // a wild call left its return address there
     if (!in_module && sp && !(sp & 7) && plat_mem_readable(sp, 8)) c.ret = *(const uintptr_t *)sp;
     if (code == EXCEPTION_ACCESS_VIOLATION && ep->ExceptionRecord->NumberParameters >= 2)
         c.access = (int)ep->ExceptionRecord->ExceptionInformation[0], c.addr = ep->ExceptionRecord->ExceptionInformation[1];
+    if (guard) {   // inside plat_guard_run: the guarded call ends here, the process goes on
+        guard_why = c;
+        guard_jb = NULL;
+        plat_longjmp(guard, 1);
+    }
     crash_fn(&c);
     return EXCEPTION_CONTINUE_SEARCH;
 }

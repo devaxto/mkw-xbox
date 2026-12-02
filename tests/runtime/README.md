@@ -4,6 +4,7 @@ Pieces of `runtime/` built alone: audio, controllers, memory caps, settings and 
 
 | File | What it checks |
 |---|---|
+| `test_ui_registry.py` | The plugins' `ui` extension (`runtime/plugin/ui_ext.c`, `mkw_ui.h`), its registry (`runtime/ui/shell/registry/registry.c`) and a mod's catalogs (`runtime/plugin/mod_text.c`), built with `t_ui_registry.c` (upstream mkw-recomp's test, 27dd4f0f): limits and validation, registrations coming and going, the build pass and its events, a canvas's checked triangles, the lookup from an old-size plugin API table, the start screen's load point; and, with the platform's own guard linked in (Linux: `linux_mem.c` + `fault_guard.c` + `prot_watch.c`; Windows: `win32_mem.c` + `win32_jmp.c`), a plugin's build, canvas, activate and `mkw_ui_init` that fault cost only that plugin's pages |
 | `test_ui_text.py` | The menu's text catalogs (`i18n/`): the English template has every id of `ui_text.h`, each `.po` is up to date with it, and each translation keeps the English's printf conversions in order (a swapped `%s`/`%d` would make printf read the wrong argument) |
 | `test_switch2.py` | The Switch 2 controllers' Bluetooth LE protocol (`runtime/input/switch2_proto.h`): mkw-neo's test (`t_switch2.c`, reports recorded from real Joy-Con 2s) built against our copy |
 | `test_cfg.py` | `cfg.c` keeps one table: every key once, one row per line, the key-only rows in order (a key missing from the list made the menu's `HDR` setting drop as unknown, #168) |
@@ -29,6 +30,7 @@ C sources the tests here build with the compiler at hand and run:
 
 | File | Built by | What it checks |
 |---|---|---|
+| `t_ui_registry.c` | `test_ui_registry.py` | The registry, `ui_ext.c` and `mod_text.c` with the rest of the runtime stubbed (upstream's, with a `plat_getenv` stub for this fork's `linux_mem.c`); prints ok or the failed check |
 | `t_switch2.c` | `test_switch2.py` | The Switch 2 controllers' protocol (`runtime/input/switch2_proto.h`): from seedds/mkw-neo (MIT), with reports and replies recorded from a left and a right Joy-Con 2 |
 | `t_audio_update.c` | `test_audio_update.py` | Voice slots in RequestUpdate: `audren.c`'s update section (`request.inc`, cut out by the test) with the mixer and platform stubbed |
 | `t_nup.c` | `test_nup.py` | Lists a package's files as `nup.c` gives them to the RomFS (the platform layer stubbed on stdio); `t_nup PACKAGE count` only counts them, also on a real package |

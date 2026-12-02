@@ -649,6 +649,19 @@ int plat_open_folder(const char *path) {
     return 1;
 }
 
+// The shell's "open" for an address, on a thread of its own as plat_open_folder (upstream mkw-recomp's, 27dd4f0f
+// win32_sys.c).
+int plat_open_url(const char *url) {
+    if (strncmp(url, "http://", 7) && strncmp(url, "https://", 8) && strncmp(url, "steam://", 8)) return 0;
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, url, -1, NULL, 0);
+    wchar_t *w = n > 0 ? malloc((size_t)n * sizeof *w) : NULL;
+    if (!w || !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, url, -1, w, n)) return free(w), 0;
+    HANDLE t = CreateThread(NULL, 0, open_folder_main, w, 0, NULL);
+    if (!t) return free(w), 0;
+    CloseHandle(t);
+    return 1;
+}
+
 // ---- dynamic libraries
 
 void *plat_lib_open(const char *name) {
