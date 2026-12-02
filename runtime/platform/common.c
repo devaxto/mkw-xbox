@@ -169,6 +169,16 @@ __attribute__((weak)) int plat_mem_zero_pool_mode(int on) { (void)on; return -1;
 __attribute__((weak)) int plat_mem_decommit_run_mode(int on) { (void)on; return -1; }
 __attribute__((weak)) int plat_mem_fill_window_mode(int on) { (void)on; return -1; }
 __attribute__((weak)) int plat_mem_dmem_zone_mode(int on) { (void)on; return -1; }
+__attribute__((weak)) int plat_mem_guest_slab_mode(int on) { (void)on; return -1; }
+__attribute__((weak)) void plat_mem_guest_slab_trim(void) {}
+__attribute__((weak)) void *plat_mem_alloc_host(size_t bytes, uint64_t *token) {
+    if (token) *token = 0;
+    return malloc(bytes ? bytes : 1);
+}
+__attribute__((weak)) void plat_mem_free_host(void *ptr, size_t bytes, uint64_t token) {
+    (void)bytes, (void)token;
+    free(ptr);
+}
 __attribute__((weak)) int plat_mem_commit_run_mode(int on) { (void)on; return -1; }
 __attribute__((weak)) int plat_mem_back_hold_over(uint64_t addr, size_t n, uint64_t src, size_t srcn) {
     (void)src, (void)srcn;

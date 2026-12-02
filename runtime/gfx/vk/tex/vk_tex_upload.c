@@ -788,6 +788,10 @@ static int upload(Tex *e, uint32_t partial_since) {
     if (tex_pf_thread) {   // its staging goes with the batch it is recorded in (the batch counts as its last user)
         vmaFlushAllocation(vk_ctx()->vma, salloc, 0, VK_WHOLE_SIZE);
         cb = vk_upload_begin();
+        if (e->init_deferred) {   // fuse create_tex's UNDEFINED->GENERAL transition into this upload lock hold
+            init_image(e, cb);
+            e->init_deferred = 0;
+        }
         vk_defer_buffer(sb, salloc);
     }
     uint8_t *raw_copy = acheck || bcheck ? malloc(total) : NULL;
@@ -839,6 +843,11 @@ static int upload(Tex *e, uint32_t partial_since) {
 counted:;
 #undef UP_PHASE
     uint64_t dt = kern_now_ns() - u0;
+    if (tex_pf_thread && (rt_trace & RT_TRACE_PERF)) {
+        __atomic_add_fetch(&mk_pf_stg_ns, ph[UPH_FLUSH] + ph[UPH_STAGING], __ATOMIC_RELAXED);
+        __atomic_add_fetch(&mk_pf_copy_ns, ph[UPH_DESWIZZLE], __ATOMIC_RELAXED);
+        __atomic_add_fetch(&mk_pf_rec_ns, ph[UPH_RECORD] + ph[UPH_END], __ATOMIC_RELAXED);
+    }
     if (!tex_pf_thread) perf_ledger(PERF_LG_UPLOAD, dt);   // (the frame's costs: not a pool thread's share)
     if ((rt_trace & RT_TRACE_PERF) && !tex_pf_thread) {
         up_ph_n++;
@@ -1664,7 +1673,9 @@ int tex_snap_scoped(void) {
 // the arm is missing, and the entry's generation becomes g1 (a write after the arm faults and carries a newer one).
 // Different bytes: the entry keeps its generation from before the upload, so its next check finds the stamps of the
 // worker's query newer and uploads again.
-#define ARM_DEFER_MAX (1ull << 20)   // larger storage is armed at once: its hash at each check would cost more
+// 8 MiB: 1 MiB left 2-8 MiB textures arming synchronously under tex_lock in make_fresh_snap (9.8-20.6 ms in ko-sw3-cr
+// f7575, f18926, f42751); XXH3 hashes 8 MiB in ~0.5 ms in parallel (peek_range) and off tex_lock in arm_main.
+#define ARM_DEFER_MAX (8ull << 20)
 #define ARM_RING 8192u
 typedef struct { Tex *e; TexKey key; uint64_t addr, size; uint32_t nup; } ArmJob;
 static struct {
@@ -1764,7 +1775,7 @@ static Tex *arm_entry(const ArmJob *j) {
 // (capped at ARM_RUN_MAX so a single gen_lock_x + sceKernelMprotect never stalls replay for milliseconds; gpmake1-1
 // frame 54682 showed arm_main taking 6.43 ms across 8 separate calls).
 enum { ARM_BATCH = 64 };
-#define ARM_RUN_MAX (512ull << 10)
+#define ARM_RUN_MAX (128ull << 10)
 typedef struct { ArmJob j; uint64_t lo, hi; } ArmBatchItem;
 static int arm_cmp(const void *a, const void *b) {
     const ArmBatchItem *x = a, *y = b;
@@ -1808,18 +1819,52 @@ static void arm_main(void *arg) {
                     if (nh - rlo > ARM_RUN_MAX) break;
                     rhi = nh, k++;
                 }
-                uint64_t t0 = plat_now_ns();
-                int64_t g1 = vk_mem_arm_span(rlo, rhi - rlo);   // the protect calls, outside tex_lock
-                AD.arm_ns += plat_now_ns() - t0;
+                // Split runs > ARM_RUN_MAX (e.g. 2-8 MiB deferred textures) into 128 KiB chunks and yield while replay
+                // precheck runs so arm_main's gen_lock_x() never stalls precheck's gen_lock_s() (14-45 ms in ko-sw3-cr).
+                int64_t g1 = -1;
+                int ok_arm = 1;
+                static unsigned pace_chunks;
+                for (uint64_t ca = rlo; ca < rhi; ) {
+                    while (__atomic_load_n(&vk_precheck_busy, __ATOMIC_ACQUIRE)) plat_sleep_ns(200000);
+                    uint64_t cb = ca + ARM_RUN_MAX < rhi ? ca + ARM_RUN_MAX : rhi;
+                    uint64_t t0 = plat_now_ns();
+                    int64_t gc = vk_mem_arm_span(ca, cb - ca);
+                    AD.arm_ns += plat_now_ns() - t0;
+                    if (gc < 0) { ok_arm = 0; break; }
+                    if (gc > g1) g1 = gc;
+                    ca = cb;
+                    if (!(++pace_chunks & 1)) plat_sleep_ns(2000000);   // <= 256 KiB / 2 ms: bounds TLB shootdowns per frame
+                }
+                if (!ok_arm) g1 = -1;
+                // Snapshot storage pointers under tex_lock, then hash outside tex_lock (guarded against concurrent
+                // unmap) so arm_main never holds tex_lock across multi-MiB hashes or guest unpacks.
+                typedef struct { int m; const void *mem; uint64_t size, rhash; int same; } ArmHash;
+                ArmHash ah[ARM_BATCH];
+                int nah = 0;
                 lock();
                 for (int m = i; m < k; m++) {
                     Tex *e = arm_entry(&batch[m].j);
                     if (!e) AD.n_gone++;
-                    else if (g1 < 0) AD.n_untracked++, e->arm_pending = 0;   // its next check decides as before
-                    else if (arm_same(e)) AD.n_done++, e->wgen = (uint32_t)g1, e->arm_pending = 0;
-                    else AD.n_done_dirty++, e->arm_pending = 0;   // wgen from before the upload: the next check uploads
+                    else if (g1 < 0) AD.n_untracked++, e->arm_pending = 0;
+                    else if (e->rhash_nup == e->n_up && e->n_up && e->t.mem)
+                        ah[nah++] = (ArmHash){m, e->t.mem, e->t.L.size, e->rhash, 0};
+                    else AD.n_done_dirty++, e->arm_pending = 0;
                 }
                 unlock();
+                for (int c = 0; c < nah; c++) {
+                    uint64_t h = 0;
+                    ah[c].same = vk_texpre_hash_guarded(ah[c].mem, ah[c].size, &h) && h == ah[c].rhash;
+                }
+                if (nah) {
+                    lock();
+                    for (int c = 0; c < nah; c++) {
+                        Tex *e = arm_entry(&batch[ah[c].m].j);
+                        if (!e) AD.n_gone++;
+                        else if (ah[c].same) AD.n_done++, e->wgen = (uint32_t)g1, e->arm_pending = 0;
+                        else AD.n_done_dirty++, e->arm_pending = 0;   // wgen from before the upload: the next check uploads
+                    }
+                    unlock();
+                }
                 i = k;
             }
         }
@@ -1840,6 +1885,248 @@ static void arm_main(void *arg) {
 }
 
 void upload_first(Tex *e) { upload(e, 0); }
+
+static void *make_arena_alloc(MakeArena *a, VkDeviceSize size, VkBuffer *sb, VmaAllocation *salloc,
+                              VkDeviceSize *off_out) {
+    VkDeviceSize need = (size + 15ull) & ~15ull;
+    if (!need) need = 16;
+    if (a && need <= MAKE_ARENA_CHUNK / 2) {
+        plat_mutex_lock(&a->lock);
+        int idx = a->n - 1;
+        if (idx < 0 || a->used[idx] + need > MAKE_ARENA_CHUNK) {
+            if (a->n < MAKE_ARENA_MAX) {
+                VkBuffer b = VK_NULL_HANDLE;
+                VmaAllocation al = NULL;
+                uint8_t *m = vk_staging_try_nowait(MAKE_ARENA_CHUNK, &b, &al);
+                if (m) {
+                    idx = a->n++;
+                    a->buf[idx] = b, a->alloc[idx] = al, a->map[idx] = m, a->used[idx] = 0;
+                } else {
+                    idx = -1;
+                }
+            } else {
+                idx = -1;
+            }
+        }
+        if (idx >= 0) {
+            VkDeviceSize off = a->used[idx];
+            a->used[idx] = off + need;
+            *sb = a->buf[idx], *salloc = NULL, *off_out = off;
+            uint8_t *p = a->map[idx] + off;
+            plat_mutex_unlock(&a->lock);
+            return p;
+        }
+        plat_mutex_unlock(&a->lock);
+    }
+    *off_out = 0;
+    return vk_staging_try_nowait(need, sb, salloc);
+}
+
+void make_arena_flush(MakeArena *a) {
+    VkCtx *c = vk_ctx();
+    if (!a || !c) return;
+    for (int i = 0; i < a->n; i++) vmaFlushAllocation(c->vma, a->alloc[i], 0, VK_WHOLE_SIZE);
+}
+
+void make_arena_finish(MakeArena *a, int any_recorded) {
+    VkCtx *c = vk_ctx();
+    if (!a || !a->n) return;
+    if (any_recorded) {
+        vk_upload_begin();
+        for (int i = 0; i < a->n; i++) vk_defer_buffer(a->buf[i], a->alloc[i]);
+        vk_upload_end();
+    } else if (c) {
+        for (int i = 0; i < a->n; i++) vmaDestroyBuffer(c->vma, a->buf[i], a->alloc[i]);
+    }
+    a->n = 0;
+}
+
+void upload_free_staged(MakeStaged *st) {
+    if (!st) return;
+    free(st->br), free(st->ar), free(st->rg);
+    if (st->salloc && vk_ctx()) vmaDestroyBuffer(vk_ctx()->vma, st->sb, st->salloc);
+    memset(st, 0, sizeof *st);
+}
+
+// Phase 1 of MKW_PRECHECK_MAKE: runs on astc_mt workers off tex_lock and off cmd_lock. Returns 1 staged, 0 failed.
+int upload_stage_make(Tex *e, MakeArena *arena, MakeStaged *st) {
+    memset(st, 0, sizeof *st);
+    const tex_t *t = &e->t;
+    const nvn_texdesc *d = &t->d;
+    int bw, bh, bpb = nvn_fmt_bpb(d->format, &bw, &bh);
+    if (!bpb || !t->mem) return 0;
+    int perf = (rt_trace & RT_TRACE_PERF) != 0;
+    uint64_t t0 = perf ? kern_now_ns() : 0;
+    int linear = nvn_tex_is_linear(d), is3d = d->target == NVN_TEXTURE_TARGET_3D, one_d = e->pub.type == VK_IMAGE_TYPE_1D;
+    uint32_t levels = linear ? 1 : e->pub.levels, layers = linear ? 1 : e->pub.layers;
+    int astc = e->f.astc_bw != 0, rgb = e->f.expand_rgb;
+    int agpu = astc && vk_astc_gpu();
+    uint32_t nd = levels * layers, k = 0;
+    uint32_t drop = e->pub.drop;
+    static int astc_gpu_desw = -1, tex_gpu_desw = -1;
+    if (astc_gpu_desw < 0) astc_gpu_desw = rt_knob("ASTC_GPU_DESW", "1");
+    if (tex_gpu_desw < 0) tex_gpu_desw = rt_knob("TEX_GPU_DESW", "1");
+    int bl_ok = !linear && d->target != 5 && d->target != 6 && d->target != 10 && d->samples <= 1;
+    int do_gpu_desw = agpu && bl_ok && bpb == 16 && RT_KNOB_ON(astc_gpu_desw);
+    int do_tex_gdesw = !astc && !rgb && bl_ok && e->pub.aspect == VK_IMAGE_ASPECT_COLOR_BIT &&
+                       RT_KNOB_ON(tex_gpu_desw) && vk_bl_deswizzle_ready();
+    VkBufferImageCopy *rg = calloc(nd, sizeof *rg);
+    VkAstcRegion *ar = agpu ? calloc(nd, sizeof *ar) : NULL;
+    VkBlDeswRegion *br = do_tex_gdesw ? calloc(nd, sizeof *br) : NULL;
+    if (!rg || (agpu && !ar) || (do_tex_gdesw && !br)) {
+        free(br), free(ar), free(rg);
+        return 0;
+    }
+    VkDeviceSize total = 0;
+    for (uint32_t lv = 0; lv < levels; lv++)
+        for (uint32_t ly = 0; ly < layers; ly++) {
+            uint32_t w = mip(d->width, lv + drop), h = one_d ? 1 : mip(d->height, lv + drop),
+                     sl = is3d ? mip(d->depth, lv + drop) : 1;
+            uint32_t rb = (w + bw - 1) / bw * (uint32_t)bpb, rows = (h + bh - 1) / bh;
+            uint64_t texels = (uint64_t)w * h * sl, raw = (uint64_t)rb * rows * sl;
+            uint64_t out = agpu ? raw : astc ? texels * 4 : rgb ? texels * (uint64_t)bpb / 3 * 4 : raw;
+            if (do_gpu_desw && !(is3d && texels * 4 > (32ull << 20))) {
+                unsigned th = 0, td = 0;
+                nvn_tex_level_tiles(d, lv + drop, &th, &td);
+                uint64_t lv_off = nvn_tex_level_offset(d, lv + drop);
+                uint64_t gobs_x = (rb + 63) / 64, blocks_y = (rows + (8u << th) - 1) / (8u << th),
+                         blocks_z = (sl + (1u << td) - 1) / (1u << td);
+                uint64_t lv_span = gobs_x * blocks_y * blocks_z * (512ull << th << td);
+                uint64_t base = (uint64_t)ly * t->L.layer_size + lv_off;
+                if (lv_span && base + lv_span <= t->L.size && (!is3d || lv_span <= (16ull << 20))) {
+                    ar[k] = (VkAstcRegion){.src = total, .w = w, .h = h, .slices = sl, .level = lv, .layer = ly,
+                                           .bl_size = lv_span, .bl_rows = rows, .bl_th = (uint8_t)th, .bl_td = (uint8_t)td};
+                    out = lv_span;
+                }
+            } else if (br && (rb & 3u) == 0 && raw >= 4096 && raw <= (32ull << 20)) {
+                int maybe_glyph = lv == 0 && ly == 0 && sl == 1 && w == 1024 && h == 1024 &&
+                                  (d->format == 0x25 || d->format == 0x38);
+                if (!maybe_glyph) {
+                    unsigned th = 0, td = 0;
+                    nvn_tex_level_tiles(d, lv + drop, &th, &td);
+                    uint64_t lv_off = nvn_tex_level_offset(d, lv + drop);
+                    uint64_t gobs_x = (rb + 63) / 64, blocks_y = (rows + (8u << th) - 1) / (8u << th),
+                             blocks_z = (sl + (1u << td) - 1) / (1u << td);
+                    uint64_t lv_span = gobs_x * blocks_y * blocks_z * (512ull << th << td);
+                    uint64_t base = (uint64_t)ly * t->L.layer_size + lv_off;
+                    if (lv_span && lv_span <= (32ull << 20) && base + lv_span <= t->L.size) {
+                        br[k] = (VkBlDeswRegion){.src = total, .bl_size = lv_span, .rb = rb, .rows = rows, .slices = sl,
+                                                 .w = w, .h = h, .bw = (uint32_t)bw, .bh = (uint32_t)bh,
+                                                 .bpb = (uint32_t)bpb, .level = lv, .layer = ly,
+                                                 .th = (uint8_t)th, .td = (uint8_t)td};
+                        out = lv_span;
+                    }
+                }
+            }
+            rg[k++] = (VkBufferImageCopy){.bufferOffset = total, .imageSubresource = {e->pub.aspect, lv, ly, 1},
+                                          .imageExtent = {w, h, sl}};
+            total += (out + 15) & ~15ull;
+        }
+    VkDeviceSize base_off = 0;
+    uint8_t *stg = make_arena_alloc(arena, total, &st->sb, &st->salloc, &base_off);
+    uint64_t t1 = perf ? kern_now_ns() : 0;
+    if (!stg) {
+        tex_pf_failed = 1;
+        free(br), free(ar), free(rg);
+        return 0;
+    }
+    uint32_t nc = 0, bi = 0;
+    for (uint32_t i = 0; i < nd; i++) {
+        uint32_t lv = rg[i].imageSubresource.mipLevel, ly = rg[i].imageSubresource.baseArrayLayer;
+        uint32_t w = rg[i].imageExtent.width, h = rg[i].imageExtent.height, sl = rg[i].imageExtent.depth;
+        uint32_t rb = (w + bw - 1) / bw * (uint32_t)bpb, rows = (h + bh - 1) / bh;
+        size_t raw = (size_t)rb * rows * sl;
+        uint8_t *dst = stg + rg[i].bufferOffset;
+        if (agpu && ar[i].bl_size) {
+            uint64_t base = (uint64_t)ly * t->L.layer_size + nvn_tex_level_offset(d, lv + drop);
+            memcpy(dst, (const uint8_t *)t->mem + base, (size_t)ar[i].bl_size);
+            continue;
+        }
+        if (br && br[i].bl_size) {
+            uint64_t base = (uint64_t)ly * t->L.layer_size + nvn_tex_level_offset(d, lv + drop);
+            memcpy(dst, (const uint8_t *)t->mem + base, (size_t)br[i].bl_size);
+            if (bi != i) br[bi] = br[i];
+            bi++;
+            continue;
+        }
+        uint8_t *tmp = (astc && !agpu) || rgb ? malloc(raw) : NULL;
+        if (nvn_deswizzle(d, lv + drop, ly, t->mem, tmp ? tmp : dst, rb))
+            memset(tmp ? tmp : dst, 0, raw);
+        if (agpu) {
+            ar[i] = (VkAstcRegion){.src = rg[i].bufferOffset, .w = w, .h = h, .slices = sl, .level = lv, .layer = ly};
+        } else if (astc) {
+            for (uint32_t z = 0; z < sl; z++)
+                astc_decode_ldr_mt(tmp + (size_t)z * rb * rows, w, h, e->f.astc_bw, e->f.astc_bh, e->f.astc_srgb,
+                                   dst + (size_t)z * w * h * 4);
+            rg[i].bufferRowLength = w, rg[i].bufferImageHeight = h;
+            if (nc != i) rg[nc] = rg[i];
+            nc++;
+        } else if (rgb) {
+            expand_rgb(d->format, tmp, dst, (size_t)w * h * sl);
+            rg[i].bufferRowLength = w, rg[i].bufferImageHeight = h;
+            if (nc != i) rg[nc] = rg[i];
+            nc++;
+        } else {
+            rg[i].bufferRowLength = rb / (uint32_t)bpb * (uint32_t)bw, rg[i].bufferImageHeight = rows * (uint32_t)bh;
+            if (lv == 0 && ly == 0 && sl == 1 && glyphs_apply(e->pub.addr, d->format, w, h, dst, rb)) {
+                g_glyph_addr = e->pub.addr;
+                g_glyph_gen = glyphs_generation();
+                __atomic_store_n(&g_glyph_known, 1, __ATOMIC_RELEASE);
+            }
+            if (nc != i) rg[nc] = rg[i];
+            nc++;
+        }
+        free(tmp);
+    }
+    if (base_off) {
+        for (uint32_t i = 0; i < nc; i++) rg[i].bufferOffset += base_off;
+        if (ar) for (uint32_t i = 0; i < nd; i++) ar[i].src += base_off;
+        if (br) for (uint32_t i = 0; i < bi; i++) br[i].src += base_off;
+    }
+    if (perf) {
+        uint64_t t2 = kern_now_ns();
+        __atomic_add_fetch(&mk_pf_stg_ns, t1 - t0, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&mk_pf_copy_ns, t2 - t1, __ATOMIC_RELAXED);
+    }
+    st->total = total, st->rg = rg, st->ar = ar, st->br = br;
+    st->nd = nd, st->nc = nc, st->bi = bi, st->agpu = (uint8_t)agpu, st->ok = 1;
+    return 1;
+}
+
+// Phase 2 of MKW_PRECHECK_MAKE: runs sequentially on the replay thread inside vk_astc_batch_begin/end.
+void upload_record_make(Tex *e, MakeStaged *st) {
+    if (!st || !st->ok) return;
+    if (st->salloc) vmaFlushAllocation(vk_ctx()->vma, st->salloc, 0, VK_WHOLE_SIZE);
+    vk_upload_flush_over(64ull << 20);
+    VkCommandBuffer cb = vk_upload_begin();
+    if (e->init_deferred) {
+        init_image(e, cb);
+        e->init_deferred = 0;
+    }
+    if (st->salloc) vk_defer_buffer(st->sb, st->salloc);
+    int astc_batched = st->agpu && vk_astc_batch_active();
+    if (!astc_batched) barrier(cb, ALL_RW, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    int checked = 1;
+    if (st->agpu) {
+        uint64_t a0 = perf_begin();
+        vk_astc_tag(e->pub.addr, 1);
+        checked = vk_astc_record(cb, st->sb, st->total, st->ar, (int)st->nd, e->f.astc_bw, e->f.astc_bh, e->f.astc_srgb,
+                                 e->pub.image, e->pub.aspect, e->f.astc_bc7, VK_NULL_HANDLE);
+        perf_end(PERF_ASTC, a0);
+    } else {
+        if (st->bi) checked = vk_bl_deswizzle_record(cb, st->sb, st->br, (int)st->bi, e->pub.image, e->pub.aspect);
+        if (st->nc) vkCmdCopyBufferToImage(cb, st->sb, e->pub.image, VK_IMAGE_LAYOUT_GENERAL, st->nc, st->rg);
+    }
+    if (!astc_batched) barrier(cb, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, ALL_RW);
+    vk_upload_end();
+    free(st->br), free(st->ar), free(st->rg);
+    uint8_t agpu = st->agpu;
+    uint32_t bi = st->bi;
+    memset(st, 0, sizeof *st);
+    if ((agpu || bi) && !checked) return;
+    e->uploaded = 1, e->n_up++, e->wt_n = 0, e->up_pending = 0;
+    __atomic_add_fetch(&n_uploads, 1, __ATOMIC_RELAXED), perf_count(PERF_CNT_TEX_UP);
+}
 
 void make_fresh_snap(Tex *e) {
     e->seen = submit_epoch;   // as make_fresh

@@ -341,6 +341,13 @@ int plat_mem_zero_pool_mode(int on);      // MKW_ZERO_POOL (PS5; -1 elsewhere)
 int plat_mem_decommit_run_mode(int on);   // MKW_DECOMMIT_RUN (PS5; -1 elsewhere)
 int plat_mem_fill_window_mode(int on);    // MKW_FILL_WINDOW (PS5; -1 elsewhere)
 int plat_mem_dmem_zone_mode(int on);      // MKW_DMEM_ZONE (PS5; -1 elsewhere)
+int plat_mem_guest_slab_mode(int on);     // MKW_GUEST_SLAB: 2 MiB top-down slabs for guest units (PS5; -1 elsewhere)
+void plat_mem_guest_slab_trim(void);      // PS5: release cached empty guest slabs
+// Large temporary host buffers (e.g. 2560x1440 VP9 decoder frame/NV12 buffers): on PS5, mapped directly from direct
+// memory (64 KiB aligned) so they bypass dlmalloc's 64 MiB mspace segments (which failed under 36-48 MiB largest free
+// in ko-sw11 at EdEmblem_SV01_00.webm) and return 100% of their memory immediately on free. Elsewhere: malloc/free.
+void *plat_mem_alloc_host(size_t bytes, uint64_t *token);
+void plat_mem_free_host(void *ptr, size_t bytes, uint64_t token);
 int plat_mem_commit_run_mode(int on);     // MKW_COMMIT_RUN (PS5; -1 elsewhere)
 int plat_mem_unpack_par_mode(int n);      // MKW_UNPACK_PAR: n helper threads unpack ahead (PS5; -1 elsewhere)
 void plat_mem_unpack_par_stats(uint64_t out[4]);   // queued, unpacked, skipped, queue full since the last call
@@ -395,6 +402,7 @@ typedef struct {
     uint32_t budget_us;      // stop after this long (0 none)
     int verify;              // keep each unit's bytes too and compare them on unpack (MKW_PACK_VERIFY)
     int backoff;             // a unit unpacked again waits twice as long, each time; 2: never packed again (MKW_PACK_BACKOFF)
+    int discard;             // release backing (and any packed blob) without compressing: caller proved bytes are dead
 } PlatPackParams;
 uint64_t plat_mem_pack(const PlatPackParams *p);   // bytes of direct memory given back
 uint64_t plat_mem_pack_range(uint64_t lo, uint64_t hi, const PlatPackParams *p);   // the same over [lo, hi) only

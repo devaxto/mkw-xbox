@@ -249,6 +249,7 @@ static const CfgRow rows[] = {
     K("ASSUME_FOCUS"),
     K("ASTC_BATCH"),
     K("ASTC_BC1"),
+    K("ASTC_FRAME_TEXELS"),
     K("ASTC_BC1_ALPHA"),
     K("ASTC_BC7"),
     K("ASTC_BC_ARRAYS"),
@@ -337,6 +338,7 @@ static const CfgRow rows[] = {
     K("GPU_MEM_LIMIT"),
     K("GPU_NAME"),
     K("GPU_ONLY_RELEASE"),
+    K("GUEST_SLAB"),
     K("HANG_TCP"),
     K("HDR_FAKE"),
     K("HEADLESS"),
@@ -373,6 +375,7 @@ static const CfgRow rows[] = {
     K("PACK_FEED_S"),
     K("PACK_OVERWRITE"),
     K("PACK_STORE_MIB"),
+    K("PACK_TEXFREE_DISCARD"),
     K("PACK_VERIFY"),
     K("PASS_HAZARDS"),
     K("PERF_SLOW_MS"),
@@ -384,6 +387,7 @@ static const CfgRow rows[] = {
     K("PIPE_SYNC"),
     K("PIPE_TRACE"),
     K("PIPE_WORKERS"),
+    K("POOL_FINI_DRAIN"),
     K("POOL_LOG"),
     K("POOL_RELEASE"),
     K("POOL_SPILL"),
@@ -489,6 +493,7 @@ static const CfgRow rows[] = {
     K("TEX_MAKE_FAST"),
     K("TEX_OVERWRITTEN"),
     K("TEX_PAR"),
+    K("TEX_PREFETCH"),
     K("TEX_PRESSURE"),
     K("TEX_RACE_PURGE"),
     K("TEX_READBACK"),
@@ -737,7 +742,18 @@ static const struct { const char *key, *value; } PS5[] = {
     // Grand Prix runs (fix180-*, 24/11/2026, with PR #15): lowest free direct memory 130 -> 166 MiB, 10th percentile
     // 242 -> 318 MiB, census minimum 168 -> 276 MiB; 1,039 textures (370 MiB) out in 4 passes; frame 17.53 -> 17.50 ms,
     // same 57.1 fps.
-    {"TEX_PRESSURE", "1800"},
+    // Evict idle mirrored textures after ~3 s (900 submits at 5/frame): 240/450 (0.8-1.5 s) in ko-sw17/sw18 evicted
+    // 64 GiB of active track textures, while 1200 in ko-sw19 let VRAM reach 5,249 MiB by t=210 s; 900 balances both.
+    // PACK_COLD_S stays 60 so live Leg-1 units don't unpack (ko-sw19 L10354: 24 ms unpack at 35 s), while PACK_TEXFREE
+    // still packs known-free texture heap blocks after 2 s.
+    {"TEX_PRESSURE", "900"},
+    {"GOV_EVICT_IDLE", "900"},
+    {"PACK_COLD_S", "45"},
+    // Per-frame GPU ASTC decode pacing (millions of L0 texels, vk_tex_slots.c MKW_ASTC_FRAME_TEXELS): PS5 RDNA2 lacks
+    // hardware ASTC, so 83-907 texture zone-entry/post-purge bursts (50-215 M texels) stalled replay 12-105 ms and RADV
+    // vkQueueSubmit2 25-49 ms (ko-sw17, ko-sw18). 12 M cut >33.3 ms frames from 256 to 4 in 12,670 frames (0 >50 ms,
+    // 1% low 44.0 fps, 0.1% low 33.4 fps in ko-sw19); 8 M trims the remaining 3-5 ms peak off ASTC decode batches.
+    {"ASTC_FRAME_TEXELS", "8"},
     // Texture checks peek their own pages instead of re-arming the 2 MiB write-watch snapshot (vk_mem_gen.c
     // vk_mem_changed_scoped). In-race A/B, two 1.0.0 races (24/11/2026): sceKernelMprotect arms 0.77 -> 0.24-0.28 ms a
     // frame, the game's write faults 13-14 -> 2.7-4.2, precheck spikes 11.0 -> 4.8 % and 6.9 -> 2.9 % of frames, busy
@@ -783,6 +799,29 @@ static const struct { const char *key, *value; } PS5[] = {
     // 4.2) against 5-9 (7.2), 0.1 % low 22.1-26.2 against 19.5-22.9 fps, no slow thaw or MapPhysicalMemory left; races
     // watched by the user looked clean.
     {"DECOMMIT_RUN", "1"},
+    // Fresh all-RW runs backed in one direct-memory allocation, zeroing map (outside fw_spin) and fixed guest map
+    // (ps5_memory.c ps5_mem_commit_run): passed 2 full Knockout Tour rallies crash-free after the page_state lock fix
+    // (ko-sw3-cr, 02/12/2026); paired with ov_zstd pre-backing eliminates 1,352-unit fresh-backing storms.
+    {"COMMIT_RUN", "1"},
+    // New textures made and uploaded on the decode pool off tex_lock (vk_tex_slots.c MKW_PRECHECK_MAKE): 13 of 25 >50 ms
+    // frames in ko-sw3-cr Rally 1 were texlock/precheck spikes (48-97 ms).
+    {"PRECHECK_MAKE", "1"},
+    // Suballocate >=1024x1024 sampled textures in VMA's 16 MiB blocks instead of dedicated direct-memory allocations
+    // (vk_tex_image.c MKW_PS5_DEDICATED_TEX): in ko-sw10 (02/12/2026) with GUEST_SLAB=1 and PS5_DEDICATED_TEX=1,
+    // ~300 dedicated textures still shattered direct memory into 300-333 holes and collapsed largest to 2 MiB (54
+    // relieves, 124 failed render targets, crash at EdEmblem_SV01_00.webm) while still carrying 560 MiB of VMA holes
+    // (vs 587 MiB with PS5_DEDICATED_TEX=0 in ko-sw9, where largest held 296-344 MiB and relieves=1).
+    {"PS5_DEDICATED_TEX", "0"},
+    // Allocate 64 KiB guest units out of 2 MiB aligned top-down physical slabs (ps5_memory.c MKW_GUEST_SLAB): keeps
+    // 64 KiB guest backing at the top of 12 GiB (99.6% slab density, fb=0) so it never subdivides freed 16 MiB VMA
+    // blocks at the bottom (ko-sw9: free areas 967 -> 19-95, largest 296-344 MiB).
+    {"GUEST_SLAB", "1"},
+    // Yield tex_lock whenever precheck holds it >1 ms so chunk workers and game threads are not starved behind bursts.
+    {"PRECHECK_YIELD_TIME", "1"},
+    // Packed units overwritten whole by host memcpy/memset/zstd drop their blob instead of decompressing (~80 us/unit).
+    {"PACK_OVERWRITE", "1"},
+    // Four helpers decompress ahead of sequential walks through packed memory (ps5_guest_memory.c up_ahead).
+    {"UNPACK_PAR", "4"},
     // Units' first contents (unpacks, fresh zeros) are written through one shared window unmapped once per 32 units
     // instead of a private map each (ps5_memory.c fill_window): the unpack frames carried ~17 ms of private maps beside
     // their decompression. Three 150 s 1.8.0 Grand Prix with DECOMMIT_RUN (drf_*, 28/11/2026): frames over 50 ms 2 / 4
@@ -819,10 +858,12 @@ static const struct { const char *key, *value; } PS5[] = {
     // 1,885 render targets of 3072x3072x3 (fmt 0x32, 55.7 MiB each, one live) and 289-499 at each of four dynamic
     // resolutions of 0x25 / 0x35 / 0x3f (1862x1048 to 2560x1440, at most one live each), about 200 MiB live in all, and
     // its first failures were three such targets (2560x1440 fmt 0x25); upstream's sixteenth of the heap is 504 MiB here.
+    // 512 MiB (8 x 64 MiB blocks): live GPU-pool render targets are 263-385 MiB (ko-sw21), so 512 MiB fits with
+    // RR_MAX_BYTES=160 MiB and instant RR drain on tl_rt OOM; 640 MiB cost 128 MiB of direct memory in Leg 3 (ko-sw22).
     {"VK_RT_RESERVE", "512"},
     // A destroyed GPU-pool render target's image and memory kept for the next of its shape (vk_tex_image.c
     // MKW_RT_RECYCLE): the same tour made each of its targets hundreds of times at dynamic resolutions (EglantinePS5's
-    // idea). The census of ko-memh (01/12/2026) counted 61-76 such targets of 305-524 MiB live, hence 512 for the reserve.
+    // idea). The census of ko-memh (01/12/2026) counted 61-76 such targets of 305-524 MiB live.
     {"RT_RECYCLE", "1"},
     // The console's own controller: PlayStation icons rather than auto, which guesses from the pad's labels (Xbox when
     // it reports none), and the DualSense's vibration at 100 % (the table's 130 % suits PC pads; asked for by the user,

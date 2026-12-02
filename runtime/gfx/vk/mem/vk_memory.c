@@ -450,14 +450,17 @@ void vk_pool_fini(pool_t *p) {
     // loading a course, live35).
     int guest_storage = r->kind == POOL_IMPORT && r->mem;   // not a shadow, nor a lazy pool never backed
     if (r->used && guest_storage) {
-        vk_upload_flush(1);
-        vk_queue_lock();
-        const char *prev = hang_mark("pool free: vkQueueWaitIdle");
-        vkQueueWaitIdle(c->gfx_queue);
-        hang_mark(prev);
-        vk_queue_unlock();
+        // Wait only for the last submission that resolved this pool (usually already done when the game calls
+        // nvnMemoryPoolFinalize), never vkQueueWaitIdle across unrelated frames (ko-sw14: 15-50 ms stalls).
+        uint64_t lf = __atomic_load_n(&r->last_fence, __ATOMIC_ACQUIRE);
+        if (!lf) {
+            vk_upload_flush(1);
+            vk_sync_fence_wait(vk_sync_fence_reserved(), UINT64_MAX);
+        } else if (lf > vk_sync_fence_done()) {
+            vk_sync_fence_wait(lf, UINT64_MAX);
+        }
     } else if (r->used && r->kind != POOL_VIRT) {
-        vk_upload_flush(1);
+        vk_upload_flush(0);
     }
     vk_mem_collect();
     // A mirrored pool's record and buffers outlive the submission being recorded, whose sync copies and write-backs may
@@ -465,10 +468,13 @@ void vk_pool_fini(pool_t *p) {
     // A shadow or physical pool's storage goes once the GPU is done with what was submitted: the game used the pool last
     // before its wait, so neither the submission being recorded nor a queued one names it. Waiting for the next
     // submission instead held freed storage while loading, and a staging buffer found the host heap full (rt-b0).
-    if (r->mbuf) mirror_retiring(r), vk_completion_add(vk_sync_issued() + 1, mirror_retire, r);
+    uint64_t retire_f = __atomic_load_n(&r->last_fence, __ATOMIC_ACQUIRE);
+    if (!retire_f) retire_f = vk_sync_fence_reserved();
+    if (r->mbuf) mirror_retiring(r), vk_completion_add(vk_sync_fence_reserved() + 1, mirror_retire, r);
     else if (r->used && !guest_storage && r->kind != POOL_VIRT) {
         if (vk_guard_on()) {
             uint64_t part, f = vk_sync_issued_pair(&part);
+            if (retire_f > f) f = retire_f;
             vk_guard_tie("pool", (uint64_t)(uintptr_t)r->buf, r->lo, r->use, part);
             for (uint32_t i = 0; i < r->nchunks; i++)
                 if (r->chunks[i].alloc)
@@ -476,7 +482,7 @@ void vk_pool_fini(pool_t *p) {
                                  r->chunks[i].use, part);
             mirror_retiring(r), vk_completion_add(f, mirror_retire, r);
         } else {
-            mirror_retiring(r), vk_completion_add(vk_sync_issued(), mirror_retire, r);
+            mirror_retiring(r), vk_completion_add(retire_f, mirror_retire, r);
         }
     }
     else destroy_rec(c, r);
@@ -691,10 +697,22 @@ static int resolve_locked(uint64_t addr, uint64_t size, VkMemSpan *out) {
             if (vk_guard_on()) vk_guard_note(&ph->use), vk_guard_note(&ph->chunks[ci].use);
             out->cls = VK_MCLS_DEVICE;
             ok = out->avail >= size;
-            if (ok && !ph->used) plat_xchg32(&ph->used, 1);   // read first: the flag is only ever set
+            if (ok) {
+                if (!ph->used) plat_xchg32(&ph->used, 1);   // read first: the flag is only ever set
+                uint64_t rf = vk_exec_recording_fence();
+                if (!rf) rf = vk_sync_fence_reserved();
+                uint64_t cur = __atomic_load_n(&ph->last_fence, __ATOMIC_RELAXED);
+                while (rf > cur && !__atomic_compare_exchange_n(&ph->last_fence, &cur, rf, 1, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
+            }
         }
     }
-    if (ok && !r->used) plat_xchg32(&r->used, 1);
+    if (ok) {
+        if (!r->used) plat_xchg32(&r->used, 1);
+        uint64_t rf = vk_exec_recording_fence();
+        if (!rf) rf = vk_sync_fence_reserved();
+        uint64_t cur = __atomic_load_n(&r->last_fence, __ATOMIC_RELAXED);
+        while (rf > cur && !__atomic_compare_exchange_n(&r->last_fence, &cur, rf, 1, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
+    }
     if (!r)
         for (int i = 0; i < GONE_N; i++)
             if (addr >= gone[i].lo && addr < gone[i].hi) {

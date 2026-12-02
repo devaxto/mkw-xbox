@@ -158,6 +158,9 @@ uint64_t vk_present_flip(void);
 // The same with a VkPresentIdKHR (Reflex, vk_reflex_frame.c; the vblank phase's measure), 0 none. Returns the id the
 // present went out with: MKW_LATENCY's own while it measures (vk_latency.c), else present_id.
 uint64_t vk_present_flip_id(uint64_t present_id);
+// Pre-acquire the next swapchain image after a flip while the present thread is idle (busy == 0), hiding PS5 FIFO
+// vkAcquireNextImageKHR vblank wait from present_image_ex / vk_present_drain.
+void vk_present_preacquire(void);
 // ---- MKW_LATENCY (vk_latency.c): controller read to screen
 int vk_lat_on(void);
 uint64_t vk_lat_next_id(void);                                   // the next host present's id, 0 without present wait
@@ -207,6 +210,9 @@ void vk_fg_release(void);   // before the device goes away
 void vk_queue_lock(void);
 void vk_queue_unlock(void);
 int vk_queue_trylock(void);       // 1 when taken (vk_upload_flush, which holds cmd_lock: see the lock order there)
+int vk_sync_submit_enabled(void);
+int vk_sync_upload_defer_try(VkCommandBuffer cb, VkFence fence);
+int vk_sync_present_defer(const VkSubmitInfo2 *si, VkFence fence);
 uint32_t vk_queue_owner(void);    // the thread holding it, 0 if none (hang watch; read with no lock)
 void vk_sync_parts_flush(void);   // queue lock held: the parts waiting for the submit thread to the queue (vk_sync.c)
 struct PlatThread *vk_sync_submit_thread(void);   // the thread "vk submit" once started, else NULL (vk_sync.c)
@@ -243,6 +249,7 @@ uint32_t vk_texture_reg_serial(void);
 extern uint32_t vk_tex_reg_limit;
 void vk_sampler_register(int id, const samp_par *s);                // sampler descriptor slot (copied)
 uint64_t vk_texture_trim_gov(uint64_t bytes);   // the governor's: idle longer, oldest first, the lock released between batches
+uint64_t vk_texture_trim_gov_idle(uint64_t bytes, uint32_t max_idle);
 uint64_t vk_texture_trim(uint64_t bytes);      // out of memory: released and idle mirrored textures go (vk_staging)
 uint64_t vk_texture_rt_recycle_drain(void);      // MKW_RT_RECYCLE: all kept render targets go (memory short)
 uint64_t vk_texture_rt_recycle_sweep_idle(void); // MKW_RT_RECYCLE: idle kept render targets go (governor soft pass)
@@ -488,6 +495,7 @@ void vk_upload_flush_over(VkDeviceSize limit);   // sends the open batch once it
 // ASTC texels the open batch decodes (vk_upload_flush_over); a decode recorded into cb, another command buffer (the
 // replay's, vk_texture_astc_copy), does not count: it did not make the batch's GPU time longer.
 void vk_upload_work(VkCommandBuffer cb, uint64_t texels);
+void vk_upload_work_ops(VkCommandBuffer cb, uint64_t texels, uint32_t ops);   // ASTC texels and region dispatches
 // The upload lock alone, without opening a batch: vk_astc_record's kept state (its scratch, counters) is under it when
 // a decode is recorded into a replay part's command buffer instead (vk_texture_astc_copy)
 void vk_upload_lock(void);
@@ -557,6 +565,7 @@ void vk_astc_release(void);             // vk_device.c, before the device goes: 
 typedef struct { uint32_t w, h, slices, level, layer; } VkTexpreRegion;   // one region of an upload, in upload order
 int vk_texpre_on(void);
 uint64_t vk_texpre_hash(const void *p, uint64_t n);
+int vk_texpre_hash_guarded(const void *p, uint64_t n, uint64_t *out);   // 0 if reading p faulted (concurrent unmap)
 uint64_t vk_texpre_region_bytes(const VkTexpreRegion *r);   // BC7 bytes of a region
 int vk_texpre_has(uint64_t h);          // 1: the directory held BC7 for h when it was listed
 int vk_texpre_load(uint64_t h, void *dst, uint64_t size);   // 1: dst holds the size bytes of BC7 stored for h

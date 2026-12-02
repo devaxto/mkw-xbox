@@ -74,6 +74,7 @@ typedef struct Tex {
     uint8_t rt_rec;               // MKW_RT_RECYCLE: a GPU-only pool's render target in own memory; rt_shape made it
     RtShape rt_shape;
     uint8_t arm_pending;          // MKW_ARM_DEFER: uploaded with its pages not armed yet; checked by hash meanwhile
+    uint8_t init_deferred;        // create_tex(..., 1) from make_range/prefetch: init_image fused into upload()'s batch
     uint8_t cpu_newer;            // GPU-owned and mirrored: a WriteTexels reached the storage but not the image (no
                                   // staging), so the storage is the newer content (make_fresh takes it back)
     VkBuffer rb;                  // readback of a compute-written pitch texture (readback_record_locked): host-visible
@@ -105,6 +106,7 @@ typedef struct { samp_par p; VkSampler s, sp; uint8_t used; } SampSlot;   // s: 
 extern PlatRMutex tex_lock;
 extern PlatOnce tex_once;
 extern volatile int32_t tex_ready;
+extern volatile int32_t vk_precheck_busy;
 extern nvn_hmap by_key, by_addr, samplers;
 extern TexSlot *tslots;
 extern int ntslots;
@@ -118,6 +120,7 @@ extern uint64_t n_uploads, n_reuploads, ru_n, ru_bytes, ru_ns, ru_wt_n, ru_wt_by
 // the copy or ASTC decode; and the slowest single upload with its own split.
 enum { UPH_TEXPRE, UPH_FLUSH, UPH_STAGING, UPH_DESWIZZLE, UPH_RECORD, UPH_END, UPH_N };   // RECORD: the ASTC decode or copy call; END: barriers and closing the batch
 extern uint64_t up_ph_ns[UPH_N], up_ph_n;
+extern volatile uint64_t mk_pf_stg_ns, mk_pf_copy_ns, mk_pf_rec_ns;
 typedef struct { uint64_t addr, bytes, total_ns, ph[UPH_N]; uint32_t w, h, levels, layers, fmt; int again; } UpSlow;
 extern UpSlow up_slow;
 extern uint64_t rc_n, rc_bytes, rc_ns;   // vk_texture_region_copy (vk_tex_upload.c)
@@ -261,13 +264,45 @@ void make_fresh_snap(Tex *e);
 // MKW_RT_RECYCLE (vk_tex_image.c): a destroyed render target's image and memory, kept once the GPU is done with them
 // (destroy_tex), for the next one of the same shape
 int tex_rt_recycle_on(void);
+void tex_prefetch_drain(uint64_t lo, uint64_t size);   // MKW_TEX_PREFETCH: wait for workers off [lo, lo+size)
+void tex_prefetch_stop(void);                          // MKW_TEX_PREFETCH: stop workers at shutdown
 void tex_rt_recycle_defer(Tex *e);
 // The storage hash the ASTC alpha check (MKW_ALPHA_CACHE) just took on this thread, handed to the first upload's
 // MKW_ARM_DEFER hash of the same bytes (one XXH3 pass a new texture less): tex_hash_note stores it, tex_hash_take
 // returns it once when (p, n) match and hashes otherwise. (vk_tex_image.c)
 void tex_hash_note(const void *p, uint64_t n, uint64_t h);
 uint64_t tex_hash_take(const void *p, uint64_t n);
-void upload_first(Tex *e);   // MKW_PRECHECK_MAKE: a new entry's first upload, on a decode pool thread
+void upload_first(Tex *e);   // MKW_TEX_PREFETCH / fallback: a new entry's first upload, on a worker thread
+// MKW_PRECHECK_MAKE batched staging & recording (vk_tex_upload.c, vk_tex_slots.c): Phase 1 stages many new textures
+// in parallel on astc_mt workers into shared 16 MiB staging arena buffers (no per-texture vmaCreateBuffer and no
+// cmd_lock); Phase 2 records all init_image + ASTC/copy commands on the single replay thread inside vk_astc_batch.
+// In ko-sw10 (02/12/2026), per-texture vmaCreateBuffer + 8-thread cmd_lock contention was 92% of 32-46 ms bursts
+// (212 tex: hash 12.9 + create 10.5 + copy 7.8 vs stg 224.5 + rec 106.1 ms thread-sum).
+enum { MAKE_ARENA_MAX = 24 };
+#define MAKE_ARENA_CHUNK (4ull << 20)
+typedef struct {
+    PlatMutex lock;
+    VkBuffer buf[MAKE_ARENA_MAX];
+    VmaAllocation alloc[MAKE_ARENA_MAX];
+    uint8_t *map[MAKE_ARENA_MAX];
+    VkDeviceSize used[MAKE_ARENA_MAX];
+    int n;
+} MakeArena;
+typedef struct {
+    VkBuffer sb;
+    VmaAllocation salloc;   // non-NULL only when dedicated fallback (not owned by MakeArena)
+    VkDeviceSize total;
+    VkBufferImageCopy *rg;
+    VkAstcRegion *ar;
+    VkBlDeswRegion *br;
+    uint32_t nd, nc, bi;
+    uint8_t agpu, ok;
+} MakeStaged;
+void make_arena_flush(MakeArena *a);
+void make_arena_finish(MakeArena *a, int any_recorded);
+int upload_stage_make(Tex *e, MakeArena *arena, MakeStaged *st);
+void upload_record_make(Tex *e, MakeStaged *st);
+void upload_free_staged(MakeStaged *st);
 // MKW_PRECHECK_MAKE (vk_tex_slots.c): set on a thread that makes and uploads entries no one else sees yet, without
 // tex_lock: create_tex gives up instead of freeing memory (released and idle entries are tex_lock's), upload stages
 // without the upload lock and sets tex_pf_failed when it cannot (from upstream b2aa929c's prefetch thread, #899, MIT)

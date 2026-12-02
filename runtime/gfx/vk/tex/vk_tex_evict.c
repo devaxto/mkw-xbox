@@ -119,7 +119,9 @@ static int gov_evictable(const Tex *e, uint32_t idle) {
            (uint32_t)(submit_epoch - e->seen) > idle;
 }
 
-uint64_t vk_texture_trim_gov(uint64_t bytes) {
+uint64_t vk_texture_trim_gov(uint64_t bytes) { return vk_texture_trim_gov_idle(bytes, 0); }
+
+uint64_t vk_texture_trim_gov_idle(uint64_t bytes, uint32_t max_idle) {
     VkCtx *c = vk_ctx();
     if (!c || !bytes) return 0;
     static int32_t idle_v = -1;
@@ -128,6 +130,7 @@ uint64_t vk_texture_trim_gov(uint64_t bytes) {
         idle_v = s && *s && atoi(s) > 0 ? atoi(s) : GOV_EVICT_IDLE;
     }
     uint32_t idle = (uint32_t)idle_v;
+    if (max_idle && max_idle < idle) idle = max_idle;
     if (!plat_rmutex_trylock(&tex_lock)) return 0;
     TL_TOOK();
     uint32_t cap = by_key.n + 1, n = 0;
@@ -160,13 +163,22 @@ uint64_t vk_texture_trim_gov(uint64_t bytes) {
 
 uint64_t vk_texture_trim_released(uint64_t keep_bytes) {
     VkCtx *c = vk_ctx();
-    if (!c || !plat_rmutex_trylock(&tex_lock)) return 0;
-    TL_TOOK();
-    uint64_t before = released_bytes;
-    for (Tex *r; released_bytes > keep_bytes && (r = rel_oldest_droppable());)
-        destroy_idle(r);
-    uint64_t freed = before > released_bytes ? before - released_bytes : 0;
-    unlock();
+    if (!c) return 0;
+    // Release tex_lock every GOV_EVICT_BATCH entries (matching vk_texture_trim_gov): holding tex_lock across an
+    // entire released-list drain stalled replay chunk workers for 23-102 ms (ko-sw13 f19064/f31445/f32476).
+    uint64_t freed = 0;
+    for (;;) {
+        if (!plat_rmutex_trylock(&tex_lock)) break;
+        TL_TOOK();
+        uint64_t before = released_bytes;
+        int n = 0;
+        for (Tex *r; n < GOV_EVICT_BATCH && released_bytes > keep_bytes && (r = rel_oldest_droppable()); n++)
+            destroy_idle(r);
+        if (before > released_bytes) freed += before - released_bytes;
+        int more = n == GOV_EVICT_BATCH && released_bytes > keep_bytes;
+        unlock();
+        if (!more) break;
+    }
     return freed;
 }
 

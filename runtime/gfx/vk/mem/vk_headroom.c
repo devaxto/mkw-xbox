@@ -117,7 +117,10 @@ static void headroom_main(void *arg) {
     uint64_t gov_last = 0;
     int gov_limit = rt_knob("GOV_RATE_LIMIT", "1");
     for (;;) {
-        if (watch) plat_event_wait_ns(&H.ev, (uint64_t)HR_PERIOD_MS * 1000000u);
+        // When largest free direct memory drops below 128 MiB, tick every 200 ms (still 14 ms/tick packing budget) so
+        // texfree_pack keeps pace with Knockout Tour Leg 3-4 guest growth without raising per-tick pause time.
+        uint64_t period_ms = plat_mem_dmem_avail() < (128ull << 20) ? 200u : HR_PERIOD_MS;
+        if (watch) plat_event_wait_ns(&H.ev, period_ms * 1000000u);
         else plat_event_wait(&H.ev);
         watch |= (uint64_t)plat_xchg64(&H.types, 0);
         plat_mutex_lock(&H.lock);
@@ -146,7 +149,8 @@ static void headroom_main(void *arg) {
             plat_heap_trim();
         }
 #endif
-        if (RT_KNOB_ON(gov_limit) && gov_last && now - gov_last < GOV_MIN_MS * 1000000ull) continue;
+        uint64_t min_ms = plat_mem_dmem_avail() < (128ull << 20) ? 150u : GOV_MIN_MS;
+        if (RT_KNOB_ON(gov_limit) && gov_last && now - gov_last < min_ms * 1000000ull) continue;
         gov_last = now;
         vk_mem_governor(0);
     }

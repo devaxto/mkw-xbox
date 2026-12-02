@@ -97,9 +97,9 @@ static int outside_vram(VkCtx *c, uint32_t type) {
 #define RP_EVERY_MS 20000
 #define RP_IDLE 64
 
-static int drop_textures(VkCtx *c, uint32_t min_age, uint64_t *bytes) {
+static int drop_textures(VkCtx *c, int drain_rel, uint32_t min_age, uint64_t *bytes) {
     int out = 0;
-    for (Tex *r; min_age <= 1 && (r = rel_oldest());) {   // released entries kept for reuse: the first pass takes
+    for (Tex *r; drain_rel && (r = rel_oldest());) {   // released entries kept for reuse: the first pass takes
         VmaAllocationInfo vi = {0};                         // them all (rel_oldest: not one a caller has pinned)
         if (r->alloc) vmaGetAllocationInfo(c->vma, r->alloc, &vi);
         *bytes += vi.size, out++;
@@ -146,9 +146,18 @@ static void tex_race_purge(void) {
     if (!c || !c->vma) return;
     Heaps before = device_local(c);
     uint64_t bytes = 0;
-    int all = first, out = drop_textures(c, all ? 1 : RP_IDLE, &bytes);
+    // On PS5 VMA uses 16 MiB blocks (no 256 MiB tex_pool blocks), so RP_IDLE (64 submits) already frees every finished-
+    // course texture and empties its 16 MiB blocks without purging live podium/menu textures, which forced a 325 ms
+    // re-unpack + re-upload storm on the next frame (ko-sw3-cr f40489 / L34245).
+#ifdef MKW_PS5_NATIVE
+    int all = 0;
+#else
+    int all = first;
+#endif
+    int out = drop_textures(c, first, all ? 1 : RP_IDLE, &bytes);
+    int was_first = first;
     first = 0;
-    if (all) {
+    if (was_first) {
         bytes += vk_texture_rt_recycle_drain();
         vk_headroom_drop();
     }

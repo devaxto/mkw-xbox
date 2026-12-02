@@ -17,6 +17,7 @@
 #include "platform/platform.h"
 
 // ---------------------------------------------------------------- descriptor slots
+static void pf_enqueue(const tex_t *t);   // MKW_TEX_PREFETCH (below; caller holds tex_lock)
 void vk_texture_register(int id, const tex_t *t, const view_t *v) {
     if (id < 0 || id >= (1 << 20)) rt_fatal("vk: texture slot %d out of range", id);
     lock();
@@ -47,6 +48,7 @@ void vk_texture_register(int id, const tex_t *t, const view_t *v) {
     s->has_view = v != NULL;
     if (v) s->v = *v;
     else memset(&s->v, 0, sizeof s->v);
+    pf_enqueue(t);
     unlock();
 }
 
@@ -191,6 +193,82 @@ static void late_note(int id, const TexSlot *s) {
 
 static const VkTexImage *by_id(int id, view_t *view, int *has_view, int sampled);
 
+// Per-frame budget for creating/decoding new mirrored ASTC textures (MKW_ASTC_FRAME_TEXELS, millions of L0 texels;
+// default 0 unlimited, 8 in PS5 profile). Large textures (>256 or multi-layer) share ASTC_BUD_MAX_COUNT + texel cap;
+// small <=256x256 single-layer ASTC textures get their own ASTC_BUD_SMALL_MAX cap so post-purge/zone-entry bursts of
+// 245-707 small textures do not stall precheck_make for 20-62 ms + 217-unit unpack storms (ko-sw21 f41265/f81814).
+// Protected by tex_lock (held by both precheck_make and by_id).
+#define ASTC_BUD_MAX_COUNT 16u
+#define ASTC_BUD_SMALL_MAX 32u
+static int64_t astc_bud_max_tx = -1;
+static uint64_t astc_bud_frame, astc_bud_tx;
+static uint32_t astc_bud_cnt, astc_bud_scnt, astc_bud_def;
+
+static uint64_t astc_budget_limit(void) {
+    if (astc_bud_max_tx < 0) {
+        const char *e = cfg_get("MKW_ASTC_FRAME_TEXELS");
+        long m = e && *e ? atol(e) : 0;
+        astc_bud_max_tx = m > 0 ? (int64_t)m * 1000000ll : 0;
+        if (astc_bud_max_tx > 0)
+            rt_log("vk: ASTC frame decode budget %lld M texels / %u large + %u small per frame (MKW_ASTC_FRAME_TEXELS)",
+                   (long long)(astc_bud_max_tx / 1000000ll), ASTC_BUD_MAX_COUNT, ASTC_BUD_SMALL_MAX);
+    }
+    return (uint64_t)astc_bud_max_tx;
+}
+
+static void astc_budget_sync_frame(void) {
+    uint64_t f = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+    if (f != astc_bud_frame) {
+        if ((rt_trace & RT_TRACE_PERF) && astc_bud_def) {
+            static uint32_t logged;
+            if (logged++ < 64)
+                rt_log("perf: astc_budget frame %llu: made %u large (%.1f M texels) + %u small, deferred %u lookups",
+                       (unsigned long long)astc_bud_frame, astc_bud_cnt, astc_bud_tx / 1e6, astc_bud_scnt, astc_bud_def);
+        }
+        astc_bud_frame = f;
+        astc_bud_tx = 0;
+        astc_bud_cnt = 0;
+        astc_bud_scnt = 0;
+        astc_bud_def = 0;
+    }
+}
+
+// L0 texels counted against the ASTC per-frame budget, or 0 if this texture is never throttled (non-ASTC, native ASTC,
+// render target / GPU-owned / sparse). Sets *is_small=1 for <=256x256 single-layer ASTC textures (own count cap).
+static uint64_t astc_budget_texels(const tex_t *t, int *is_small) {
+    *is_small = 0;
+    if (!astc_budget_limit() || !t || !t->mem) return 0;
+    const nvn_texdesc *d = &t->d;
+    if (d->target == NVN_TEXTURE_TARGET_BUFFER || (d->flags & NVN_TEXTURE_FLAGS_SPARSE) || d->samples > 1 ||
+        nvn_tex_is_linear(d) || !t->L.size || nvn_gpu_only((uintptr_t)t->mem) || !tex_mirrored(t))
+        return 0;
+    TexVkFormat fi;
+    if (!tex_vk_format(d->format, &fi) || !fi.astc_bw) return 0;
+    uint32_t layers = d->target == NVN_TEXTURE_TARGET_CUBEMAP ? 6u : (d->depth > 1 ? d->depth : 1u);
+    if (d->width <= 256 && d->height <= 256 && layers <= 1) *is_small = 1;
+    uint64_t tx = (uint64_t)d->width * (uint64_t)d->height * (uint64_t)layers;
+    return tx ? tx : 1;
+}
+
+static int astc_budget_try(uint64_t tx, int is_small, uint32_t *cnt, uint32_t *scnt, uint64_t *used) {
+    uint64_t lim = astc_budget_limit();
+    if (!lim || !tx) return 1;
+    if (is_small) {
+        if (*scnt < ASTC_BUD_SMALL_MAX) {
+            (*scnt)++;
+            return 1;
+        }
+        return 0;
+    }
+    // Always allow at least 1 large ASTC texture per frame so a single huge array (> lim) never starves.
+    if (*cnt == 0 || (*cnt < ASTC_BUD_MAX_COUNT && *used + tx <= lim)) {
+        (*cnt)++;
+        *used += tx;
+        return 1;
+    }
+    return 0;
+}
+
 // MKW_TRACE=perf: slots resolved again under tex_lock, and of them those that made a new entry (entry_of), read and
 // reset by vk_texture_resolve_stats (vk_exec_par.c precheck's slow-pass line)
 static uint64_t rs_n, rs_ns, rs_new, rs_new_ns;
@@ -210,6 +288,23 @@ static const VkTexImage *by_id(int id, view_t *view, int *has_view, int sampled)
     if (vk_tex_reg_limit && (int32_t)((uint32_t)(sinfo[id] >> 16) - vk_tex_reg_limit) > 0) late_note(id, s);
     uint32_t g = agen[sinfo[id] & 0xffff];
     if (!s->ce || s->cgen != g) {   // resolved again: an entry at its address was created, dropped or released, or the
+        if (sampled && astc_budget_limit()) {
+            int bsmall = 0;
+            uint64_t btx = astc_budget_texels(&s->t, &bsmall);
+            if (btx) {
+                TexKey bk;
+                make_key(&s->t, &bk);
+                if (!nvn_hm_get(&by_key, &bk) && !nvn_hm_get(&by_addr, &bk.addr)) {
+                    astc_budget_sync_frame();
+                    if (!astc_budget_try(btx, bsmall, &astc_bud_cnt, &astc_bud_scnt, &astc_bud_tx)) {
+                        astc_bud_def++;
+                        if (view) *view = s->v;
+                        if (has_view) *has_view = s->has_view;
+                        return NULL;   // zero stand-in this frame; precheck_make/by_id creates it on a following frame
+                    }
+                }
+            }
+        }
         view_t v;                   // slot registered (s->ce cleared); an empty result is not kept: image creation may
         int hv;                     // succeed later
         uint64_t r0 = (rt_trace & RT_TRACE_PERF) ? kern_now_ns() : 0, nb = r0 ? n_entries_made : 0;
@@ -354,30 +449,48 @@ int vk_texture_precheck_par(const uint32_t *ids, int n, uint32_t ep) {
 _Thread_local int tex_pf_thread, tex_pf_failed;
 #define MAKE_MAX (32ull << 20)
 #define MAKE_MIN 4   // fewer: the pool's wake-up costs more than it saves
-typedef struct { tex_t t; TexKey k; Tex *e; uint64_t h; uint32_t g0; } MakeItem;
+typedef struct { tex_t t; TexKey k; Tex *e; uint64_t h; uint32_t g0; MakeStaged st; } MakeItem;
+typedef struct { MakeItem *it; MakeArena *arena; } MakeCtx;
 static MakeItem *mk_items;
 static uint32_t mk_cap;
 
+static volatile uint64_t mk_ns_hash, mk_ns_create, mk_ns_up;
+
 static void make_range(void *arg, uint32_t i0, uint32_t i1) {
-    MakeItem *it = arg;
-    int prev = tex_pf_thread;
+    MakeCtx *ctx = arg;
+    MakeItem *it = ctx->it;
+    int prev = tex_pf_thread, perf = (rt_trace & RT_TRACE_PERF) != 0;
     tex_pf_thread = 1;
+    uint64_t lh = 0, lc = 0, lu = 0;
     for (uint32_t i = i0; i < i1; i++) {
         MakeItem *m = &it[i];
         tex_pf_failed = 0;
         m->g0 = vk_mem_gen_peek();
+        uint64_t t0 = perf ? plat_now_ns() : 0;
         m->h = vk_texpre_hash(m->t.mem, m->t.L.size);   // before the upload reads it (tex_made_publish)
-        Tex *e = create_tex(&m->t, &m->k, 0);
+        tex_hash_note(m->t.mem, m->t.L.size, m->h);     // astc_alpha_one reuses it instead of hashing a second time
+        uint64_t t1 = perf ? plat_now_ns() : 0;
+        Tex *e = create_tex(&m->t, &m->k, 1);           // init_image recorded in Phase 2 inside vk_astc_batch
+        uint64_t t2 = perf ? plat_now_ns() : 0;
+        if (perf) lh += t1 - t0, lc += t2 - t1;
         if (!e) continue;
         e->t = m->t;
-        if (e->pub.mirrored && !e->pub.gpu_owned) upload_first(e);
-        if (tex_pf_failed || !e->uploaded) {   // nothing names it but the upload batch: it goes once that is done
+        e->init_deferred = 1;
+        int ok = e->pub.mirrored && !e->pub.gpu_owned ? upload_stage_make(e, ctx->arena, &m->st) : 0;
+        if (perf) lu += plat_now_ns() - t2;
+        if (!ok || tex_pf_failed) {
+            upload_free_staged(&m->st);
             vk_defer_image(e->pub.image, e->alloc);
             free(e->gpu_base);
             free(e);
             continue;
         }
         m->e = e;
+    }
+    if (perf) {
+        __atomic_add_fetch(&mk_ns_hash, lh, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&mk_ns_create, lc, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&mk_ns_up, lu, __ATOMIC_RELAXED);
     }
     tex_pf_thread = prev;
 }
@@ -393,6 +506,10 @@ static int make_wanted(const tex_t *t) {
 int vk_texture_precheck_make(const uint32_t *ids, int n, uint32_t ep, uint64_t *ns) {
     *ns = 0;
     if (n < MAKE_MIN || vk_astc_mode() == VK_ASTC_CHECK || vk_texpre_on()) return 0;
+    int bud_on = astc_budget_limit() != 0;
+    if (bud_on) astc_budget_sync_frame();
+    uint32_t tmp_cnt = astc_bud_cnt, tmp_scnt = astc_bud_scnt, def_here = 0;
+    uint64_t tmp_tx = astc_bud_tx;
     uint32_t m = 0;
     for (int i = 0; i < n; i++) {
         int id = (int)ids[i];
@@ -406,6 +523,14 @@ int vk_texture_precheck_make(const uint32_t *ids, int n, uint32_t ep, uint64_t *
         uint32_t j = 0;
         while (j < m && memcmp(&mk_items[j].k, &k, sizeof k)) j++;
         if (j < m) continue;   // (another slot of the same texture)
+        if (bud_on) {
+            int bsmall = 0;
+            uint64_t btx = astc_budget_texels(&s->t, &bsmall);
+            if (btx && !astc_budget_try(btx, bsmall, &tmp_cnt, &tmp_scnt, &tmp_tx)) {
+                def_here++;
+                continue;
+            }
+        }
         if (m == mk_cap) {
             uint32_t c = mk_cap ? mk_cap * 2 : 256;
             MakeItem *p = realloc(mk_items, sizeof *p * c);
@@ -415,11 +540,56 @@ int vk_texture_precheck_make(const uint32_t *ids, int n, uint32_t ep, uint64_t *
         mk_items[m++] = (MakeItem){.t = s->t, .k = k};
     }
     if (m < MAKE_MIN) return 0;
+    if (bud_on) astc_bud_cnt = tmp_cnt, astc_bud_scnt = tmp_scnt, astc_bud_tx = tmp_tx, astc_bud_def += def_here;
+    int perf = (rt_trace & RT_TRACE_PERF) != 0;
+    if (perf) {
+        __atomic_store_n(&mk_ns_hash, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&mk_ns_create, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&mk_ns_up, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&mk_pf_stg_ns, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&mk_pf_copy_ns, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&mk_pf_rec_ns, 0, __ATOMIC_RELAXED);
+    }
+    MakeArena arena = {.lock = PLAT_MUTEX_INIT};
+    MakeCtx mctx = {.it = mk_items, .arena = &arena};
     uint64_t t0 = plat_now_ns();
     unlock();
-    int ran = astc_mt_for(make_range, mk_items, m, 1);   // (the pool busy: the serial checks make them)
+    int ran = astc_mt_for(make_range, &mctx, m, 1);   // (the pool busy: the serial checks make them)
+    uint64_t t1 = plat_now_ns();
+    int arena_n = arena.n, any_rec = 0;
+    if (ran) {
+        make_arena_flush(&arena);
+        vk_astc_batch_begin();
+        for (uint32_t i = 0; i < m; i++) {
+            Tex *e = mk_items[i].e;
+            if (!e) continue;
+            upload_record_make(e, &mk_items[i].st);
+            if (!e->uploaded) {
+                vk_defer_image(e->pub.image, e->alloc);
+                free(e->gpu_base);
+                free(e);
+                mk_items[i].e = NULL;
+            } else {
+                any_rec = 1;
+            }
+        }
+        vk_astc_batch_end();
+        make_arena_finish(&arena, any_rec);
+    }
+    uint64_t t2 = plat_now_ns();
     lock();
     *ns = plat_now_ns() - t0;
+    if (perf && ran && *ns >= 5000000ull) {
+        static volatile int32_t mk_logged;
+        if (__atomic_add_fetch(&mk_logged, 1, __ATOMIC_RELAXED) <= 128)
+            rt_log("perf: precheck_make %u tex in %.1f ms wall (p1 %.1f [sum: hash %.1f create %.1f stg %.1f copy %.1f] + p2_rec %.1f, %d arena bufs)",
+                   m, *ns / 1e6, (t1 - t0) / 1e6,
+                   __atomic_load_n(&mk_ns_hash, __ATOMIC_RELAXED) / 1e6,
+                   __atomic_load_n(&mk_ns_create, __ATOMIC_RELAXED) / 1e6,
+                   __atomic_load_n(&mk_pf_stg_ns, __ATOMIC_RELAXED) / 1e6,
+                   __atomic_load_n(&mk_pf_copy_ns, __ATOMIC_RELAXED) / 1e6,
+                   (t2 - t1) / 1e6, arena_n);
+    }
     if (!ran) return 0;
     int made = 0;
     for (uint32_t i = 0; i < m; i++) {
@@ -442,6 +612,266 @@ int vk_texture_precheck_make(const uint32_t *ids, int n, uint32_t ep, uint64_t *
     }
     return made;
 }
+
+// MKW_TEX_PREFETCH (default 0, 1 in the PS5 profile; "ab"; from upstream b2aa929c's prefetch thread, #899, MIT):
+// mirrored textures registered in a descriptor pool are created and uploaded on PF_THREADS background workers ahead of
+// their first draw, off tex_lock and with tex_pf_thread = 1. In ko-sw5 (02/12/2026) the only 4 >50 ms frames in 16,000
+// frames of Legs 1-2 were synchronous PRECHECK_MAKE bursts (94-344 new textures, 21.5-49.7 ms) when entering a new zone.
+// Workers check plat_mem_backed_bytes >= L.size before reading storage so they never read-fault unwritten guest pages or
+// unpack cold packed units, pause during active replay precheck/chunks (vk_precheck_busy) or low direct memory, and
+// publish via tex_made_publish (deferred write-watch arm + storage hash verification).
+// Gate on race_scene_on() and PF_LIVE_CAP: at boot/menus the game registers ~14,800 unused archive/UI textures
+// (ko-sw6 frame 150-300: 12,594-14,858 live textures, permanently growing c_heap +494 MiB from 992 -> 1,486 MiB);
+// during racing, only upcoming zone textures are registered and live count stays ~1,600-2,200.
+enum { PF_THREADS = 2, PF_RING = 4096, PF_LIVE_CAP = 2800 };
+#define PF_MAX_BYTES (16ull << 20)
+#define PF_DMEM_TOTAL_FLOOR (256ull << 20)
+#define PF_DMEM_LARGEST_FLOOR (16ull << 20)
+static volatile int pf_seen_race;
+typedef struct { tex_t t; TexKey k; } PfJob;
+typedef struct { uint64_t lo, hi; int busy; volatile int cancelled; } PfActive;
+static struct {
+    PlatMutex lock;
+    PlatCond work_cv, drain_cv;
+    PlatThread *thr[PF_THREADS];
+    PfJob ring[PF_RING];
+    PfActive active[PF_THREADS];
+    uint32_t head, tail;
+    int knob, started, stop;
+    uint64_t n_enq, n_drop, n_done, n_skip_unbacked, n_skip_dup, n_fail;
+} PF = {.knob = -1};
+
+static int pf_overlaps(uint64_t a0, uint64_t a1, uint64_t b0, uint64_t b1) { return a0 < b1 && b0 < a1; }
+
+static void pf_worker(void *arg) {
+    int id = (int)(intptr_t)arg;
+    plat_thread_background();
+    plat_thread_priority(PLAT_PRIO_BELOW_NORMAL);
+    uint64_t dmem_ok_ms = 0, dmem_cached = UINT64_MAX, log_at = 0;
+    for (;;) {
+        PfJob j;
+        plat_mutex_lock(&PF.lock);
+        while (PF.head == PF.tail && !PF.stop) plat_cond_wait_ms(&PF.work_cv, &PF.lock, 100);
+        if (PF.stop) {
+            plat_mutex_unlock(&PF.lock);
+            break;
+        }
+        // Yield while replay precheck/chunks run so workers never contend on VMA, cmd_lock, or L3 on the frame's
+        // critical path; checked before marking active so tex_prefetch_drain never waits on vk_precheck_busy.
+        if (__atomic_load_n(&vk_precheck_busy, __ATOMIC_ACQUIRE)) {
+            plat_mutex_unlock(&PF.lock);
+            plat_sleep_ns(500000);
+            continue;
+        }
+        uint64_t now_ms = plat_now_ms();
+        if (now_ms - dmem_ok_ms >= 200) {
+            plat_mutex_unlock(&PF.lock);
+            uint64_t largest = plat_mem_dmem_avail();
+            uint64_t total = plat_mem_dmem_free_total();
+            if (total == UINT64_MAX) total = largest;
+            dmem_cached = (total >= PF_DMEM_TOTAL_FLOOR && largest >= PF_DMEM_LARGEST_FLOOR) ? 1 : 0;
+            dmem_ok_ms = now_ms;
+            if (!dmem_cached) {
+                plat_sleep_ns(50000000);
+                continue;
+            }
+            plat_mutex_lock(&PF.lock);
+            if (PF.stop || PF.head == PF.tail) {
+                plat_mutex_unlock(&PF.lock);
+                continue;
+            }
+        } else if (!dmem_cached) {
+            plat_mutex_unlock(&PF.lock);
+            plat_sleep_ns(50000000);
+            continue;
+        }
+        j = PF.ring[PF.head++ % PF_RING];
+        if (!j.t.mem || (!race_scene_on() && !__atomic_load_n(&pf_seen_race, __ATOMIC_RELAXED))) {
+            plat_mutex_unlock(&PF.lock);
+            continue;
+        }
+        PF.active[id] = (PfActive){j.k.addr, j.k.addr + j.t.L.size, 1, 0};
+        plat_mutex_unlock(&PF.lock);
+
+        // Only prefetch textures whose guest storage is already resident (avoids read-faulting unwritten slots or
+        // unpacking cold packed memory).
+        int skip = 0;
+        if (plat_mem_backed_bytes(j.k.addr, j.t.L.size) < j.t.L.size) {
+            __atomic_add_fetch(&PF.n_skip_unbacked, 1, __ATOMIC_RELAXED);
+            skip = 1;
+        }
+        if (!skip) {
+            lock();
+            if (nvn_hm_get(&by_key, &j.k) || nvn_hm_get(&by_addr, &j.k.addr)) {
+                __atomic_add_fetch(&PF.n_skip_dup, 1, __ATOMIC_RELAXED);
+                skip = 1;
+            }
+            unlock();
+        }
+        if (!skip && !__atomic_load_n(&PF.active[id].cancelled, __ATOMIC_ACQUIRE)) {
+            int prev = tex_pf_thread;
+            tex_pf_thread = 1;
+            tex_pf_failed = 0;
+            uint32_t g0 = vk_mem_gen_peek();
+            uint64_t h = 0;
+            Tex *e = NULL;
+            if (vk_texpre_hash_guarded(j.t.mem, j.t.L.size, &h) &&
+                !__atomic_load_n(&PF.active[id].cancelled, __ATOMIC_ACQUIRE)) {
+                tex_hash_note(j.t.mem, j.t.L.size, h);
+                e = create_tex(&j.t, &j.k, 1);
+                if (e) {
+                    e->t = j.t;
+                    e->init_deferred = 1;
+                    if (e->pub.mirrored && !e->pub.gpu_owned) upload_first(e);
+                    if (tex_pf_failed || !e->uploaded) {
+                        vk_defer_image(e->pub.image, e->alloc);
+                        free(e->gpu_base);
+                        free(e);
+                        e = NULL;
+                        __atomic_add_fetch(&PF.n_fail, 1, __ATOMIC_RELAXED);
+                    }
+                } else {
+                    __atomic_add_fetch(&PF.n_fail, 1, __ATOMIC_RELAXED);
+                }
+            }
+            tex_pf_thread = prev;
+            if (e) {
+                int published = 0;
+                lock();
+                if (__atomic_load_n(&PF.active[id].cancelled, __ATOMIC_ACQUIRE) ||
+                    nvn_hm_get(&by_key, &j.k) || nvn_hm_get(&by_addr, &j.k.addr)) {
+                    vk_defer_image(e->pub.image, e->alloc);
+                    free(e->gpu_base);
+                    free(e);
+                } else {
+                    e->next_at = NULL;
+                    e->checked = 0;   // first draw verifies freshness via arm_same or write-watch
+                    e->seen = submit_epoch;
+                    nvn_hm_put(&by_addr, &j.k.addr, e);
+                    nvn_hm_put(&by_key, &j.k, e);
+                    tex_gen_bump(j.k.addr);
+                    tex_made_publish(e, g0, h);
+                    __atomic_add_fetch(&PF.n_done, 1, __ATOMIC_RELAXED);
+                    published = 1;
+                }
+                unlock();
+                if (published && !__atomic_load_n(&vk_precheck_busy, __ATOMIC_ACQUIRE))
+                    vk_upload_flush_over(8ull << 20);
+            }
+        }
+
+        plat_mutex_lock(&PF.lock);
+        PF.active[id].busy = 0;
+        plat_cond_broadcast(&PF.drain_cv);
+        plat_mutex_unlock(&PF.lock);
+
+        if (id == 0 && (rt_trace & RT_TRACE_PERF)) {
+            uint64_t f = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) / 600;
+            if (f != log_at) {
+                log_at = f;
+                rt_log("perf: frame %llu: texture prefetch (MKW_TEX_PREFETCH): enqueued %llu (dropped %llu), made %llu, "
+                       "skipped unbacked %llu dup %llu, failed %llu",
+                       (unsigned long long)f * 600,
+                       (unsigned long long)__atomic_exchange_n(&PF.n_enq, 0, __ATOMIC_RELAXED),
+                       (unsigned long long)__atomic_exchange_n(&PF.n_drop, 0, __ATOMIC_RELAXED),
+                       (unsigned long long)__atomic_exchange_n(&PF.n_done, 0, __ATOMIC_RELAXED),
+                       (unsigned long long)__atomic_exchange_n(&PF.n_skip_unbacked, 0, __ATOMIC_RELAXED),
+                       (unsigned long long)__atomic_exchange_n(&PF.n_skip_dup, 0, __ATOMIC_RELAXED),
+                       (unsigned long long)__atomic_exchange_n(&PF.n_fail, 0, __ATOMIC_RELAXED));
+            }
+        }
+    }
+}
+
+static int pf_on(void) {   // tex_lock held
+    if (PF.knob < 0) {
+        PF.knob = rt_knob("TEX_PREFETCH", "0");
+        if (PF.knob) {
+            plat_mutex_init(&PF.lock);
+            plat_cond_init(&PF.work_cv);
+            plat_cond_init(&PF.drain_cv);
+            PF.stop = 0;
+            PF.head = PF.tail = 0;
+            int ok = 1;
+            for (int i = 0; i < PF_THREADS; i++) {
+                PF.active[i] = (PfActive){0};
+                PF.thr[i] = plat_thread_new(pf_worker, (void *)(intptr_t)i, "vk tex prefetch");
+                if (!PF.thr[i]) ok = 0;
+            }
+            if (ok) {
+                __atomic_store_n(&PF.started, 1, __ATOMIC_RELEASE);
+                rt_log("vk: background texture prefetch on %d threads (MKW_TEX_PREFETCH%s)", PF_THREADS,
+                       PF.knob == 2 ? ", in the B blocks" : "");
+            } else {
+                PF.stop = 1;
+                plat_cond_broadcast(&PF.work_cv);
+                for (int i = 0; i < PF_THREADS; i++)
+                    if (PF.thr[i]) plat_thread_join(PF.thr[i]), PF.thr[i] = NULL;
+                PF.knob = 0;
+                rt_log("vk: MKW_TEX_PREFETCH: could not start worker threads");
+            }
+        }
+    }
+    return __atomic_load_n(&PF.started, __ATOMIC_ACQUIRE) && RT_KNOB_ON(PF.knob);
+}
+
+static void pf_enqueue(const tex_t *t) {   // tex_lock held
+    if (race_scene_on() && !__atomic_load_n(&pf_seen_race, __ATOMIC_RELAXED))
+        __atomic_store_n(&pf_seen_race, 1, __ATOMIC_RELAXED);
+    int active = race_scene_on() || __atomic_load_n(&pf_seen_race, __ATOMIC_RELAXED);
+    if (!t || !active || by_key.n >= PF_LIVE_CAP || !vk_ctx() || vk_astc_mode() == VK_ASTC_CHECK ||
+        vk_texpre_on() || !pf_on())
+        return;
+    if (!make_wanted(t) || t->L.size > PF_MAX_BYTES) return;
+    TexKey k;
+    make_key(t, &k);
+    if (nvn_hm_get(&by_key, &k) || nvn_hm_get(&by_addr, &k.addr)) return;
+    plat_mutex_lock(&PF.lock);
+    if (PF.tail - PF.head < PF_RING) {
+        PF.ring[PF.tail++ % PF_RING] = (PfJob){*t, k};
+        __atomic_add_fetch(&PF.n_enq, 1, __ATOMIC_RELAXED);
+        plat_cond_signal(&PF.work_cv);
+    } else {
+        __atomic_add_fetch(&PF.n_drop, 1, __ATOMIC_RELAXED);
+    }
+    plat_mutex_unlock(&PF.lock);
+}
+
+void tex_prefetch_drain(uint64_t lo, uint64_t size) {
+    if (!__atomic_load_n(&PF.started, __ATOMIC_ACQUIRE) || !size) return;
+    uint64_t hi = lo + size;
+    plat_mutex_lock(&PF.lock);
+    for (uint32_t i = PF.head; i != PF.tail; i++) {
+        PfJob *j = &PF.ring[i % PF_RING];
+        if (j->t.mem && pf_overlaps(j->k.addr, j->k.addr + j->t.L.size, lo, hi)) j->t.mem = NULL;
+    }
+    for (;;) {
+        int wait = 0;
+        for (int w = 0; w < PF_THREADS; w++)
+            if (PF.active[w].busy && pf_overlaps(PF.active[w].lo, PF.active[w].hi, lo, hi)) {
+                __atomic_store_n(&PF.active[w].cancelled, 1, __ATOMIC_RELEASE);
+                wait = 1;
+            }
+        if (!wait) break;
+        plat_cond_wait(&PF.drain_cv, &PF.lock);
+    }
+    plat_mutex_unlock(&PF.lock);
+}
+
+void tex_prefetch_stop(void) {
+    if (!__atomic_load_n(&PF.started, __ATOMIC_ACQUIRE)) return;
+    plat_mutex_lock(&PF.lock);
+    PF.stop = 1;
+    PF.head = PF.tail = 0;
+    for (int w = 0; w < PF_THREADS; w++) __atomic_store_n(&PF.active[w].cancelled, 1, __ATOMIC_RELEASE);
+    plat_cond_broadcast(&PF.work_cv);
+    plat_mutex_unlock(&PF.lock);
+    for (int i = 0; i < PF_THREADS; i++)
+        if (PF.thr[i]) plat_thread_join(PF.thr[i]), PF.thr[i] = NULL;
+    __atomic_store_n(&PF.started, 0, __ATOMIC_RELEASE);
+    PF.knob = -1;
+}
+
 
 // vk_dump: the swizzle selectors of the descriptor registered in slot id; 0 when the slot is empty.
 int vk_texture_slot_swz(int id, uint8_t swz[4]) {

@@ -108,6 +108,9 @@ void ps5_mem_zero_pool_stats(uint64_t out[7]);
 // MKW_FILL_WINDOW: units' first contents written through one shared window, unmapped once per 32 (ps5_memory.c)
 int ps5_mem_fill_window(int on);
 int ps5_mem_dmem_zone(int on);         // MKW_DMEM_ZONE: small units from the top of direct memory down
+int ps5_mem_guest_slab(int on);        // MKW_GUEST_SLAB: 2 MiB top-down physical slabs for 64 KiB guest units
+void ps5_mem_guest_slab_trim(void);    // release cached empty guest slabs back to direct memory
+void ps5_mem_guest_slab_stats(uint64_t out[5]);   // active slabs, free units in partial, os allocs, os frees, fallbacks
 int ps5_mem_commit_run_mode(int on);   // MKW_COMMIT_RUN: ps5_mem_commit_run allowed
 bool ps5_mem_commit_run_on(void);
 uint64_t ps5_mem_fill_window_flushes(void);   // since the last call

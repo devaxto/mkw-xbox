@@ -81,6 +81,23 @@ int vk_texpre_on(void) {
 
 uint64_t vk_texpre_hash(const void *p, uint64_t n) { return XXH3_64bits(p, (size_t)n); }
 
+// Guarded streaming XXH3 (bit-exact with vk_texpre_hash): safe to run off tex_lock on a background worker even if the
+// guest concurrently unmaps the pool (plat_mem_copy_guarded catches SIGSEGV/SIGBUS on unmapped pages).
+int vk_texpre_hash_guarded(const void *p, uint64_t n, uint64_t *out) {
+    XXH3_state_t st;
+    XXH3_64bits_reset(&st);
+    uint8_t buf[16384];
+    const uint8_t *src = p;
+    while (n) {
+        size_t chunk = n > sizeof buf ? sizeof buf : (size_t)n;
+        if (!plat_mem_copy_guarded(buf, src, chunk)) return 0;
+        XXH3_64bits_update(&st, buf, chunk);
+        src += chunk, n -= chunk;
+    }
+    *out = XXH3_64bits_digest(&st);
+    return 1;
+}
+
 uint64_t vk_texpre_region_bytes(const VkTexpreRegion *r) {
     return (uint64_t)((r->w + 3) / 4) * ((r->h + 3) / 4) * 16 * r->slices;
 }

@@ -36,11 +36,12 @@
 
 #define WEAK __attribute__((weak))
 
-typedef struct { VkImage image; VkFormat format; int w, h, has_crop, crop[4]; uint64_t frame, at, queued, value; } PresentJob;
+typedef struct { VkImage image; VkFormat format; int w, h, has_crop, crop[4]; uint64_t frame, at, queued, value, addr, size; } PresentJob;
 
 static PlatMutex pl = PLAT_MUTEX_INIT;
 static PlatCond pcv = PLAT_COND_INIT;   // job queued, job taken, job submitted
 static PresentJob job;
+static uint64_t busy_addr, busy_size;   // pl: storage range of the job currently blitting
 static int pending, busy;
 static PlatThread *present_thread;   // kept, not detached: replay_core places it (MKW_SUBMIT_APART)
 
@@ -479,6 +480,7 @@ static void present_main(void *arg) {
         PresentJob j = job;
         pending = 0;
         busy = 1;
+        busy_addr = j.addr, busy_size = j.size;
         plat_cond_broadcast(&pcv);
         plat_mutex_unlock(&pl);
         if (flight_on) vk_thumbs_frame(j.frame);
@@ -575,6 +577,11 @@ static void present_main(void *arg) {
         last = t1;
         last_queued = j.queued;
         vk_pipeline_autosave();   // starts the autosave thread once
+#ifdef MKW_PS5_NATIVE
+        // Pre-acquire the next swapchain image while busy == 0 so PS5 FIFO's 6-16 ms vkAcquireNextImageKHR wait
+        // overlaps with replay_thread recording the next frame instead of stalling vk_present_drain (ko-sw16: 29% drain).
+        vk_present_preacquire();
+#endif
         plat_mutex_lock(&pl);
     }
     return;
@@ -584,6 +591,20 @@ void vk_present_drain(void) {
     uint64_t p0 = perf_begin();
     plat_mutex_lock(&pl);
     while (pending || busy) plat_cond_wait(&pcv, &pl);
+    plat_mutex_unlock(&pl);
+    perf_end(PERF_DRAIN, p0);
+}
+
+// Wait for the present thread only if its pending or in-flight blit overlaps [lo, lo + size): non-display pool
+// finalizes and texture releases (~30,000 / 30 s) no longer stall behind the present blit's queue lock.
+static void vk_present_drain_range(uint64_t lo, uint64_t size) {
+    if (!lo || !size) return;
+    uint64_t hi = lo + size;
+    uint64_t p0 = perf_begin();
+    plat_mutex_lock(&pl);
+    while ((pending && job.size && job.addr < hi && lo < job.addr + job.size) ||
+           (busy && busy_size && busy_addr < hi && lo < busy_addr + busy_size))
+        plat_cond_wait(&pcv, &pl);
     plat_mutex_unlock(&pl);
     perf_end(PERF_DRAIN, p0);
 }
@@ -653,7 +674,8 @@ static void present_image(const tex_t *t, const int crop[4], uint64_t at_ns, uin
                (unsigned long long)frame);
     vk_present_source_note(frame, t, img->image, (int)img->width, (int)img->height, crop);
     PresentJob j = {.image = img->image, .format = img->format, .w = (int)img->width, .h = (int)img->height, .frame = frame,
-                    .at = at_ns, .queued = queued, .value = value};
+                    .at = at_ns, .queued = queued, .value = value,
+                    .addr = t->mem ? (uintptr_t)t->mem : img->addr, .size = t->L.size ? t->L.size : 1};
     if (crop) {
         j.has_crop = 1;
         for (int i = 0; i < 4; i++) j.crop[i] = crop[i];
@@ -980,7 +1002,8 @@ static void replay_main(void *arg) {
                          (unsigned long long)it.value);
             free(it.h);
         } else if (it.kind == RI_RELEASE) {
-            vk_present_drain();
+            if (it.tex && it.tex->mem)
+                vk_present_drain_range((uintptr_t)it.tex->mem, it.tex->L.size ? it.tex->L.size : 1);
             vk_texture_release(it.tex);
             free((void *)it.tex);
         } else if (it.kind == RI_TEXREG) {
@@ -1154,18 +1177,21 @@ static void vk_be_present(const tex_t *t, const int crop[4], uint64_t at_ns) {
 WEAK void vk_program_release(const prog_t *p) { (void)p; }
 
 static int vk_be_pool_init(pool_t *p) { vk_sync_start(); return vk_pool_init(p); }
-// Only a pool whose GPU storage is guest memory drains the replay queue: the guest gets that storage back on return. The
-// others leave the index now and their storage goes once the GPU is done with what was submitted (vk_pool_fini); the game frees
-// a pool only after waiting for the GPU's last use of it. Draining cost ~24 ms per finalize while loading (live35).
+// By the NVN rule the game finalizes a pool only after waiting for the GPU's last use of it, so no queued replay
+// submission still names it (verified by n_gone_hits in vk_memory.c). Draining the replay queue on imported pools
+// stalled the game thread 15-50 ms (~1,500 ms / 30 s) behind unrelated zone-entry precheck_make bursts (ko-sw14).
+// MKW_POOL_FINI_DRAIN=1 restores the drain for diagnosis; vk_pool_fini still waits for the pool's own last_fence.
 static void vk_be_pool_fini(pool_t *p) {
+    static int drain_on = -1;
+    if (drain_on < 0) drain_on = rt_knob("POOL_FINI_DRAIN", "0");
     vk_sync_start();
-    if (vk_pool_needs_drain(p)) replay_drain(DR_POOL_FINI);
+    if (RT_KNOB_ON(drain_on) && vk_pool_needs_drain(p)) replay_drain(DR_POOL_FINI);
     else if (gfx_replay_async()) {
         plat_mutex_lock(&rl);
         dr_calls[DR_POOL_FINI]++, dr_tcalls[DR_POOL_FINI]++;
         plat_mutex_unlock(&rl);
     }
-    vk_present_drain();
+    if (p && p->mem && p->size) vk_present_drain_range((uintptr_t)p->mem, p->size);
     vk_pool_fini(p);
 }
 // MapVirtual changes the page table at the call, as NVN does on the CPU timeline; the game remaps pages only once the

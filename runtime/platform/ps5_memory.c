@@ -47,7 +47,7 @@ static int64_t dmem_hi_floor = -1;
 static int64_t dmem_hi_hint;
 // MKW_DMEM_ZONE (default 0, "ab"; ps5_mem_dmem_zone): off, every allocation takes the lowest free direct memory as
 // before.
-static volatile int dz_on;
+static volatile int dz_on, slab_on;
 int ps5_mem_dmem_zone(int on) {
     __atomic_store_n(&dz_on, on ? 1 : 0, __ATOMIC_RELEASE);
     if (!on) {
@@ -60,7 +60,7 @@ int ps5_mem_dmem_zone(int on) {
 static void dmem_high_note_free(int64_t phys) {
     int64_t total = sceKernelGetDirectMemorySize();
     int64_t step = (int64_t)DMEM_HIGH_STEP;
-    if (total < step * 2 || !__atomic_load_n(&dz_on, __ATOMIC_ACQUIRE)) return;
+    if (total < step * 2 || (!__atomic_load_n(&dz_on, __ATOMIC_ACQUIRE) && !__atomic_load_n(&slab_on, __ATOMIC_ACQUIRE))) return;
     int64_t target = (phys / step) * step;
     if (target > total - step) target = total - step;
     int64_t floor = __atomic_load_n(&dmem_hi_floor, __ATOMIC_RELAXED);
@@ -72,32 +72,399 @@ static void dmem_high_note_free(int64_t phys) {
 static int alloc_dmem_high(size_t bytes, size_t align, int64_t *phys) {
     int64_t total = sceKernelGetDirectMemorySize();
     int64_t step = (int64_t)DMEM_HIGH_STEP;
-    if (!__atomic_load_n(&dz_on, __ATOMIC_ACQUIRE) || total < step * 2)
+    if ((!__atomic_load_n(&dz_on, __ATOMIC_ACQUIRE) && !__atomic_load_n(&slab_on, __ATOMIC_ACQUIRE)) || total < step * 2)
         return sceKernelAllocateDirectMemory(0, total, bytes, align, PS5_KERNEL_DIRECT_TYPE_CPU, phys);
     int64_t need_step = (int64_t)bytes > step ? (int64_t)bytes : step;
     int64_t floor = __atomic_load_n(&dmem_hi_floor, __ATOMIC_RELAXED);
     if (floor < 0 || floor > total - need_step) floor = total - need_step;
     floor = (floor / (int64_t)PS5_MEM_UNIT) * (int64_t)PS5_MEM_UNIT;
-    // Fast path 1: try reusing a high hole freed above floor (1 syscall; cleared on miss so it never loops).
+    // Fast path 1: try reusing a high hole freed above floor (1 syscall; only clear hint on a single-unit miss so
+    // larger pack-slab or commit-run allocations do not discard upper holes that 64 KiB units can still refill).
     int64_t hint = __atomic_load_n(&dmem_hi_hint, __ATOMIC_RELAXED);
     if (hint > floor && hint <= total - (int64_t)bytes) {
         if (!sceKernelAllocateDirectMemory(hint, total, bytes, align, PS5_KERNEL_DIRECT_TYPE_CPU, phys)) return 0;
-        __atomic_compare_exchange_n(&dmem_hi_hint, &hint, 0, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+        if (bytes <= PS5_MEM_UNIT)
+            __atomic_compare_exchange_n(&dmem_hi_hint, &hint, 0, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
     }
-    // Fast path 2: allocate inside [floor, total); step floor down by need_step (doubling only across occupied gaps).
-    int64_t stride = need_step;
-    for (;;) {
-        int rc = sceKernelAllocateDirectMemory(floor, total, bytes, align, PS5_KERNEL_DIRECT_TYPE_CPU, phys);
-        if (!rc) {
+    // Fast path 2: allocate inside [floor, total).
+    if (!sceKernelAllocateDirectMemory(floor, total, bytes, align, PS5_KERNEL_DIRECT_TYPE_CPU, phys)) {
+        int64_t placed = (*phys / step) * step;
+        int64_t next_floor = placed < floor ? placed : floor;
+        __atomic_store_n(&dmem_hi_floor, next_floor, __ATOMIC_RELAXED);
+        return 0;
+    }
+    // Step down by need_step once (common case when the current 2 MiB band fills cleanly).
+    if (floor > 0) {
+        int64_t next = floor > need_step ? floor - need_step : 0;
+        if (!sceKernelAllocateDirectMemory(next, total, bytes, align, PS5_KERNEL_DIRECT_TYPE_CPU, phys)) {
             int64_t placed = (*phys / step) * step;
-            int64_t next_floor = placed < floor ? placed : floor;
+            int64_t next_floor = placed < next ? placed : next;
             __atomic_store_n(&dmem_hi_floor, next_floor, __ATOMIC_RELAXED);
             return 0;
         }
-        if (floor == 0) return rc;
-        floor = floor > stride ? floor - stride : 0;
-        if (stride < (64ll << 20)) stride *= 2;
+        // Occupied obstacle below floor: query the largest free area in [0, next) and place flush against its top
+        // instead of doubling stride to 64 MiB and splitting a free region in half (ko-sw2b, 02/12/2026).
+        int64_t ap = 0;
+        size_t asz = 0;
+        if (next > 0 && sceKernelAvailableDirectMemorySize(0, next, align, &ap, &asz) == 0 && asz >= bytes) {
+            int64_t top = ap + (int64_t)asz;
+            int64_t try_lo = top > ap + need_step ? top - need_step : ap;
+            try_lo = (try_lo / (int64_t)PS5_MEM_UNIT) * (int64_t)PS5_MEM_UNIT;
+            if (try_lo < ap) try_lo = ap;
+            if (!sceKernelAllocateDirectMemory(try_lo, top, bytes, align, PS5_KERNEL_DIRECT_TYPE_CPU, phys)) {
+                int64_t placed = (*phys / step) * step;
+                if (placed < floor) __atomic_store_n(&dmem_hi_floor, placed, __ATOMIC_RELAXED);
+                return 0;
+            }
+        }
     }
+    // Fallback: any free region in [0, total) so allocation never fails while free memory exists.
+    int rc = sceKernelAllocateDirectMemory(0, total, bytes, align, PS5_KERNEL_DIRECT_TYPE_CPU, phys);
+    if (!rc) {
+        int64_t placed = (*phys / step) * step;
+        if (placed < floor) __atomic_store_n(&dmem_hi_floor, placed, __ATOMIC_RELAXED);
+    }
+    return rc;
+}
+
+
+// ---- MKW_GUEST_SLAB (default 0, 1 in the PS5 profile; ps5_mem_guest_slab): 2 MiB aligned physical slabs for 64 KiB
+// guest units, allocated top-down from the upper end of 12 GiB direct memory so 64 KiB guest commits never land inside
+// freed 16 MiB VMA blocks or 64 MiB title-heap arenas at the bottom (ko-sw8, 02/12/2026: largest fell to 3-16 MiB while
+// 400-526 MiB remained free). Best-fit bucket lists (by_free[1..PS5_SLAB_UNITS]) fill the fullest partial slab first
+// so emptier slabs drain completely and return whole 2 MiB aligned blocks to direct memory. Zero malloc, spin-locked
+// (ps5_spin_lock, signal-safe for the SIGSEGV fault handler), with all OS alloc/release syscalls outside the lock.
+#ifndef PS5_SLAB_SHIFT
+// 2 MiB slabs (32 x 64 KiB units; host test overrides to 18 = 256 KiB): 512 KiB slabs churned 20x more OS allocs/frees
+// (ko-sw13: os +16297/-5690) and shattered largest free direct memory to 2-10 MiB; 2 MiB slabs keep largest >= 48-178
+// MiB (ko-sw12), while declining multi-unit COMMIT_RUN when partial slabs hold >= 16 MiB free prevents the 517 MiB
+// partial-slab waste seen before partial draining was added.
+#define PS5_SLAB_SHIFT 21
+#endif
+#ifndef PS5_SLAB_EMPTY_CACHE
+#define PS5_SLAB_EMPTY_CACHE 4   // keep 4 empty slabs (8 MiB) cached across transient pool bursts
+#endif
+enum {
+    PS5_SLAB_BYTES = 1u << PS5_SLAB_SHIFT,
+    PS5_SLAB_UNITS = PS5_SLAB_BYTES / PS5_MEM_UNIT,
+    PS5_SLAB_MAX = (int32_t)((16ull << 30) >> PS5_SLAB_SHIFT),   // covers 16 GiB (> PS5's 12 GiB direct memory)
+};
+_Static_assert(PS5_SLAB_UNITS >= 2 && PS5_SLAB_UNITS <= 32, "PS5_SLAB_UNITS must fit in uint32_t");
+#define PS5_SLAB_FULL_MASK (PS5_SLAB_UNITS == 32 ? 0xFFFFFFFFu : ((1u << PS5_SLAB_UNITS) - 1u))
+
+typedef struct {
+    uint32_t free_mask;   // bit b = 1: unit b free
+    int32_t prev, next;   // doubly-linked list inside slab_head[free_count], -1 none
+    uint8_t owned;        // 1: [idx << PS5_SLAB_SHIFT, +PS5_SLAB_BYTES) is owned by the slab allocator
+    uint8_t free_count;   // 0..PS5_SLAB_UNITS
+} Ps5GuestSlab;
+
+static Ps5GuestSlab slab_tab[PS5_SLAB_MAX];
+static int32_t slab_head[PS5_SLAB_UNITS + 1];
+static uint64_t slab_nonempty;   // bit fc (1..PS5_SLAB_UNITS) set iff slab_head[fc] >= 0
+static int slab_lists_ready;
+static uint32_t slab_empty_n;
+static char slab_spin;
+static int64_t slab_hi_floor = -1, slab_hi_hint = -1;
+static uint64_t slab_st_active, slab_st_free_units, slab_st_os_allocs, slab_st_os_frees, slab_st_fallbacks;
+
+static void slab_lock(void) { ps5_spin_lock(&slab_spin); }
+static void slab_unlock(void) { ps5_spin_unlock(&slab_spin); }
+
+static void slab_init_lists_locked(void) {
+    if (slab_lists_ready) return;
+    for (unsigned i = 0; i <= PS5_SLAB_UNITS; i++) slab_head[i] = -1;
+    slab_nonempty = 0;
+    slab_lists_ready = 1;
+}
+
+static void slab_link_locked(int32_t idx, uint8_t fc) {
+    int32_t h = slab_head[fc];
+    slab_tab[idx].prev = -1;
+    slab_tab[idx].next = h;
+    if (h >= 0) slab_tab[h].prev = idx;
+    slab_head[fc] = idx;
+    slab_nonempty |= 1ull << fc;
+}
+
+static void slab_unlink_locked(int32_t idx, uint8_t fc) {
+    int32_t p = slab_tab[idx].prev, n = slab_tab[idx].next;
+    if (p >= 0) slab_tab[p].next = n;
+    else slab_head[fc] = n;
+    if (n >= 0) slab_tab[n].prev = p;
+    slab_tab[idx].prev = slab_tab[idx].next = -1;
+    if (slab_head[fc] < 0) slab_nonempty &= ~(1ull << fc);
+}
+
+static int slab_find_run(uint32_t mask, int n) {
+    if (n == 1) return mask ? __builtin_ctz(mask) : -1;
+    uint32_t want = n == 32 ? 0xFFFFFFFFu : ((1u << n) - 1u);
+    for (int b = 0; b <= (int)PS5_SLAB_UNITS - n; b++)
+        if (((mask >> b) & want) == want) return b;
+    return -1;
+}
+
+static void slab_note_os_free(int64_t base) {
+    int64_t cur = __atomic_load_n(&slab_hi_hint, __ATOMIC_RELAXED);
+    while (base > cur) {
+        if (__atomic_compare_exchange_n(&slab_hi_hint, &cur, base, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) break;
+    }
+}
+
+static int slab_alloc_from_os(int64_t *base) {
+    int64_t total = sceKernelGetDirectMemorySize();
+    int64_t sb = (int64_t)PS5_SLAB_BYTES;
+    int64_t top = (total / sb) * sb;
+    if (top < sb) return PS5_MEM_BAD_REQUEST;
+    int64_t floor = __atomic_load_n(&slab_hi_floor, __ATOMIC_RELAXED);
+    if (floor < 0 || floor > top) floor = top;
+    // Fast path 1: refill the exact highest recently freed slab hole (never search bottom-up into VMA's lower space).
+    int64_t hint = __atomic_load_n(&slab_hi_hint, __ATOMIC_RELAXED);
+    if (hint >= 0 && hint <= top - sb) {
+        if (!sceKernelAllocateDirectMemory(hint, hint + sb, PS5_SLAB_BYTES, PS5_SLAB_BYTES, PS5_KERNEL_DIRECT_TYPE_CPU, base)) {
+            if ((*base >> PS5_SLAB_SHIFT) < PS5_SLAB_MAX) {
+                if (*base < floor) __atomic_store_n(&slab_hi_floor, *base, __ATOMIC_RELAXED);
+                __atomic_add_fetch(&slab_st_os_allocs, 1, __ATOMIC_RELAXED);
+                return 0;
+            }
+            sceKernelReleaseDirectMemory(*base, PS5_SLAB_BYTES);
+            return PS5_MEM_BAD_REQUEST;
+        }
+        __atomic_compare_exchange_n(&slab_hi_hint, &hint, -1, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+    }
+    // Fast path 2: refill any freed slab hole in [floor, top) top-down before marching floor downward into VMA.
+    if (floor < top) {
+        int64_t ap = 0;
+        size_t asz = 0;
+        if (sceKernelAvailableDirectMemorySize(floor, top, PS5_SLAB_BYTES, &ap, &asz) == 0 && asz >= PS5_SLAB_BYTES) {
+            int64_t hi_al = ((ap + (int64_t)asz) / sb) * sb;
+            int64_t lo_al = hi_al - sb;
+            if (lo_al >= ap &&
+                !sceKernelAllocateDirectMemory(lo_al, hi_al, PS5_SLAB_BYTES, PS5_SLAB_BYTES, PS5_KERNEL_DIRECT_TYPE_CPU, base)) {
+                if ((*base >> PS5_SLAB_SHIFT) < PS5_SLAB_MAX) {
+                    __atomic_add_fetch(&slab_st_os_allocs, 1, __ATOMIC_RELAXED);
+                    return 0;
+                }
+                sceKernelReleaseDirectMemory(*base, PS5_SLAB_BYTES);
+                return PS5_MEM_BAD_REQUEST;
+            }
+        }
+    }
+    // Fast path 3: step down by one exact slab [floor - sb, floor) so slabs stay packed flush at the top.
+    if (floor >= sb) {
+        int64_t next = floor - sb;
+        if (!sceKernelAllocateDirectMemory(next, floor, PS5_SLAB_BYTES, PS5_SLAB_BYTES, PS5_KERNEL_DIRECT_TYPE_CPU, base)) {
+            if ((*base >> PS5_SLAB_SHIFT) < PS5_SLAB_MAX) {
+                if (*base < floor) __atomic_store_n(&slab_hi_floor, *base, __ATOMIC_RELAXED);
+                __atomic_add_fetch(&slab_st_os_allocs, 1, __ATOMIC_RELAXED);
+                return 0;
+            }
+            sceKernelReleaseDirectMemory(*base, PS5_SLAB_BYTES);
+            return PS5_MEM_BAD_REQUEST;
+        }
+        // Obstacle below floor: place flush against the top of the largest free area in [0, floor).
+        int64_t ap = 0;
+        size_t asz = 0;
+        if (sceKernelAvailableDirectMemorySize(0, floor, PS5_SLAB_BYTES, &ap, &asz) == 0 && asz >= PS5_SLAB_BYTES) {
+            int64_t hi_al = ((ap + (int64_t)asz) / sb) * sb;
+            int64_t lo_al = hi_al - sb;
+            if (lo_al >= ap &&
+                !sceKernelAllocateDirectMemory(lo_al, hi_al, PS5_SLAB_BYTES, PS5_SLAB_BYTES, PS5_KERNEL_DIRECT_TYPE_CPU, base)) {
+                if ((*base >> PS5_SLAB_SHIFT) < PS5_SLAB_MAX) {
+                    if (*base < floor) __atomic_store_n(&slab_hi_floor, *base, __ATOMIC_RELAXED);
+                    __atomic_add_fetch(&slab_st_os_allocs, 1, __ATOMIC_RELAXED);
+                    return 0;
+                }
+                sceKernelReleaseDirectMemory(*base, PS5_SLAB_BYTES);
+                return PS5_MEM_BAD_REQUEST;
+            }
+        }
+    }
+    // Fallback: any aligned 2 MiB slab in [0, top).
+    int rc = sceKernelAllocateDirectMemory(0, top, PS5_SLAB_BYTES, PS5_SLAB_BYTES, PS5_KERNEL_DIRECT_TYPE_CPU, base);
+    if (!rc) {
+        if ((*base >> PS5_SLAB_SHIFT) < PS5_SLAB_MAX) {
+            if (*base < floor) __atomic_store_n(&slab_hi_floor, *base, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&slab_st_os_allocs, 1, __ATOMIC_RELAXED);
+            return 0;
+        }
+        sceKernelReleaseDirectMemory(*base, PS5_SLAB_BYTES);
+        return PS5_MEM_BAD_REQUEST;
+    }
+    return rc;
+}
+
+static int slab_alloc_run(int n, int64_t *phys) {
+    if (!__atomic_load_n(&slab_on, __ATOMIC_ACQUIRE) || n <= 0 || n > (int)PS5_SLAB_UNITS)
+        return alloc_dmem_high((size_t)n * PS5_MEM_UNIT, PS5_MEM_UNIT, phys);
+    slab_lock();
+    slab_init_lists_locked();
+    uint64_t buckets = slab_nonempty & (~0ull << (unsigned)n);
+    while (buckets) {
+        unsigned fc = (unsigned)__builtin_ctzll(buckets);
+        buckets &= buckets - 1;
+        int32_t idx = slab_head[fc];
+        for (int tries = 0; idx >= 0 && tries < 8; idx = slab_tab[idx].next, tries++) {
+            int b = slab_find_run(slab_tab[idx].free_mask, n);
+            if (b < 0) continue;
+            slab_unlink_locked(idx, (uint8_t)fc);
+            if (fc == PS5_SLAB_UNITS) slab_empty_n--;
+            uint32_t take = n == 32 ? 0xFFFFFFFFu : ((1u << n) - 1u);
+            slab_tab[idx].free_mask &= ~(take << b);
+            uint8_t nfc = (uint8_t)(fc - (unsigned)n);
+            slab_tab[idx].free_count = nfc;
+            if (nfc > 0) slab_link_locked(idx, nfc);
+            slab_st_free_units -= (uint64_t)n;
+            slab_unlock();
+            *phys = ((int64_t)idx << PS5_SLAB_SHIFT) + (int64_t)b * PS5_MEM_UNIT;
+            return 0;
+        }
+    }
+    slab_unlock();
+
+    int64_t base = 0;
+    if (!slab_alloc_from_os(&base)) {
+        int32_t idx = (int32_t)(base >> PS5_SLAB_SHIFT);
+        uint32_t take = n == 32 ? 0xFFFFFFFFu : ((1u << n) - 1u);
+        uint32_t rem = PS5_SLAB_FULL_MASK & ~take;
+        uint8_t nfc = (uint8_t)(PS5_SLAB_UNITS - (unsigned)n);
+        slab_lock();
+        slab_init_lists_locked();
+        slab_tab[idx] = (Ps5GuestSlab){.free_mask = rem, .prev = -1, .next = -1, .owned = 1, .free_count = nfc};
+        if (nfc > 0) slab_link_locked(idx, nfc);
+        slab_st_active++;
+        slab_st_free_units += nfc;
+        slab_unlock();
+        *phys = base;
+        return 0;
+    }
+    __atomic_add_fetch(&slab_st_fallbacks, 1, __ATOMIC_RELAXED);
+    return alloc_dmem_high((size_t)n * PS5_MEM_UNIT, PS5_MEM_UNIT, phys);
+}
+
+static int slab_free_unit(int64_t physical) {
+    int64_t idx64 = physical >> PS5_SLAB_SHIFT;
+    if (idx64 >= 0 && idx64 < PS5_SLAB_MAX) {
+        slab_lock();
+        Ps5GuestSlab *s = &slab_tab[idx64];
+        if (s->owned) {
+            unsigned bit = (unsigned)(((uint64_t)physical / PS5_MEM_UNIT) & (PS5_SLAB_UNITS - 1));
+            uint32_t m = 1u << bit;
+            if (s->free_mask & m) {
+                slab_unlock();
+                return 0;
+            }
+            uint8_t old_fc = s->free_count;
+            if (old_fc > 0) slab_unlink_locked((int32_t)idx64, old_fc);
+            s->free_mask |= m;
+            uint8_t new_fc = (uint8_t)(old_fc + 1);
+            s->free_count = new_fc;
+            slab_st_free_units++;
+            if (new_fc == PS5_SLAB_UNITS) {
+                if (__atomic_load_n(&slab_on, __ATOMIC_ACQUIRE) && slab_empty_n < PS5_SLAB_EMPTY_CACHE) {
+                    slab_link_locked((int32_t)idx64, new_fc);
+                    slab_empty_n++;
+                    slab_unlock();
+                    return 0;
+                }
+                s->owned = 0, s->free_mask = 0, s->free_count = 0;
+                slab_st_active--;
+                slab_st_free_units -= PS5_SLAB_UNITS;
+                slab_unlock();
+                int64_t base = idx64 << PS5_SLAB_SHIFT;
+                int rc = sceKernelReleaseDirectMemory(base, PS5_SLAB_BYTES);
+                if (!rc) {
+                    __atomic_add_fetch(&slab_st_os_frees, 1, __ATOMIC_RELAXED);
+                    slab_note_os_free(base);
+                } else {
+                    slab_lock();
+                    slab_init_lists_locked();
+                    *s = (Ps5GuestSlab){.free_mask = PS5_SLAB_FULL_MASK, .prev = -1, .next = -1, .owned = 1,
+                                        .free_count = PS5_SLAB_UNITS};
+                    slab_link_locked((int32_t)idx64, PS5_SLAB_UNITS);
+                    slab_empty_n++;
+                    slab_st_active++;
+                    slab_st_free_units += PS5_SLAB_UNITS;
+                    slab_unlock();
+                }
+                return rc;
+            }
+            slab_link_locked((int32_t)idx64, new_fc);
+            slab_unlock();
+            return 0;
+        }
+        slab_unlock();
+    }
+    int rc = sceKernelReleaseDirectMemory(physical, PS5_MEM_UNIT);
+    if (!rc) dmem_high_note_free(physical);
+    return rc;
+}
+
+static void slab_free_run(int64_t physical, int n) {
+    int64_t idx64 = physical >> PS5_SLAB_SHIFT;
+    int owned = 0;
+    if (idx64 >= 0 && idx64 < PS5_SLAB_MAX) {
+        slab_lock();
+        owned = slab_tab[idx64].owned;
+        slab_unlock();
+    }
+    if (!owned) {
+        if (!sceKernelReleaseDirectMemory(physical, (size_t)n * PS5_MEM_UNIT)) dmem_high_note_free(physical);
+        return;
+    }
+    for (int i = 0; i < n; i++) (void)slab_free_unit(physical + (int64_t)i * PS5_MEM_UNIT);
+}
+
+void ps5_mem_guest_slab_trim(void) {
+    for (;;) {
+        int32_t idx = -1;
+        slab_lock();
+        if (slab_lists_ready && slab_head[PS5_SLAB_UNITS] >= 0) {
+            idx = slab_head[PS5_SLAB_UNITS];
+            slab_unlink_locked(idx, PS5_SLAB_UNITS);
+            slab_empty_n--;
+            slab_tab[idx].owned = 0, slab_tab[idx].free_mask = 0, slab_tab[idx].free_count = 0;
+            slab_st_active--;
+            slab_st_free_units -= PS5_SLAB_UNITS;
+        }
+        slab_unlock();
+        if (idx < 0) break;
+        int64_t base = (int64_t)idx << PS5_SLAB_SHIFT;
+        if (!sceKernelReleaseDirectMemory(base, PS5_SLAB_BYTES)) {
+            __atomic_add_fetch(&slab_st_os_frees, 1, __ATOMIC_RELAXED);
+            slab_note_os_free(base);
+        } else {
+            slab_lock();
+            slab_tab[idx] = (Ps5GuestSlab){.free_mask = PS5_SLAB_FULL_MASK, .prev = -1, .next = -1, .owned = 1,
+                                           .free_count = PS5_SLAB_UNITS};
+            slab_link_locked(idx, PS5_SLAB_UNITS);
+            slab_empty_n++;
+            slab_st_active++;
+            slab_st_free_units += PS5_SLAB_UNITS;
+            slab_unlock();
+            break;
+        }
+    }
+}
+
+int ps5_mem_guest_slab(int on) {
+    __atomic_store_n(&slab_on, on ? 1 : 0, __ATOMIC_RELEASE);
+    if (!on) {
+        ps5_mem_guest_slab_trim();
+        __atomic_store_n(&slab_hi_floor, -1, __ATOMIC_RELAXED);
+        __atomic_store_n(&slab_hi_hint, -1, __ATOMIC_RELAXED);
+    }
+    return 0;
+}
+
+void ps5_mem_guest_slab_stats(uint64_t out[5]) {
+    slab_lock();
+    out[0] = slab_st_active;
+    out[1] = slab_st_free_units;
+    slab_unlock();
+    out[2] = __atomic_load_n(&slab_st_os_allocs, __ATOMIC_RELAXED);
+    out[3] = __atomic_load_n(&slab_st_os_frees, __ATOMIC_RELAXED);
+    out[4] = __atomic_load_n(&slab_st_fallbacks, __ATOMIC_RELAXED);
 }
 
 // ---- MKW_FILL_WINDOW (default 0, 1 in the PS5 profile; ps5_mem_fill_window): a unit's first contents (an unpack's bytes, a
@@ -112,8 +479,9 @@ enum { FW_UNITS = 32 };
 static volatile int fw_on;
 static char fw_spin;
 static void *fw_va;                 // fw_spin: the window, NULL none yet (or lost)
-static int64_t fw_phys[FW_UNITS];   // fw_spin: the units in its slots
+static int64_t fw_phys[FW_UNITS];   // fw_spin: the units in its slots (-1 if map failed)
 static int fw_n;                    // fw_spin
+static uint32_t fw_active;          // fw_spin: threads currently mapping/filling a claimed slot outside fw_spin
 static uint64_t fw_flushes;
 static void fw_lock(void) { ps5_spin_lock(&fw_spin); }
 static void fw_unlock(void) { ps5_spin_unlock(&fw_spin); }
@@ -134,17 +502,31 @@ static void fw_flush_locked(void) {
         fw_va = NULL;   // reserved afresh at the next fill
     }
 }
+// Wait until no in-flight fill holds a slot before unmapping the window (only called on release_physical / disable).
+static void fw_wait_idle_locked(void) {
+    Ps5SpinWait w = {0};
+    while (fw_active) {
+        fw_unlock();
+        ps5_spin_wait(&w);
+        fw_lock();
+    }
+    ps5_spin_done(&w);
+}
 // false: a slot still maps the unit and the window could not be unmapped (the unit must stay allocated)
 static bool fw_forget(int64_t physical) {
     if (!__atomic_load_n(&fw_n, __ATOMIC_ACQUIRE)) return true;
     bool ok = true;
     fw_lock();
-    for (int i = 0; i < fw_n; i++)
-        if (fw_phys[i] == physical) {
-            fw_flush_locked();
-            ok = !fw_n;
-            break;
-        }
+    for (;;) {
+        int found = 0;
+        for (int i = 0; i < fw_n; i++)
+            if (fw_phys[i] == physical) { found = 1; break; }
+        if (!found) break;
+        if (fw_active) { fw_wait_idle_locked(); continue; }
+        fw_flush_locked();
+        ok = !fw_n;
+        break;
+    }
     fw_unlock();
     return ok;
 }
@@ -156,11 +538,8 @@ static int release_physical(Ps5MemBlock *block) {
         block->allocated = false;
         return 0;
     }
-    int result = sceKernelReleaseDirectMemory(block->physical, PS5_MEM_UNIT);
-    if (!result) {
-        dmem_high_note_free(block->physical);
-        block->allocated = false;
-    }
+    int result = slab_free_unit(block->physical);
+    if (!result) block->allocated = false;
     return result;
 }
 
@@ -242,6 +621,9 @@ void ps5_spin_lock_slow(volatile void *lock) {
 }
 
 // MKW_FILL_WINDOW: the same through a slot of the shared window; 1 when the window could not take it (no change made).
+// Claim the slot and increment fw_active under fw_spin (~50 ns), then release fw_spin so concurrent unpacks (8 astc_mt
+// workers reading packed alias textures) run MAP_FIXED and ZSTD_decompress in parallel instead of spinning (ko-sw13
+// frame 41810: 73.3 ms in back_spin / 206 sleeps across 321 unpacks).
 static int fill_window(Ps5MemBlock *block, Ps5MemCommitReport *report, int (*fill)(void *ctx, void *unit), void *ctx,
                        int *result) {
     if (!__atomic_load_n(&fw_on, __ATOMIC_ACQUIRE)) return 1;
@@ -252,15 +634,25 @@ static int fill_window(Ps5MemBlock *block, Ps5MemCommitReport *report, int (*fil
         void *v = NULL;
         if (!sceKernelReserveVirtualRange(&v, win, 0, PS5_MEM_UNIT) && v) fw_va = v;
     }
-    if (fw_va && fw_n == FW_UNITS) fw_flush_locked();
+    if (fw_va && fw_n == FW_UNITS && !fw_active) fw_flush_locked();
     if (!fw_va || fw_n == FW_UNITS || !__atomic_load_n(&fw_on, __ATOMIC_ACQUIRE)) {
         fw_unlock();
         return 1;
     }
-    void *slot = (char *)fw_va + (size_t)fw_n * PS5_MEM_UNIT, *at = slot;
+    int slot_idx = fw_n;
+    void *slot = (char *)fw_va + (size_t)slot_idx * PS5_MEM_UNIT;
+    fw_phys[slot_idx] = block->physical;
+    __atomic_store_n(&fw_n, slot_idx + 1, __ATOMIC_RELEASE);
+    fw_active++;
+    fw_unlock();
+
+    void *at = slot;
     int rc = sceKernelMapDirectMemory(&at, PS5_MEM_UNIT, cpu_rw, PS5_KERNEL_MAP_FIXED, block->physical, PS5_MEM_UNIT);
     if (rc || at != slot) {
         if (!rc && at && sceKernelMunmap(at, PS5_MEM_UNIT)) block->relocated = at;   // as fill_private does
+        fw_lock();
+        fw_phys[slot_idx] = -1;
+        fw_active--;
         fw_unlock();
         if (block->relocated) {
             *result = PS5_MEM_RELOCATED;
@@ -268,11 +660,11 @@ static int fill_window(Ps5MemBlock *block, Ps5MemCommitReport *report, int (*fil
         }
         return 1;
     }
-    fw_phys[fw_n] = block->physical;
-    __atomic_store_n(&fw_n, fw_n + 1, __ATOMIC_RELEASE);
     uint64_t t1 = plat_now_ns();
     int r = fill ? fill(ctx, slot) : (memset(slot, 0, PS5_MEM_UNIT), 0);
     uint64_t t2 = plat_now_ns();
+    fw_lock();
+    fw_active--;
     fw_unlock();
     COMMIT_ADD(PS5_COMMIT_PRIVMAP, t1 - t0);
     COMMIT_ADD(PS5_COMMIT_FILL, t2 - t1);
@@ -285,6 +677,7 @@ int ps5_mem_fill_window(int on) {
     __atomic_store_n(&fw_on, on ? 1 : 0, __ATOMIC_RELEASE);
     if (!on) {   // the slots go now: nothing lingers mapped while off
         fw_lock();
+        fw_wait_idle_locked();
         fw_flush_locked();
         fw_unlock();
     }
@@ -324,7 +717,8 @@ static int commit(Ps5MemBlock *block, Ps5MemCommitReport *report, bool probe_any
     // MKW_ZERO_POOL: a fresh unit the pool's thread zeroed already needs neither the allocation nor the private map; a
     // fill (an unpack) writes its own contents, so it takes a recycled unit not zeroed yet and skips the allocation only.
     int pooled = probe_any ? 0 : zp_take(&block->physical, fill != NULL);
-    int result = pooled ? 0 : alloc_dmem_high(PS5_MEM_UNIT, PS5_MEM_UNIT, &block->physical);
+    int result = pooled ? 0 : probe_any ? alloc_dmem_high(PS5_MEM_UNIT, PS5_MEM_UNIT, &block->physical)
+                                        : slab_alloc_run(1, &block->physical);
     COMMIT_ADD(PS5_COMMIT_ALLOC, plat_now_ns() - c0);
     if (report) *report = (Ps5MemCommitReport){.attempted = true, .allocation_status = result};
     if (result) return result;
@@ -375,7 +769,12 @@ bool ps5_mem_commit_run_on(void) { return __atomic_load_n(&cr_on, __ATOMIC_ACQUI
 
 int ps5_mem_commit_run(Ps5MemBlock *const *blocks, int n) {
     // When MKW_ZERO_POOL is on, let single-unit commits consume pre-zeroed pooled units instead of bypassing them.
+    // When MKW_GUEST_SLAB is on, cap runs to a single slab and decline multi-unit runs once >=32 MiB sits free inside
+    // partial slabs so single-unit commits refill those slots before allocating fresh OS slabs (ko-sw12: 517 MiB).
+    int son = __atomic_load_n(&slab_on, __ATOMIC_ACQUIRE);
     if (n <= 0 || n > 32 || !ps5_mem_commit_run_on() || __atomic_load_n(&zp_on, __ATOMIC_ACQUIRE))
+        return PS5_MEM_BAD_REQUEST;
+    if (son && n > 1 && (n > (int)PS5_SLAB_UNITS || __atomic_load_n(&slab_st_free_units, __ATOMIC_RELAXED) >= 256))
         return PS5_MEM_BAD_REQUEST;
     uintptr_t base = blocks[0]->address;
     for (int i = 0; i < n; i++)
@@ -385,7 +784,7 @@ int ps5_mem_commit_run(Ps5MemBlock *const *blocks, int n) {
     size_t bytes = (size_t)n * PS5_MEM_UNIT;
     int64_t phys = 0;
     uint64_t c0 = plat_now_ns();
-    int rc = alloc_dmem_high(bytes, PS5_MEM_UNIT, &phys);
+    int rc = slab_alloc_run(n, &phys);
     uint64_t a1 = plat_now_ns();
     COMMIT_ADD(PS5_COMMIT_ALLOC, a1 - c0);
     if (rc) return rc;
@@ -395,8 +794,7 @@ int ps5_mem_commit_run(Ps5MemBlock *const *blocks, int n) {
     uint64_t m1 = plat_now_ns();
     if (rc || !priv) {
         if (!rc && priv) sceKernelMunmap(priv, bytes);
-        sceKernelReleaseDirectMemory(phys, bytes);
-        dmem_high_note_free(phys);
+        slab_free_run(phys, n);
         return rc ? rc : PS5_MEM_RELOCATED;
     }
     memset(priv, 0, bytes);
@@ -414,15 +812,11 @@ int ps5_mem_commit_run(Ps5MemBlock *const *blocks, int n) {
     uint64_t f1 = plat_now_ns();
     COMMIT_ADD(PS5_COMMIT_FIXED, f1 - u1);
     if (!rc && mapped != (void *)base) {
-        if (!sceKernelMunmap(mapped, bytes)) {
-            sceKernelReleaseDirectMemory(phys, bytes);
-            dmem_high_note_free(phys);
-        }
+        if (!sceKernelMunmap(mapped, bytes)) slab_free_run(phys, n);
         return PS5_MEM_RELOCATED;
     }
     if (rc) {
-        sceKernelReleaseDirectMemory(phys, bytes);
-        dmem_high_note_free(phys);
+        slab_free_run(phys, n);
         return rc;
     }
     for (int i = 0; i < n; i++) {
@@ -495,9 +889,11 @@ static bool zp_give(int64_t physical) {
 }
 
 static uint64_t zp_avail(void) {
+    int64_t dmem_total = sceKernelGetDirectMemorySize();
+    int64_t dmem_end = dmem_total > 0 ? dmem_total : INT64_MAX;
     int64_t phys = 0;
     size_t avail = 0;
-    return sceKernelAvailableDirectMemorySize(0, INT64_MAX, PS5_MEM_UNIT, &phys, &avail) == 0 ? avail : UINT64_MAX;
+    return sceKernelAvailableDirectMemorySize(0, dmem_end, PS5_MEM_UNIT, &phys, &avail) == 0 ? avail : UINT64_MAX;
 }
 
 static bool zp_zero(int64_t physical) {   // false: the private map failed (the unit is released) or stayed (leaked)
@@ -588,12 +984,12 @@ static void *zp_main(void *arg) {
             continue;
         }
         if (what == 2) {
-            if (!sceKernelReleaseDirectMemory(give, PS5_MEM_UNIT)) dmem_high_note_free(give);
+            (void)slab_free_unit(give);
             continue;
         }
         if (what == 3) {
             int got = 0;
-            while (got < n && !alloc_dmem_high(PS5_MEM_UNIT, PS5_MEM_UNIT, &batch[got])) got++;
+            while (got < n && !slab_alloc_run(1, &batch[got])) got++;
             if (got < n) avail = 0, avail_t = plat_now_ns();   // out of memory: no more ahead until the next look
             else avail = avail > (uint64_t)got * PS5_MEM_UNIT ? avail - (uint64_t)got * PS5_MEM_UNIT : 0;
             n = got;
@@ -604,8 +1000,7 @@ static void *zp_main(void *arg) {
         zp_lock();
         while (kept < n && zp_nready + zp_ndirty < ZP_CAP) zp_ready[zp_nready++] = batch[kept++];
         zp_unlock();
-        for (; kept < n; kept++)
-            if (!sceKernelReleaseDirectMemory(batch[kept], PS5_MEM_UNIT)) dmem_high_note_free(batch[kept]);
+        for (; kept < n; kept++) (void)slab_free_unit(batch[kept]);
     }
     return NULL;
 }
@@ -863,18 +1258,66 @@ int ps5_mem_release(Ps5MemBlock *block) {
     return result;
 }
 
+#ifdef __PROSPERO__
+// Tag bit in the int64_t physical token returned by ps5_mem_map_host: raw physical direct-memory offsets are < 12 GiB
+// (< 1<<34), whereas scatter tokens carry a heap pointer to Ps5HostScatter with bit 62 set.
+#define PS5_HOST_SCATTER_BIT (1LL << 62)
+typedef struct { int64_t phys; size_t len; } Ps5HostChunk;
+typedef struct { size_t n; Ps5HostChunk c[]; } Ps5HostScatter;
+#endif
+
 void *ps5_mem_map_host(size_t bytes, size_t align, int64_t *physical) {
     if (!bytes || bytes % PS5_MEM_UNIT || !align || align % PS5_MEM_UNIT) return NULL;
 #ifdef __PROSPERO__
     int64_t phys = 0;
-    if (alloc_dmem_high(bytes, PS5_MEM_UNIT, &phys)) return NULL;
-    void *at = NULL;
-    if (sceKernelMapDirectMemory(&at, bytes, cpu_rw, 0, phys, align) || !at) {
+    if (!alloc_dmem_high(bytes, PS5_MEM_UNIT, &phys)) {
+        void *at = NULL;
+        if (!sceKernelMapDirectMemory(&at, bytes, cpu_rw, 0, phys, align) && at) {
+            *physical = phys;
+            return at;
+        }
         if (!sceKernelReleaseDirectMemory(phys, bytes)) dmem_high_note_free(phys);
+    }
+    if (bytes <= PS5_MEM_UNIT) return NULL;
+    // Contiguous direct memory did not fit (e.g. a 27.3 MiB VP9 frame buffer when largest=8 MiB and all free=84 MiB,
+    // ko-sw14 EdEmblem_SV01_00.webm): reserve one contiguous VA range and back it piecewise with MAP_FIXED chunks.
+    size_t max_chunks = bytes / PS5_MEM_UNIT;
+    Ps5HostScatter *sc = malloc(sizeof *sc + max_chunks * sizeof(Ps5HostChunk));
+    if (!sc) return NULL;
+    sc->n = 0;
+    void *va = NULL;
+    if (sceKernelReserveVirtualRange(&va, bytes, 0, align) || !va) {
+        free(sc);
         return NULL;
     }
-    *physical = phys;
-    return at;
+    size_t off = 0, step = 4ull << 20;
+    while (off < bytes) {
+        size_t chunk = bytes - off;
+        if (chunk > step) chunk = step;
+        chunk = (chunk / PS5_MEM_UNIT) * PS5_MEM_UNIT;
+        int64_t cphys = 0;
+        if (alloc_dmem_high(chunk, PS5_MEM_UNIT, &cphys)) {
+            if (step > PS5_MEM_UNIT) { step >>= 1; continue; }
+            goto scatter_fail;
+        }
+        void *want = (char *)va + off, *at = want;
+        int rc = sceKernelMapDirectMemory(&at, chunk, cpu_rw, PS5_KERNEL_MAP_FIXED, cphys, PS5_MEM_UNIT);
+        if (rc || at != want) {
+            if (!rc && at) sceKernelMunmap(at, chunk);
+            if (!sceKernelReleaseDirectMemory(cphys, chunk)) dmem_high_note_free(cphys);
+            goto scatter_fail;
+        }
+        sc->c[sc->n++] = (Ps5HostChunk){cphys, chunk};
+        off += chunk;
+    }
+    *physical = (int64_t)(uintptr_t)sc | PS5_HOST_SCATTER_BIT;
+    return va;
+scatter_fail:
+    sceKernelMunmap(va, bytes);
+    for (size_t i = 0; i < sc->n; i++)
+        if (!sceKernelReleaseDirectMemory(sc->c[i].phys, sc->c[i].len)) dmem_high_note_free(sc->c[i].phys);
+    free(sc);
+    return NULL;
 #else
     *physical = -1;
     return aligned_alloc(align, bytes);
@@ -885,6 +1328,13 @@ int ps5_mem_unmap_host(void *at, size_t bytes, int64_t physical) {
 #ifdef __PROSPERO__
     int result = sceKernelMunmap(at, bytes);
     if (result) return result;   // still mapped: the memory stays ours
+    if (physical & PS5_HOST_SCATTER_BIT) {
+        Ps5HostScatter *sc = (Ps5HostScatter *)(uintptr_t)(physical & ~PS5_HOST_SCATTER_BIT);
+        for (size_t i = 0; i < sc->n; i++)
+            if (!sceKernelReleaseDirectMemory(sc->c[i].phys, sc->c[i].len)) dmem_high_note_free(sc->c[i].phys);
+        free(sc);
+        return 0;
+    }
     result = sceKernelReleaseDirectMemory(physical, bytes);
     if (!result) dmem_high_note_free(physical);
     return result;

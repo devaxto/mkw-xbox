@@ -121,7 +121,9 @@ static uint64_t ww_query(uint64_t addr, uint64_t size) {
 // other memory is safe to freeze for the same reason pools are: the kernel's writes into guest memory (file reads,
 // socket receives, eventfd reads, Linux's random bytes) thaw their buffer first (mem_io_begin: fs_host.c, romfs.c,
 // ov_socket.c, ov_system.c), and every user-mode write faults and thaws.
-#define FREEZE_PER_SUB 32
+// 2 regions/sub (~240-480 MiB/s at 60-120 submits/s): freezing 32 x 2 MiB in one submission held gen_lock_x/frz_lock
+// for ~45 ms of sceKernelMprotect TLB shootdowns on PS5.
+#define FREEZE_PER_SUB 2
 int freeze_idle;                       // 0: off
 uint32_t ww_ep = 1;                    // gen_lock: the submission being recorded (vk_mem_mirror_begin)
 static uint32_t reg_last[RT_ADDRESS_LIMIT >> REG_SHIFT];    // gen_lock: ww_ep of the region's last stamp

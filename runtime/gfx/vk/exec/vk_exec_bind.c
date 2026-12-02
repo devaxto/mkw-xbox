@@ -478,7 +478,8 @@ static VkImage tex_info(VkExec *ex, const GfxShaderRes *r, uint64_t h, int stora
     if (ru_cap) ru_note_tex(h, image, 0);
     if (pd_on) td_stat[4] += plat_cycles() - t0;
     *m = (typeof(*m)){.h = h, .tok = tok, .gen = gen, .epoch = ep, .sgen = sg, .type = r->type,
-                      .separate = (uint8_t)separate, .valid = !vk_tmp_memo_skip(image), .image = image, .out = *out};
+                      .separate = (uint8_t)separate, .valid = image != VK_NULL_HANDLE && !vk_tmp_memo_skip(image),
+                      .image = image, .out = *out};
     return image;
 }
 

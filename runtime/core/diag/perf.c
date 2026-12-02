@@ -594,14 +594,17 @@ static void fill_window_placement(void) {
     applied = on;
 }
 
-// MKW_DMEM_ZONE (default 0, "ab"): units and small host maps take direct memory from the top down, 256 MiB bands at a
-// time, so they stay apart from the large allocations below and leave fewer holes between them (ps5_memory.c).
+// MKW_DMEM_ZONE (default 0, "ab"): units and small host maps take direct memory from the top down in 2 MiB steps
+// so they stay apart from the large allocations below and leave fewer holes between them (ps5_memory.c).
 static void dmem_zone_placement(void) {
     static int mode = -1, applied = -1;
     if (mode < 0) {
         mode = rt_knob("DMEM_ZONE", "0");
-        if (mode && plat_mem_dmem_zone_mode(0) < 0) mode = 0, applied = 0;
-        else if (mode) rt_log("mem: small direct memory from the top %s (MKW_DMEM_ZONE)", mode == 2 ? "in the B blocks" : "on");
+        if (mode && plat_mem_dmem_zone_mode(mode == 1 ? 1 : 0) < 0) mode = 0, applied = 0;
+        else if (mode) {
+            if (mode == 1) applied = 1;
+            rt_log("mem: small direct memory from the top %s (MKW_DMEM_ZONE)", mode == 2 ? "in the B blocks" : "on");
+        }
     }
     int on = RT_KNOB_ON(mode);
     if (on == applied) return;

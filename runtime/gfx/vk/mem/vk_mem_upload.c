@@ -25,6 +25,7 @@ typedef struct {
     VkDeviceSize stg_bytes;   // staging the batch holds (vk_upload_flush_over)
     uint64_t texels;          // ASTC texels its dispatches decode (vk_upload_work)
     uint32_t calls;           // vk_upload_begin calls that recorded into it
+    uint32_t ops;             // ASTC regions / dispatches recorded into it (vk_upload_work_ops)
     int ut;                   // MKW_UPLOAD_TIME slot, -1: untimed
     uint32_t crumb;           // its start mark (diag/vk_crumbs.c), 0 none
 } Batch;
@@ -196,11 +197,13 @@ void vk_upload_lock(void) {
 }
 void vk_upload_unlock(void) { cmd_give(); }
 
-void vk_upload_work(VkCommandBuffer cb, uint64_t texels) {
+void vk_upload_work_ops(VkCommandBuffer cb, uint64_t texels, uint32_t ops) {
     cmd_take();
-    if (open_active && open_b.cb == cb) open_b.texels += texels;
+    if (open_active && open_b.cb == cb) open_b.texels += texels, open_b.ops += ops;
     cmd_give();
 }
+
+void vk_upload_work(VkCommandBuffer cb, uint64_t texels) { vk_upload_work_ops(cb, texels, 0); }
 
 // Staging memory comes from a pool of its own that keeps STG_MIN_BLOCKS blocks from its first use (at boot). In the
 // default pools VMA creates a block under the lock of its memory type (VmaBlockVector::Allocate), so a block made by
@@ -208,6 +211,8 @@ void vk_upload_work(VkCommandBuffer cb, uint64_t texels) {
 // took 47-50 ms, for a few bytes, in the first frame after a save load. Larger buffers than a block go to the default
 // pool.
 #ifdef MKW_PS5_NATIVE
+// One 32 MiB block pre-allocated at boot covers up to 32 MiB single staging uploads (5.59-18.3 MiB 4065x4065/4096x4096
+// textures failed in ko-sw20 when STG_BLOCK=8 MiB forced them onto the default heap0 pool while largest=4 MiB).
 #define STG_BLOCK (32ull << 20)
 #define STG_MIN_BLOCKS 1
 #else
@@ -236,6 +241,8 @@ static void wait_and_collect_body(VkCtx *c) {
     cmd_take();
     uint64_t parts = tl_noted;
     cmd_give();
+    vk_queue_lock();   // flush any deferred upload batches in parts[] before waiting on their fences
+    vk_queue_unlock();
     vk_sync_part_wait(parts);
     cmd_take();
     retire(c, 1);
@@ -278,7 +285,7 @@ static void *staging(VkDeviceSize size, VkBuffer *buf, VmaAllocation *alloc, int
         }
         cmd_give();
     }
-    if (stg_pool && bi.size <= STG_BLOCK / 2) aci.pool = stg_pool;
+    if (stg_pool && bi.size <= STG_BLOCK) aci.pool = stg_pool;
     VmaAllocationInfo info;
     VkBuffer b;
     VmaAllocation a;
@@ -332,7 +339,7 @@ void *vk_staging_try_nowait(VkDeviceSize size, VkBuffer *buf, VmaAllocation *all
     VmaAllocationCreateInfo aci = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
                                    .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT};
     // the staging pool once staging() made it (the first upload); the default pool before
-    if (__atomic_load_n(&stg_pool_tried, __ATOMIC_ACQUIRE) && stg_pool && bi.size <= STG_BLOCK / 2) aci.pool = stg_pool;
+    if (__atomic_load_n(&stg_pool_tried, __ATOMIC_ACQUIRE) && stg_pool && bi.size <= STG_BLOCK) aci.pool = stg_pool;
     VmaAllocationInfo info;
     VkResult r = create_staging(c, &bi, &aci, buf, alloc, &info);
     if (r != VK_SUCCESS && aci.pool) aci.pool = NULL, r = create_staging(c, &bi, &aci, buf, alloc, &info);
@@ -344,14 +351,16 @@ void *vk_staging_try_nowait(VkDeviceSize size, VkBuffer *buf, VmaAllocation *all
 // waited for and what they held is freed. What was released or evicted while the batch was open waits for it (defer),
 // and nothing inside the batch can send it (tt4, 09/11/2026: 978 releases still pending after waiting for the GPU).
 #define DMEM_SOFT_BYTES (1536ull << 20)
-#define DMEM_HARD_BYTES (1024ull << 20)
+// 768 MiB (was 1024 MiB): running hard texture eviction whenever free < 1 GiB evicted live track textures with 887 MiB
+// free (ko-sw18 L7465), while 640 MiB let VRAM reach 5,249 MiB by t=210 s (ko-sw19); 768 MiB keeps Rally 2 headroom.
+#define DMEM_HARD_BYTES (768ull << 20)
 #define GOV_REL_SOFT    (64ull << 20)
 #define GOV_TRIM_HARD   (512ull << 20)
 // MKW_GOV_TOTAL (default 1, "ab" to compare): the levels read all free direct memory (plat_mem_dmem_free_total), not
 // only its largest free area, with DMEM_FLOOR_BYTES as a floor for that area so a large allocation still finds room;
 // and the hard level's texture trim is the gentler vk_texture_trim_gov. On the largest area alone the governor sat at
 // 602 MiB in a race while 1,262-1,503 MiB were free (tls-new4, 19/11/2026): hard every pass, 10 GiB of textures evicted.
-#define DMEM_FLOOR_BYTES (128ull << 20)
+#define DMEM_FLOOR_BYTES (48ull << 20)
 
 uint64_t vk_upload_stg_bytes(void) {
     VkCtx *c = vk_ctx();
@@ -371,7 +380,9 @@ uint64_t vk_upload_stg_bytes(void) {
 // MKW_PACK_STORE_MIB (default 512, 1024 in the PS5 profile): the store's cap, in 1 MiB slabs of direct memory. MKW_PACK_VERIFY=1: each unit's
 // bytes kept too and compared when it unpacks (the copies count toward the cap).
 #define PACK_MARGIN (256ull << 20)
-#define PACK_BUDGET_US 100000u
+// 14 ms cap per governor tick (250 ms min interval): keeps every governor pass well under 30 ms (ko-sw17's 100 ms
+// caused 324 passes > 30 ms, up to 98.9 ms) while sustaining enough packing throughput to prevent guest growth OOM.
+#define PACK_BUDGET_US 14000u
 
 // MKW_PACK_TEXFREE (default 1 in the PS5 profile, with MKW_PACK): the free blocks of agl::TextureDataMgr's texture heap
 // are packed first. A Knockout Tour's guest growth is that heap (2,372 MiB), and its free blocks held 300-650 MiB of
@@ -380,35 +391,119 @@ uint64_t vk_upload_stg_bytes(void) {
 // feed's vk_mem_cold_freeze: a write thaws one) and packed without the cold wait, TEXFREE_COLD_MS only; then the usual
 // pass. Lossless as all packing: a block the game allocates meanwhile unpacks on its first access with its bytes.
 // Only on the governor's own thread (pack_step, force 0).
-#define TEXFREE_MAX 64
+// MKW_PACK_TEXFREE_DISCARD (default 1 when MKW_PACK_TEXFREE=1; 0 reverts to lossless ZSTD, "ab" for A/B):
+// agl::TextureDataMgr's block descriptors live in its control object outside [mbase, mbase+msize), so every byte in
+// a 0xd15ab1ed free block is dead freed texture data. Lossless ZSTD skipped 190-310 MiB of incompressible ASTC free
+// blocks on SK_RATIO (ko-sw21/sw23) and accumulated 200-323 MiB of fragmented 1 MiB store slabs. Discarding strictly
+// interior 64 KiB units that stay continuously free in every tick for >= TEXFREE_COLD_MS (2 s = 120 frames, well past
+// 1-frame async replay lag) AND stay hardware read-only under the same freeze generation (pk_check_locked) reclaims
+// 100% of dead texture heap memory with zero ZSTD cost and zero store slabs.
+#define TEXFREE_MAX 512
 #define TEXFREE_COLD_MS 2000u
+#define TEXFREE_UNIT (64ull << 10)
 #define TEXFREE_REGION (1ull << REG_SHIFT)
 static uint64_t texfree_regions, texfree_packed;   // regions that gave memory back, and how much, since the last line
-static uint64_t texfree_pack(const PlatPackParams *base) {
-    static int on = -1;
+static uint64_t texfree_pack(const PlatPackParams *base, uint64_t avail) {
+    static int on = -1, disc_knob = -1;
+    static uint64_t tf_ranges[TEXFREE_MAX][2];
+    static uint64_t tf_mbase, tf_msize;
+    static uint32_t *tf_since;
+    static size_t tf_nunits;
     if (on < 0) on = cfg_bool("MKW_PACK_TEXFREE");
     if (!on) return 0;
-    uint64_t r[TEXFREE_MAX][2], freed = 0, t0 = plat_now_ns(), budget_ns = (uint64_t)base->budget_us * 1000 / 2;
-    int n = texheap_free_ranges(r, TEXFREE_MAX);
+    if (disc_knob < 0) disc_knob = rt_knob("PACK_TEXFREE_DISCARD", "1");
+    int discard_on = RT_KNOB_ON(disc_knob);
+    int n = texheap_free_ranges(tf_ranges, TEXFREE_MAX);
+    if (n < 0) return 0;   // heap unready, mutated mid-walk, or >TEXFREE_MAX blocks: keep tf_since intact, retry next tick
+    uint64_t freed = 0, t0 = plat_now_ns();
+    uint32_t now_ms = (uint32_t)plat_now_ms();
+    // Lazily track per-64 KiB-unit continuous-free timestamp over agl::TextureDataMgr's managed storage (~152 KiB).
+    if (!tf_since) {
+        uint64_t mb = 0, ms = 0;
+        if (texheap_bounds(&mb, &ms) && ms <= (4ull << 30)) {
+            size_t nu = (size_t)((ms + TEXFREE_UNIT - 1) / TEXFREE_UNIT);
+            uint32_t *arr = calloc(nu, sizeof *arr);
+            if (arr) tf_mbase = mb, tf_msize = ms, tf_nunits = nu, tf_since = arr;
+        }
+    }
+    if (tf_since) {
+        // tf_ranges[] is strictly ascending: one O(tf_nunits) pass clears allocated gaps and stamps newly free units.
+        size_t pos = 0;
+        uint32_t stamp = now_ms | 1u;
+        for (int i = 0; i < n; i++) {
+            uint64_t u_lo = (tf_ranges[i][0] + TEXFREE_UNIT - 1) & ~(TEXFREE_UNIT - 1);
+            uint64_t u_hi = tf_ranges[i][1] & ~(TEXFREE_UNIT - 1);
+            if (u_lo >= u_hi || u_hi <= tf_mbase || u_lo >= tf_mbase + tf_msize) continue;
+            if (u_lo < tf_mbase) u_lo = tf_mbase;
+            if (u_hi > tf_mbase + tf_msize) u_hi = tf_mbase + tf_msize;
+            size_t s = (size_t)((u_lo - tf_mbase) / TEXFREE_UNIT);
+            size_t e = (size_t)((u_hi - tf_mbase) / TEXFREE_UNIT);
+            if (e > tf_nunits) e = tf_nunits;
+            while (pos < s) tf_since[pos++] = 0;
+            while (pos < e) {
+                if (!tf_since[pos]) tf_since[pos] = stamp;
+                pos++;
+            }
+        }
+        while (pos < tf_nunits) tf_since[pos++] = 0;
+    }
+    // Give known-free texture-heap blocks 70% of the pack budget (was 50%) and up to 4 new freezes when free direct
+    // memory is below 512 MiB: in ko-sw21 64 free blocks stayed backed (only 11-51 MiB packed per 30 s) while resident
+    // climbed +871 MiB to 5,536 MiB.
+    uint64_t budget_ns = (uint64_t)base->budget_us * 700ull;
+    int max_freezes = avail < (512ull << 20) ? 4 : 2;
     PlatPackParams p = *base;
     p.cold_ms = TEXFREE_COLD_MS;
-    // Free blocks of agl::TextureDataMgr are known-free by the game's own allocator, not live memory read back by a
-    // lap: never skip them under MKW_PACK_BACKOFF=2 just because an earlier rally reused the same virtual addresses
-    // (ko-memh, 01/12/2026: 21,973 of 28,107 frozen units, ~1.37 GiB, stayed skipped as SK_YOUNG).
     p.backoff = 0;
+    p.discard = discard_on && tf_since != NULL;
+    // Cap new 2 MiB freezes per governor tick (each sceKernelMprotect shoots down TLBs on all cores for ~1.5-2.4 ms;
+    // ko-sw3-cr f38118 hit 50.48 ms prot_change / 36.31 ms gov in one burst). Already-frozen regions cost nothing here.
+    int new_freezes = 0;
     for (int i = 0; i < n && freed < base->target_bytes && plat_now_ns() - t0 < budget_ns; i++) {
-        uint64_t lo = (r[i][0] + TEXFREE_REGION - 1) & ~(TEXFREE_REGION - 1), hi = r[i][1] & ~(TEXFREE_REGION - 1);
-        for (uint64_t a = lo; a < hi && freed < base->target_bytes && plat_now_ns() - t0 < budget_ns; a += TEXFREE_REGION) {
-            if (!vk_mem_cold_freeze(a)) continue;   // (1 also for a region frozen by an earlier pass)
-            p.target_bytes = base->target_bytes - freed;
-            uint64_t f = plat_mem_pack_range(a, a + TEXFREE_REGION, &p);
-            freed += f, texfree_packed += f, texfree_regions += f != 0;
+        uint64_t u_lo = (tf_ranges[i][0] + TEXFREE_UNIT - 1) & ~(TEXFREE_UNIT - 1);
+        uint64_t u_hi = tf_ranges[i][1] & ~(TEXFREE_UNIT - 1);
+        if (u_lo >= u_hi) continue;
+        for (uint64_t reg = u_lo & ~(TEXFREE_REGION - 1);
+             reg < u_hi && freed < base->target_bytes && plat_now_ns() - t0 < budget_ns; reg += TEXFREE_REGION) {
+            uint64_t seg_lo = reg > u_lo ? reg : u_lo;
+            uint64_t seg_hi = reg + TEXFREE_REGION < u_hi ? reg + TEXFREE_REGION : u_hi;
+            int whole = reg >= tf_ranges[i][0] && reg + TEXFREE_REGION <= tf_ranges[i][1];
+            if (!mem_frozen(reg)) {
+                // Only force-freeze wholly-free 2 MiB regions that still hold backed memory; never shoot down TLBs
+                // for empty regions or mixed regions that may contain hot live allocations.
+                if (!whole || new_freezes >= max_freezes || !plat_mem_backed_bytes(seg_lo, seg_hi - seg_lo)) continue;
+                new_freezes++;
+                (void)vk_mem_cold_freeze(reg);
+                continue;   // freshly frozen: must age >= TEXFREE_COLD_MS before packing/discarding
+            }
+            if (p.discard) {
+                if (seg_lo < tf_mbase || seg_hi > tf_mbase + tf_msize) continue;
+                size_t s = (size_t)((seg_lo - tf_mbase) / TEXFREE_UNIT);
+                size_t e = (size_t)((seg_hi - tf_mbase) / TEXFREE_UNIT);
+                if (e > tf_nunits) e = tf_nunits;
+                for (size_t k = s; k < e && freed < base->target_bytes && plat_now_ns() - t0 < budget_ns;) {
+                    while (k < e && (!tf_since[k] || (int32_t)(now_ms - tf_since[k]) < (int32_t)TEXFREE_COLD_MS)) k++;
+                    size_t run0 = k;
+                    while (k < e && tf_since[k] && (int32_t)(now_ms - tf_since[k]) >= (int32_t)TEXFREE_COLD_MS) k++;
+                    if (k > run0) {
+                        p.target_bytes = base->target_bytes - freed;
+                        uint64_t f = plat_mem_pack_range(tf_mbase + (uint64_t)run0 * TEXFREE_UNIT,
+                                                         tf_mbase + (uint64_t)k * TEXFREE_UNIT, &p);
+                        freed += f, texfree_packed += f, texfree_regions += f != 0;
+                    }
+                }
+            } else if (whole) {
+                p.target_bytes = base->target_bytes - freed;
+                uint64_t f = plat_mem_pack_range(reg, reg + TEXFREE_REGION, &p);
+                freed += f, texfree_packed += f, texfree_regions += f != 0;
+            }
         }
     }
     static uint64_t last_log;
     if (texfree_packed && plat_now_ns() - last_log > 30000000000ull) {
-        rt_log("vk: memory governor: texture heap free blocks (MKW_PACK_TEXFREE): %d blocks now, %.1f MiB packed from %llu "
-               "regions since the last line", n, texfree_packed / 1048576.0, (unsigned long long)texfree_regions);
+        rt_log("vk: memory governor: texture heap free blocks (MKW_PACK_TEXFREE%s): %d blocks now, %.1f MiB %s from %llu "
+               "regions since the last line", p.discard ? ", discard" : "", n, texfree_packed / 1048576.0,
+               p.discard ? "discarded" : "packed", (unsigned long long)texfree_regions);
         texfree_regions = texfree_packed = 0, last_log = plat_now_ns();
     }
     return freed;
@@ -433,9 +528,12 @@ static uint64_t pack_step(uint64_t avail) {
                    (unsigned long long)(cap >> 20), verify ? ", verified" : "");
     }
     if (!on || avail >= DMEM_SOFT_BYTES + PACK_MARGIN) return 0;
+    // Only re-pack previously read-back units (backoff 3) when free memory drops below 768 MiB; doing it at
+    // DMEM_SOFT_BYTES (1.5 GiB) re-packed active course texture arrays when ample memory was free (ko-sw17).
+    int eff_backoff = backoff == 2 && avail < (768ull << 20) ? 3 : backoff;
     PlatPackParams p = {.target_bytes = DMEM_SOFT_BYTES + PACK_MARGIN - avail, .store_cap = cap, .cold_ms = cold_ms,
-                        .budget_us = PACK_BUDGET_US, .verify = verify, .backoff = backoff};
-    uint64_t t0 = plat_now_ns(), freed = texfree_pack(&p);
+                        .budget_us = PACK_BUDGET_US, .verify = verify, .backoff = eff_backoff};
+    uint64_t t0 = plat_now_ns(), freed = texfree_pack(&p, avail);
     if (freed >= p.target_bytes) return freed;
     p.target_bytes -= freed;
     uint64_t used_us = (plat_now_ns() - t0) / 1000;
@@ -508,10 +606,14 @@ void vk_mem_governor(int force) {
         // 55.7 MiB shadow map, causing Leg 4's 2,022-relieve / 1,948-failed-target OOM spiral (ko-sw, 01/12/2026).
         rel_freed = vk_texture_trim_released(0) + vk_texture_rt_recycle_sweep_idle();
         hr_freed = vk_headroom_shed();
+        plat_mem_guest_slab_trim();
         // Pass all free direct memory when GOV_TOTAL is on: when fragmentation alone triggers hard (largest < 128 MiB
         // while all free > 1 GiB), packing 64 KiB units cannot coalesce VMA's holes and only burns 50-64 ms per tick.
         if (!force) pk_freed = pack_step(by_total ? total : avail);
-        trim_freed = by_total ? vk_texture_trim_gov(GOV_TRIM_HARD) : vk_texture_trim(GOV_TRIM_HARD);
+        // Escalate eviction when all-free direct memory drops below 384/256 MiB: in ko-sw22 a 10 s Leg-3 burst drove
+        // free memory from 321 to 0 MiB while GOV_EVICT_IDLE=900 (~3 s) refused to evict any of 1,755 MiB of textures.
+        uint32_t gov_idle = total < (256ull << 20) ? 120u : total < (384ull << 20) ? 450u : 0u;
+        trim_freed = by_total ? vk_texture_trim_gov_idle(GOV_TRIM_HARD, gov_idle) : vk_texture_trim(GOV_TRIM_HARD);
         sp_freed = vk_sparse_trim(GOV_TRIM_HARD);
         sh_freed = shadow_trim(GOV_TRIM_HARD);
         h0_freed = vk_usnap_trim(8ull << 20) + (uint64_t)vk_exec_cb_trim_spare(2) * (4ull << 20);
@@ -557,7 +659,7 @@ void vk_mem_relieve(uint64_t bytes, const char *what) {
     __atomic_add_fetch(&relieve_n, 1, __ATOMIC_RELAXED);
     vk_mem_governor(1);
     vk_texture_trim(bytes);
-    vk_texture_rt_recycle_drain();   // (MKW_RT_RECYCLE's kept targets)
+    if (plat_mem_dmem_avail() < bytes) vk_texture_rt_recycle_drain();   // only drain kept rt_pool targets if still short
     plat_once(&cmd_once, cmd_init, NULL);
     binds_before_flush();   // the flush below runs under cmd_lock, where it cannot issue them
     cmd_take();
@@ -616,11 +718,16 @@ VkCommandBuffer vk_upload_begin_staging(VkDeviceSize size, VkBuffer *buf, void *
 // barrier, the GPU-only ones a clear of the whole image). Not inside a vk_upload_begin.
 #define UPLOAD_TEXELS (64ull << 20)
 #define UPLOAD_CALLS 128
+// ko-sw3-cr (L66960-66974) and ko-sw3-dz (L46974-46988): 14,500-18,800 ASTC regions (~10-38 M texels across ~10 large
+// array uploads) landed in one upload command buffer without hitting UPLOAD_TEXELS or UPLOAD_CALLS, and vkQueueSubmit
+// failed with VK_ERROR_DEVICE_LOST (-4) before starting the batch on PS5 RADV.
+#define UPLOAD_OPS 1024
 void vk_upload_flush_over(VkDeviceSize limit) {
     plat_once(&cmd_once, cmd_init, NULL);
     cmd_take();
     int over = open_active && !depth &&
-               (open_b.stg_bytes >= limit || open_b.texels >= UPLOAD_TEXELS || open_b.calls >= UPLOAD_CALLS);
+               (open_b.stg_bytes >= limit || open_b.texels >= UPLOAD_TEXELS || open_b.calls >= UPLOAD_CALLS ||
+                open_b.ops >= UPLOAD_OPS);
     cmd_give();
     if (over) vk_upload_flush(0);
 }
@@ -663,14 +770,60 @@ uint64_t vk_upload_flush(int wait) {
     // The queue lock comes before cmd_lock (see cmd_lock): when another thread holds it, cmd_lock is let go while this
     // one waits for it. Only one batch is ever open and it is sent under both locks, so batches keep their order; a
     // caller already inside cmd_lock (vk_mem_relieve) still holds it through the wait, as before.
+    // Fast path (!wait with MKW_SUBMIT_THREAD): end the batch and enqueue into parts[] under pend_mx without taking
+    // g_ql (which submit_thread holds across 15-35 ms RADV vkQueueSubmit2 calls). If parts[] is full, fall back to
+    // taking g_ql (which drains parts[] first) and submitting synchronously.
+    uint64_t seq = next_seq;
     int ql = 0;
+    if (c && open_active && !wait && vk_sync_submit_enabled()) {
+        for (int i = 0; i < open_b.nstg; i++) vmaFlushAllocation(c->vma, open_b.stg[i].alloc, 0, VK_WHOLE_SIZE);
+        vk_uptime_end(open_b.cb, open_b.ut);
+        vk_crumb_end(open_b.cb, VK_CRUMB_UPLOAD, open_b.crumb);
+        if (vkEndCommandBuffer(open_b.cb) != VK_SUCCESS) {
+            static int warned;
+            if (!warned++) rt_log("vk: upload command buffer recording failed: batch skipped");
+            for (int i = 0; i < open_b.nstg; i++) vmaDestroyBuffer(c->vma, open_b.stg[i].buf, open_b.stg[i].alloc);
+            if (open_b.fence) vkDestroyFence(c->device, open_b.fence, NULL);
+            free(open_b.stg);
+            memset(&open_b, 0, sizeof open_b);
+            open_active = 0;
+        } else if (vk_sync_upload_defer_try(open_b.cb, open_b.fence)) {
+            if (ninflight == cap_inflight) vk_mem_grow((void **)&inflight, &cap_inflight, sizeof *inflight);
+            inflight[ninflight++] = open_b;
+            open_active = 0;
+        } else {
+            // parts[] full: submit this already-ended batch synchronously under g_ql
+            Batch b = open_b;
+            open_active = 0;
+            cmd_give();
+            vk_queue_lock();
+            VkSparseOrder so = vk_sparse_order(0, 0);
+            VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &b.cb};
+            VkPipelineStageFlags ws = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+            VkTimelineSemaphoreSubmitInfo tl = {.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+                                                .waitSemaphoreValueCount = so.wait ? 1u : 0u, .pWaitSemaphoreValues = &so.wait,
+                                                .signalSemaphoreValueCount = 1, .pSignalSemaphoreValues = &so.signal};
+            if (so.ssem) si.pNext = &tl, si.signalSemaphoreCount = 1, si.pSignalSemaphores = &so.ssem;
+            if (so.ssem && so.wait) si.waitSemaphoreCount = 1, si.pWaitSemaphores = &so.wsem, si.pWaitDstStageMask = &ws;
+            const char *prev = hang_mark_val("upload flush: vkQueueSubmit", seq);
+            VkResult r = vkQueueSubmit(c->gfx_queue, 1, &si, b.fence);
+            hang_mark(prev);
+            if (r == VK_SUCCESS && so.ssem) vk_sparse_order_submitted(so.signal);
+            if (r == VK_ERROR_DEVICE_LOST) vk_exec_recent_log();
+            if (r != VK_SUCCESS) rt_fatal("vk: upload submit failed (%d)", (int)r);
+            vk_queue_unlock();
+            cmd_take();
+            if (ninflight == cap_inflight) vk_mem_grow((void **)&inflight, &cap_inflight, sizeof *inflight);
+            inflight[ninflight++] = b;
+        }
+    }
     if (c && open_active && !(ql = vk_queue_trylock())) {
         cmd_give();
         vk_queue_lock();
         cmd_take();
         ql = 1;
     }
-    uint64_t seq = next_seq;
+    seq = next_seq;
     if (c && open_active) {
         for (int i = 0; i < open_b.nstg; i++) vmaFlushAllocation(c->vma, open_b.stg[i].alloc, 0, VK_WHOLE_SIZE);
         vk_uptime_end(open_b.cb, open_b.ut);
@@ -684,8 +837,8 @@ uint64_t vk_upload_flush(int wait) {
             memset(&open_b, 0, sizeof open_b);
             open_active = 0;
         } else {
-            VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &open_b.cb};
             VkSparseOrder so = vk_sparse_order(0, 0);   // ordered with the sparse binds like every graphics-queue submission
+            VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &open_b.cb};
             VkPipelineStageFlags ws = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
             VkTimelineSemaphoreSubmitInfo tl = {.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
                                                 .waitSemaphoreValueCount = so.wait ? 1u : 0u, .pWaitSemaphoreValues = &so.wait,
@@ -709,6 +862,12 @@ uint64_t vk_upload_flush(int wait) {
     // GPU's time (sim2-lock-ahead: 18 ms a second of holds a thread slept on). The fence waited for is not reused
     // meanwhile (fence_waiters: vk_upload_begin makes a new one instead of resetting a spare's). (upstream 6c9d3e38)
     if (c && wait) {
+        if (!ql && ninflight && done_seq < seq) {
+            cmd_give();
+            vk_queue_lock();   // flush any earlier deferred upload batches in parts[] before waiting on their fences
+            vk_queue_unlock();
+            cmd_take();
+        }
         while (ninflight && done_seq < seq) {
             VkFence f = inflight[0].fence;
             uint64_t fseq = inflight[0].seq;   // read under the lock: another thread may retire the batch meanwhile
@@ -805,6 +964,8 @@ uint64_t upload_batches(void) { return next_seq; }
 
 // vk_mem_shutdown, the device idle: every batch and dead object goes, and the staging pool.
 void upload_shutdown(VkCtx *c) {
+    vk_queue_lock();
+    vk_queue_unlock();
     cmd_take();
     retire(c, 1);
     uint64_t keep = tl_noted;

@@ -466,8 +466,10 @@ static int astc_alpha_one(const uint8_t *p, uint64_t size, int bw, int bh) {
     if (alpha_cache_k < 0) alpha_cache_k = rt_knob("ALPHA_CACHE", "0");
     if (!RT_KNOB_ON(alpha_cache_k) || !size) return astc_alpha_one_(p, size, bw, bh);
     alpha_file_load();
-    uint64_t h = vk_texpre_hash(p, size);
-    tex_hash_note(p, size, h);   // (MKW_ARM_DEFER's hash of the same bytes, next)
+    // Reuse a hash already taken on this thread for the same submission (MKW_PRECHECK_MAKE's make_range hashed the
+    // storage just before create_tex) and keep it noted for MKW_ARM_DEFER on the serial path.
+    uint64_t h = tex_hash_take(p, size);
+    tex_hash_note(p, size, h);
     uint32_t i0 = (uint32_t)(h ^ h >> 32) % ALPHA_CACHE;
     plat_mutex_lock(&alpha_lock);
     for (uint32_t k = 0, i = i0; k < 8; k++, i = (i + 1) % ALPHA_CACHE)
@@ -575,6 +577,9 @@ void vk_astc_bc1_alpha_note(uint64_t addr, const uint8_t *src, size_t size, uint
 static VmaPool tex_pool;              // set once its blocks exist (tex_pool_main)
 static uint32_t tex_pool_type;
 static PlatThread *tex_pool_thread;
+#ifdef MKW_PS5_NATIVE
+static VmaPool mir_pools[VK_MAX_MEMORY_TYPES];
+#endif
 static void rt_reserve_stop(void);   // below vma_image's reserve
 static void rt_recycle_stop(void);   // below: MKW_RT_RECYCLE's kept targets go, and none are kept after
 
@@ -608,8 +613,23 @@ void vk_tex_pool_stats(uint64_t *block_bytes, uint64_t *alloc_bytes) {
     VkCtx *c = vk_ctx();
     VmaPool pool = __atomic_load_n(&tex_pool, __ATOMIC_ACQUIRE);
     VmaStatistics s = {0};
-    if (c && pool) vmaGetPoolStatistics(c->vma, pool, &s);
-    *block_bytes = s.blockBytes, *alloc_bytes = s.allocationBytes;
+    if (c && pool) {
+        vmaGetPoolStatistics(c->vma, pool, &s);
+        *block_bytes = s.blockBytes, *alloc_bytes = s.allocationBytes;
+        return;
+    }
+    uint64_t bb = 0, ab = 0;
+#ifdef MKW_PS5_NATIVE
+    if (c) {
+        for (uint32_t i = 0; i < VK_MAX_MEMORY_TYPES; i++) {
+            VmaPool mp = __atomic_load_n(&mir_pools[i], __ATOMIC_ACQUIRE);
+            if (!mp) continue;
+            vmaGetPoolStatistics(c->vma, mp, &s);
+            bb += s.blockBytes, ab += s.allocationBytes;
+        }
+    }
+#endif
+    *block_bytes = bb, *alloc_bytes = ab;
 }
 
 void vk_tex_pool_start(void) {
@@ -662,6 +682,32 @@ static VmaPool rt_pools[VK_MAX_MEMORY_TYPES];
 static int rt_blocks = -1, rt_reserved;     // rt_lock (rt_reserved: minBlockCount kept for the first type only)
 static PlatMutex rt_lock = PLAT_MUTEX_INIT;
 static _Thread_local int tl_rt;             // create_tex_: the image being made is a GPU-only pool's render target
+#ifdef MKW_PS5_NATIVE
+// Evictable mirrored textures (ASTC->BC1/BC7, ~1-1.8 GiB) live in their own 16 MiB dynamic VMA pool (minBlockCount = 0)
+// separate from permanent allocations (sparse tiles, physical chunks, GPU-owned textures). Without isolation, permanent
+// allocations pinned 669-877 MiB of empty holes in VMA's default pool (ko-sw17 L42416, ko-sw19 L9369) and prevented
+// TEX_RACE_PURGE from returning freed blocks between rallies (ko-sw20: largest=1-4 MiB, 140 relieves, missing textures).
+#define MIR_BLOCK (16ull << 20)
+static PlatMutex mir_lock = PLAT_MUTEX_INIT;
+static _Thread_local int tl_mir;            // create_tex_: evictable mirrored texture (not GPU-owned, not RT)
+
+static VmaPool mir_pool(VkCtx *c, uint32_t type) {
+    VmaPool p = __atomic_load_n(&mir_pools[type], __ATOMIC_ACQUIRE);
+    if (p) return p;
+    plat_mutex_lock(&mir_lock);
+    p = mir_pools[type];
+    if (!p) {
+        VmaPoolCreateInfo pi = {.memoryTypeIndex = type, .flags = VMA_POOL_CREATE_IGNORE_BUFFER_IMAGE_GRANULARITY_BIT,
+                                .blockSize = MIR_BLOCK, .minBlockCount = 0};
+        if (vmaCreatePool(c->vma, &pi, &p) != VK_SUCCESS) p = NULL;
+        else rt_log("vk: mirrored texture pool created (%llu MiB blocks, memory type %u)",
+                    (unsigned long long)(MIR_BLOCK >> 20), type);
+        __atomic_store_n(&mir_pools[type], p, __ATOMIC_RELEASE);
+    }
+    plat_mutex_unlock(&mir_lock);
+    return p;
+}
+#endif
 
 static VmaPool rt_pool(VkCtx *c, uint32_t type) {
     plat_mutex_lock(&rt_lock);
@@ -699,6 +745,25 @@ static void rt_reserve_stop(void) {
         if (rt_pools[i]) vmaDestroyPool(vk_ctx()->vma, rt_pools[i]), rt_pools[i] = NULL;
     rt_blocks = -1, rt_reserved = 0;
     plat_mutex_unlock(&rt_lock);
+#ifdef MKW_PS5_NATIVE
+    plat_mutex_lock(&mir_lock);
+    for (uint32_t i = 0; i < VK_MAX_MEMORY_TYPES; i++)
+        if (mir_pools[i]) vmaDestroyPool(vk_ctx()->vma, mir_pools[i]), mir_pools[i] = NULL;
+    plat_mutex_unlock(&mir_lock);
+#endif
+}
+
+static int tex_ps5_dedicated_on(void) {
+#ifdef MKW_PS5_NATIVE
+    // MKW_PS5_DEDICATED_TEX (default 1, as since 15/11/2026; 0 or "ab" to measure): every >= 1024x1024 sampled texture
+    // (512x512 for a render target) in a dedicated allocation, which goes back to the system whole when the texture
+    // does, where a VMA block gives memory back only once it is empty.
+    static int ps5_ded = -1;
+    if (ps5_ded < 0) ps5_ded = rt_knob("PS5_DEDICATED_TEX", "1");
+    return RT_KNOB_ON(ps5_ded);
+#else
+    return 0;
+#endif
 }
 
 VkResult vma_image(VkCtx *c, const VkImageCreateInfo *ci, const VmaAllocationCreateInfo *ai, VkImage *img,
@@ -711,6 +776,16 @@ VkResult vma_image(VkCtx *c, const VkImageCreateInfo *ci, const VmaAllocationCre
         pa.pool = rp;
         if (rp && vmaCreateImage(c->vma, ci, &pa, img, alloc, NULL) == VK_SUCCESS) return VK_SUCCESS;
     }
+#ifdef MKW_PS5_NATIVE
+    if (tl_mir && !ai->pool && vmaFindMemoryTypeIndexForImageInfo(c->vma, ci, ai, &type) == VK_SUCCESS) {
+        VmaPool mp = mir_pool(c, type);
+        if (mp) {
+            VmaAllocationCreateInfo pa = *ai;
+            pa.pool = mp;
+            if (vmaCreateImage(c->vma, ci, &pa, img, alloc, NULL) == VK_SUCCESS) return VK_SUCCESS;
+        }
+    }
+#endif
     if (pool && !ai->pool && vmaFindMemoryTypeIndexForImageInfo(c->vma, ci, ai, &type) == VK_SUCCESS &&
         type == __atomic_load_n(&tex_pool_type, __ATOMIC_RELAXED)) {
         VmaAllocationCreateInfo pa = *ai;
@@ -718,14 +793,7 @@ VkResult vma_image(VkCtx *c, const VkImageCreateInfo *ci, const VmaAllocationCre
         if (vmaCreateImage(c->vma, ci, &pa, img, alloc, NULL) == VK_SUCCESS) return VK_SUCCESS;
     }
 #ifdef MKW_PS5_NATIVE
-    // MKW_PS5_DEDICATED_TEX (default 1, as since 15/11/2026; 0 or "ab" to measure): every >= 1024x1024 sampled texture
-    // (512x512 for a render target) in a dedicated allocation, which goes back to the system whole when the texture
-    // does, where a VMA block gives memory back only once it is empty. Its cost: in a Knockout Tour 645 VMA blocks
-    // (average 6.4 MiB), direct memory in 710 free areas and CPU page-table units used (ko-memh, 01/12/2026). Off, VMA's
-    // 16 MiB blocks suballocate the textures that fit; GPU-pool render targets use rt_pool above either way. Unmeasured.
-    static int ps5_ded = -1;
-    if (ps5_ded < 0) ps5_ded = rt_knob("PS5_DEDICATED_TEX", "1");
-    if (RT_KNOB_ON(ps5_ded) && !ai->pool && !(ai->flags & VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT)) {
+    if (tex_ps5_dedicated_on() && !ai->pool && !(ai->flags & VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT)) {
         uint64_t texels = (uint64_t)ci->extent.width * ci->extent.height * ci->extent.depth * ci->arrayLayers;
         int is_rt = (ci->usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) != 0;
         if (texels >= (1ull << 20) || (is_rt && texels >= (512ull * 512))) {
@@ -762,7 +830,9 @@ static VkDeviceSize image_bytes(VkCtx *c, const VkImageCreateInfo *ci) {
 // EglantinePS5's (GPL, ideas only): reuse the targets' memory across resolution changes. RR_MAX_BYTES at most; one
 // unused for RR_IDLE_MS goes, and all go when memory is short (vk_mem_relieve).
 #define RR_MAX 48
-#define RR_MAX_BYTES (256ull << 20)
+// 160 MiB cap (was 256 MiB): keeps the 55.7 MiB shadow map and active dynamic-resolution targets without hoarding
+// 256 MiB of stale resolutions inside rt_pool alongside 548-589 MiB of live targets (ko-sw21: 2,214 failed GPU targets).
+#define RR_MAX_BYTES (160ull << 20)
 #define RR_IDLE_MS 15000
 typedef struct { RtShape s; VkImage img; VmaAllocation alloc; uint64_t bytes, at_ms; } RtRec;
 static struct {
@@ -1088,6 +1158,12 @@ Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
         VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
         tl_rt = nvn_gpu_only(k->addr) &&
                 (ci.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT));
+#ifdef MKW_PS5_NATIVE
+        // Isolate all ASTC-decoded BC1/BC7 textures (f.astc_bc7) in mir_pool: <256x256 UI/data ASTC textures already
+        // cleared f.astc_bc7 to RGBA8 above, and non-ASTC permanent mirrored_ro textures stay tightly packed in the
+        // default pool instead of pinning 25-29 empty 16 MiB blocks in mir_pool (ko-sw21: 396 MiB empty at Rally 1->2).
+        tl_mir = !tl_rt && tex_mirrored(t) && !nvn_gpu_only(k->addr) && f.astc_bc7;
+#endif
         int rec = tl_rt && !tex_pf_thread && tex_rt_recycle_on();
         if (rec) rt_shape_of(&ci, &e->rt_shape), e->rt_rec = 1;
         VkResult r = rec && rt_recycle_take(&e->rt_shape, &img, &e->alloc) ? VK_SUCCESS
@@ -1102,6 +1178,12 @@ Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
         // freeing existing textures cannot make a >budget non-sparse image fit (e.g. 11.35 GiB arrays).
         int can_fit = r != VK_ERROR_OUT_OF_DEVICE_MEMORY ||
                       !vk_mem_vram(&vram_used, &vram_budget, &vram_exact) || need < vram_budget;
+        // Render targets share rt_pool with RR's already-GPU-finished kept targets: when a resolution change or the
+        // 55.7 MiB shadow map misses RR and rt_pool is full, draining RR frees space directly inside rt_pool's
+        // already-allocated 64 MiB blocks without hitting evict_idle or vk_mem_relieve's GPU wait under tex_lock
+        // (13 of top-20 112-336 ms slow frames in ko-sw21).
+        if (tl_rt && can_fit && r == VK_ERROR_OUT_OF_DEVICE_MEMORY && !tex_pf_thread && vk_texture_rt_recycle_drain())
+            r = vma_image(c, &ci, &ai, &img, &e->alloc);
         // Out of memory: released entries kept for a re-use go first, oldest first, then the retry (run115: 1 230
         // released entries held 596 MiB while new textures failed). Their images go to the deferred list; what the
         // GPU finished with is freed by vk_mem_collect.
@@ -1121,6 +1203,9 @@ Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
         // serial check makes it instead (MKW_PRECHECK_MAKE, vk_tex_slots.c; from upstream b2aa929c)
         if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY && tex_pf_thread) {
             tl_rt = 0;
+#ifdef MKW_PS5_NATIVE
+            tl_mir = 0;
+#endif
             free(e);
             return NULL;
         }
@@ -1130,10 +1215,23 @@ Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
         }
         if (can_fit && r == VK_ERROR_OUT_OF_DEVICE_MEMORY) r = evict_idle(c, &ci, &ai, &img, &e->alloc);
         // Last: what the releases and evictions above left waiting for the open upload batch or the GPU (tt6a,
-        // 09/11/2026: 23 images not made at the time trial's load right after 256 evictions).
+        // 09/11/2026: 23 images not made at the time trial's load right after 256 evictions). Cooldown after an
+        // allocation still fails post-relieve so retrying the same un-fittable texture every draw does not spin in
+        // vkQueueWaitIdle (ko-sw3-cr Rally 2: 189,199 relieves).
         if (can_fit && r == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
-            vk_mem_relieve(2 * need + (16ull << 20), "an image");
-            r = vma_image(c, &ci, &ai, &img, &e->alloc);
+            static uint64_t oom_cool_ms;
+            static VkDeviceSize oom_cool_need;
+            uint64_t now_ms = plat_now_ms();
+            if (!oom_cool_ms || now_ms - oom_cool_ms >= 2000 || need < oom_cool_need) {
+                vk_mem_relieve(2 * need + (16ull << 20), "an image");
+                r = vma_image(c, &ci, &ai, &img, &e->alloc);
+                if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+                    oom_cool_ms = plat_now_ms();
+                    if (!oom_cool_need || need < oom_cool_need) oom_cool_need = need;
+                } else if (r == VK_SUCCESS) {
+                    oom_cool_ms = 0, oom_cool_need = 0;
+                }
+            }
         }
         if (r != VK_SUCCESS) {
             // Once per shape, up to 64: one texture retried every frame used up the shared limit (run107: a 8192x8192x68
@@ -1150,6 +1248,9 @@ Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
                 if (nseen <= 4) vram_log_now();
             }
             tl_rt = 0;
+#ifdef MKW_PS5_NATIVE
+            tl_mir = 0;
+#endif
             plat_inc32(&n_failed);
             if (nvn_gpu_only(e->pub.addr) &&
                 (ci.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)))
@@ -1159,6 +1260,9 @@ Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
         }
     }
     tl_rt = 0;
+#ifdef MKW_PS5_NATIVE
+    tl_mir = 0;
+#endif
     if (e->alloc) {
         VmaAllocationInfo vi;
         vmaGetAllocationInfo(c->vma, e->alloc, &vi);

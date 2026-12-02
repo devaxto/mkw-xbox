@@ -127,8 +127,17 @@ static size_t host_decode(uint64_t dst, uint64_t cap, uint64_t src, uint64_t siz
     }
     if (!dctx && !(dctx = ZSTD_createDCtx())) return 0;
     *ok = 1;
-    return dd ? ZSTD_decompress_usingDDict(dctx, gp(dst), (size_t)cap, gp(src), (size_t)size, dd)
-              : ZSTD_decompressDCtx(dctx, gp(dst), (size_t)cap, gp(src), (size_t)size);
+    // Pre-back the exact output span in 2 MiB COMMIT_RUN batches (outside fw_spin) and drop overwritten packed units:
+    // HUF_decompress4X1 writes 4 parallel streams per block, defeating sequential fault batching (ko-sw3-cr f18725-18727:
+    // 1,352 single-unit faults + 52 fw_spin sleeps = 105.9 ms).
+    unsigned long long fcs = ZSTD_getFrameContentSize(gp(src), (size_t)size);
+    size_t hold = (fcs != ZSTD_CONTENTSIZE_UNKNOWN && fcs != ZSTD_CONTENTSIZE_ERROR && fcs <= cap) ? (size_t)fcs : 0;
+    int held = hold >= 65536 && dst < RT_ADDRESS_LIMIT && hold <= RT_ADDRESS_LIMIT - dst &&
+               plat_mem_back_hold_over(dst, hold, src, (size_t)size);
+    size_t r = dd ? ZSTD_decompress_usingDDict(dctx, gp(dst), (size_t)cap, gp(src), (size_t)size, dd)
+                  : ZSTD_decompressDCtx(dctx, gp(dst), (size_t)cap, gp(src), (size_t)size);
+    if (held) plat_mem_back_release(dst, hold);
+    return r;
 }
 
 // The host call inside the thread's host depth, as hostfn.c counts it for asynchronous preemption.
@@ -348,7 +357,17 @@ static int32_t stream_chunk(Cpu *c, uint64_t obj, const uint8_t *src, int32_t si
             h.frameContentSize >= ZSTD_CONTENTSIZE_ERROR)
             return stream_fail(obj, -1);
         wr32(obj + 0x14, (int32_t)h.frameContentSize);
-        stream_output(obj, rd64(obj + 8), h.frameContentSize);
+        uint64_t out_dst = rd64(obj + 8);
+        stream_output(obj, out_dst, h.frameContentSize);
+        int32_t room = rd32(obj + 0x10);
+        uint64_t hold = (room > 0 && h.frameContentSize <= (uint64_t)room) ? h.frameContentSize
+                        : (room > 0 ? (uint64_t)room : 0);
+        if (hold >= 65536 && out_dst < RT_ADDRESS_LIMIT && hold <= RT_ADDRESS_LIMIT - out_dst) {
+            int away = kern_core_away();
+            if (plat_mem_back_hold_over(out_dst, (size_t)hold, (uint64_t)(uintptr_t)src, (size_t)size))
+                plat_mem_back_release(out_dst, (size_t)hold);
+            kern_core_back(&away);
+        }
         if (ZSTD_isError(dd ? ZSTD_decompressBegin_usingDDict(d, dd) : ZSTD_decompressBegin(d))) return stream_fail(obj, -1);
         uint64_t mem = rd64(obj + 0x18);
         wr64(obj + 0x30, mem & 7 ? 0 : mem);
