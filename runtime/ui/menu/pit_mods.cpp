@@ -313,9 +313,10 @@ bool sidebar_rows(Screen &s) {
     for (int i = 0; i < n; i++) {
         if (navs[i].flags & MKW_UI_HIDDEN) continue;
         shown++;
-        char badge[16];
+        char badge[16], desc[UI_TITLE_MAX * 3];
         if (navs[i].badge > 0) snprintf(badge, sizeof badge, "%d", navs[i].badge);
-        if (opt_pit_row({navs[i].title, "", "", navs[i].badge > 0 ? badge : nullptr, nullptr, OptPitKind::Link}) == 2) {
+        snprintf(desc, sizeof desc, menu_text(UI_PIT_MOD_ENTRY_DESC), navs[i].title, s.title);
+        if (opt_pit_row({navs[i].title, desc, "", navs[i].badge > 0 ? badge : nullptr, nullptr, OptPitKind::Link}) == 2) {
             Screen c = {};
             c.kind = Kind::Content;
             c.owner = s.owner;
@@ -519,17 +520,8 @@ const char *pit_mods_title(void) {
 }
 
 const char *pit_mods_parent(void) {
-    static char name[UI_TITLE_MAX];
-    if (S.depth >= 2) return S.stack[S.depth - 2].title;
-    Screen *t = top();
-    if (!t) return "";
-    UiReg options;   // the mod as the player knows it: its Options page's title ("MKWMP"), else its folder's name
-    if (strcmp(t->page, "options") && find_serial(t->owner, MKW_UI_PAGE, "options", &options) && options.title[0]) {
-        snprintf(name, sizeof name, "%s", options.title);
-        return name;
-    }
-    if (!ui_reg_owner_name(t->owner, name, sizeof name)) return "";
-    return name;
+    // the screen below; a page at the bottom came from All Settings (or a mod opened it): "" leaves Pit Stop's own
+    return S.depth >= 2 ? S.stack[S.depth - 2].title : "";
 }
 
 OptPitPage *pit_mods_page(void) {

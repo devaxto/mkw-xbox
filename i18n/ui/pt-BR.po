@@ -3517,6 +3517,10 @@ msgctxt "UI_PIT_MOD_EDIT_DESC"
 msgid "Select to type with the on-screen keyboard."
 msgstr ""
 
+msgctxt "UI_PIT_MOD_ENTRY_DESC"
+msgid "The %s page of %s."
+msgstr ""
+
 msgctxt "UI_PIT_KB_SPACE"
 msgid "Space"
 msgstr ""

@@ -25,7 +25,8 @@ void pit_mods_open(uint32_t owner, const char *page);
 // leaves the mod screen.
 bool pit_mods_back(void);
 const char *pit_mods_title(void);
-// The breadcrumb under the title: the screen below on the stack ("MKWMP" over its Profile), else the mod's name.
+// The breadcrumb under the title: the screen below on the stack ("MKWMP" over its Profile); "" at the bottom (Pit Stop
+// says All Settings).
 const char *pit_mods_parent(void);
 // The page of rows the mod screen's top shows now (its own cursor and scroll, one per stack entry).
 OptPitPage *pit_mods_page(void);
