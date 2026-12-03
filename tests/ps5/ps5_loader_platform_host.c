@@ -533,6 +533,40 @@ static void test_pack_overwrite(uint64_t addr) {
     plat_mem_pack_collect();
 }
 
+// MKW_OOM_WAIT: with direct memory exhausted, a write to a unit that cannot be backed asks for relief (the hook), waits
+// and retries instead of stopping; a helper frees two units meanwhile, as the governor's emergency pass would.
+static volatile int oom_asked;
+static uint64_t oom_fill_lo;
+static void oom_hook_test(uint64_t need) { (void)need; __atomic_store_n(&oom_asked, 1, __ATOMIC_RELEASE); }
+static void *oom_helper(void *arg) {
+    (void)arg;
+    while (!__atomic_load_n(&oom_asked, __ATOMIC_ACQUIRE)) usleep(1000);
+    assert(plat_mem_decommit(oom_fill_lo, 2 * UNIT));
+    return NULL;
+}
+static void test_oom_wait(uint64_t addr) {
+    enum { MAXU = 32 };
+    uint64_t fill = addr + UNIT;
+    int n = 0;
+    assert(plat_mem_commit(addr, (MAXU + 1) * UNIT));
+    while (n < MAXU && plat_mem_back(fill + (uint64_t)n * UNIT, UNIT)) n++;   // every unit of direct memory taken
+    assert(n > 2 && n < MAXU);
+    oom_fill_lo = fill;
+    plat_mem_oom_hook(oom_hook_test);
+    plat_mem_oom_wait_mode(1);
+    pthread_t t;
+    assert(!pthread_create(&t, NULL, oom_helper, NULL));
+    ((volatile uint8_t *)(uintptr_t)addr)[123] = 7;   // unit 0: no memory until the helper frees two
+    assert(((volatile uint8_t *)(uintptr_t)addr)[123] == 7);
+    pthread_join(t, NULL);
+    uint64_t st[3];
+    plat_mem_oom_stats(st);
+    assert(oom_asked && st[0] == 1 && st[1] > 0 && st[2] == 0);
+    plat_mem_oom_wait_mode(0);
+    plat_mem_oom_hook(NULL);
+    assert(plat_mem_decommit(addr, (MAXU + 1) * UNIT));
+}
+
 static void test_pack(uint64_t addr) {
     static uint8_t want[4][UNIT];
     fill_text(want[0], 0);                                       // packs
@@ -966,6 +1000,7 @@ static void test_memory(void) {
     test_pack(RT_ALIAS_BASE + 8 * UNIT);
     test_unpack_par(RT_ALIAS_BASE + 64 * UNIT);
     test_pack_overwrite(RT_ALIAS_BASE + 96 * UNIT);
+    test_oom_wait(RT_ALIAS_BASE + 192 * UNIT);
     // Batched fresh-unit commit (ps5_mem_commit_run): 6 units backed in one alloc+map call, all zero, single-unit
     // decommit still releases cleanly afterwards; then sequential write faults batch after 2 committed predecessors.
     // MKW_COMMIT_RUN switches it on (default off).

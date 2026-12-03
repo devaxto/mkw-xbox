@@ -543,6 +543,26 @@ int plat_mem_slow_back_take(char *out, size_t cap, uint64_t min_ns) {
     return 1;
 }
 
+// MKW_OOM_WAIT (default 1): a fault whose unit cannot be backed (direct memory exhausted) waits for the memory governor
+// instead of stopping the game. The Knockout Tour's out-of-memory stop is agl::TextureDataMgr's compaction writing a
+// moved block into fresh units (memcpy from main+0x4c4e00, the thread at main+0xeb7a0; texown1d-ko 04/12/2026: direct
+// memory available 0 of 12,096 MiB, the governor's hard pass every tick, freeing little since evicted textures stay in
+// their VMA blocks). The handler asks for relief (oom_hook: a flag the governor's thread takes, vk_mem_upload.c),
+// sleeps OOM_SLEEP_US and returns, so the access faults again and retries; after OOM_TRIES in a row on this thread it
+// stops as before. Earlier tries log nothing (oom_quiet), the last as before. A stall instead of a crash.
+enum { OOM_TRIES = 400, OOM_SLEEP_US = 10000 };   // ~4 s
+static _Thread_local int oom_quiet;
+static _Thread_local uint32_t oom_tries;
+static void (*oom_hook)(uint64_t need);
+static volatile int oom_wait_on = -1;
+static uint64_t oom_waits, oom_wait_ns, oom_stops;
+void plat_mem_oom_hook(void (*fn)(uint64_t need)) { __atomic_store_n(&oom_hook, fn, __ATOMIC_RELEASE); }
+void plat_mem_oom_wait_mode(int on) { __atomic_store_n(&oom_wait_on, on ? 1 : 0, __ATOMIC_RELEASE); }
+void plat_mem_oom_stats(uint64_t out[3]) {
+    out[0] = __atomic_load_n(&oom_waits, __ATOMIC_RELAXED), out[1] = __atomic_load_n(&oom_wait_ns, __ATOMIC_RELAXED);
+    out[2] = __atomic_load_n(&oom_stops, __ATOMIC_RELAXED);
+}
+
 static bool back_unit_locked(Ps5MixedBlock *unit, RangeKind kind, int in_signal, int cause) {
     if (unit->backing.committed) return true;
     PackBlob *pk = unit->pack;
@@ -578,7 +598,7 @@ static bool back_unit_locked(Ps5MixedBlock *unit, RangeKind kind, int in_signal,
                   : rep.private_status ? rep.private_status
                   : rep.private_unmap_status ? rep.private_unmap_status
                   : (rep.fixed_attempted && rep.mapping_status) ? rep.mapping_status : rc;
-        log_backed_totals(call, unit->backing.address, err, in_signal);
+        if (!oom_quiet) log_backed_totals(call, unit->backing.address, err, in_signal);   // (only the last try's)
         return false;
     }
     __atomic_add_fetch(&backed_units[kind], 1, __ATOMIC_RELAXED);
@@ -1013,7 +1033,26 @@ static void fault_handler(int sig, siginfo_t *si, void *uc) {
                 uint64_t pg = addr & ~(uint64_t)(PS5_MEM_PAGE - 1);
                 if (backed && is_write && !prot_watch_is_armed(pg)) prot_watch_mark_written(pg, PS5_MEM_PAGE);
                 unit_unlock(unit);
-                if (backed) { ps5_mem_batch_swap(batch); return; } // Retry the faulting access now that the unit is backed.
+                if (backed) {   // Retry the faulting access now that the unit is backed.
+                    oom_tries = 0, oom_quiet = 0;
+                    ps5_mem_batch_swap(batch);
+                    return;
+                }
+                // MKW_OOM_WAIT: ask the governor for memory, wait a little and retry, up to OOM_TRIES in a row.
+                void (*oh)(uint64_t) = __atomic_load_n(&oom_hook, __ATOMIC_ACQUIRE);
+                if (oh && __atomic_load_n(&oom_wait_on, __ATOMIC_ACQUIRE) == 1 && oom_tries + 1 < OOM_TRIES) {
+                    uint64_t w0 = plat_now_ns();
+                    oom_tries++;
+                    oom_quiet = oom_tries + 1 < OOM_TRIES;   // the next try's failure is logged only if it is the last
+                    if (oom_tries == 1) __atomic_add_fetch(&oom_waits, 1, __ATOMIC_RELAXED);
+                    oh(PS5_MEM_UNIT);
+                    usleep(OOM_SLEEP_US);
+                    __atomic_add_fetch(&oom_wait_ns, plat_now_ns() - w0, __ATOMIC_RELAXED);
+                    ps5_mem_batch_swap(batch);
+                    return;
+                }
+                if (oom_tries) __atomic_add_fetch(&oom_stops, 1, __ATOMIC_RELAXED);
+                oom_quiet = 0;
                 // Backing a committed guest unit failed (OOM / VM map limit). Never fall through to
                 // thaw_fault (which sees an RW guest page and returns 1, causing an infinite fault loop).
                 back_failed = true;

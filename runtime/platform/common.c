@@ -236,6 +236,9 @@ __attribute__((weak)) uint64_t plat_mem_pack_range(uint64_t lo, uint64_t hi, con
     return 0;
 }
 __attribute__((weak)) void plat_mem_pack_collect(void) {}
+__attribute__((weak)) void plat_mem_oom_hook(void (*fn)(uint64_t need)) { (void)fn; }
+__attribute__((weak)) void plat_mem_oom_wait_mode(int on) { (void)on; }
+__attribute__((weak)) void plat_mem_oom_stats(uint64_t out[3]) { out[0] = out[1] = out[2] = 0; }
 __attribute__((weak)) void plat_mem_pack_summary(char *out, size_t cap) { if (cap) out[0] = 0; }
 __attribute__((weak)) int plat_mem_cold_census_step(uint32_t budget_us, uint32_t freeze_s, int (*freeze_fn)(uint64_t),
                                                    char *out, size_t cap) {
