@@ -494,8 +494,14 @@ instrumented. `pgo.c` writes `logs/mkw-pgo-<pid>-exit.profraw` beside `mkw.log` 
 uv run tools/ps5/build_game.py ... --pgo-gen-runtime          # instrumented: objects in game-objects/rt-gen
 # a 150 s Grand Prix benchmark on the console, then fetch logs/mkw-pgo-*-exit.profraw over FTP
 llvm-profdata-21 merge -o build/pgo/rt.profdata mkw-pgo-*-exit.profraw
-uv run tools/ps5/build_game.py ... --pgo-use-runtime build/pgo/rt.profdata --lto thin   # rt-pgo-lto
+uv run tools/ps5/build_game.py ...   # rt-pgo-lto: build/pgo/rt.profdata and --lto thin are the defaults
 ```
+
+Every build takes `build/pgo/rt.profdata` when it exists and compiles the runtime as ThinLTO (`--pgo-use-runtime none`,
+`--lto off` turn them off), and writes `runtime-build.json` beside the objects. Both builders, the PC's Build for PS5
+and Build on this PS5, link the release's `loader-inventory.o`, so `release_ps5.py` refuses one not built as PGO and
+ThinLTO (`--allow-plain-runtime` packs it anyway) and records the kind as `runtime_build` in `pitstop-runtime.json`.
+The profile comes from a game run and stays out of git: the machine that makes a release needs it.
 
 `--lto thin` compiles the runtime as ThinLTO bitcode. Both relocatable links (`ld.lld -r`, the runtime and loader
 inventories) do its code generation, with `-mllvm -emulated-tls` as `prospero-lld` passes it to the title link: the
