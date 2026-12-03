@@ -681,6 +681,8 @@ void vk_tex_pool_stop(void) {
 static VmaPool rt_pools[VK_MAX_MEMORY_TYPES];
 static int rt_blocks = -1, rt_reserved;     // rt_lock (rt_reserved: minBlockCount kept for the first type only)
 static PlatMutex rt_lock = PLAT_MUTEX_INIT;
+static _Thread_local int tl_mir_got;       // the last vma_image placed its image in mir_pool (Tex.mir)
+static _Thread_local int tl_rt_got;        // ... in rt_pool, or a kept render target was taken (Tex.rtp)
 static _Thread_local int tl_rt;             // create_tex_: the image being made is a GPU-only pool's render target
 #ifdef MKW_PS5_NATIVE
 // Evictable mirrored textures (ASTC->BC1/BC7, ~1-1.8 GiB) live in their own 16 MiB dynamic VMA pool (minBlockCount = 0)
@@ -753,6 +755,30 @@ static void rt_reserve_stop(void) {
 #endif
 }
 
+void tex_pool_stats(VmaDetailedStatistics out[3]) {
+    memset(out, 0, 3 * sizeof *out);
+    VkCtx *c = vk_ctx();
+    if (!c) return;
+    for (uint32_t i = 0; i < VK_MAX_MEMORY_TYPES; i++) {
+        VmaPool p[3] = {NULL, __atomic_load_n(&rt_pools[i], __ATOMIC_ACQUIRE), NULL};
+#ifdef MKW_PS5_NATIVE
+        p[0] = __atomic_load_n(&mir_pools[i], __ATOMIC_ACQUIRE);
+#endif
+        if (!i) p[2] = __atomic_load_n(&tex_pool, __ATOMIC_ACQUIRE);
+        for (int k = 0; k < 3; k++) {
+            if (!p[k]) continue;
+            VmaDetailedStatistics d;
+            vmaCalculatePoolStatistics(c->vma, p[k], &d);
+            out[k].statistics.blockCount += d.statistics.blockCount;
+            out[k].statistics.blockBytes += d.statistics.blockBytes;
+            out[k].statistics.allocationBytes += d.statistics.allocationBytes;
+            out[k].unusedRangeCount += d.unusedRangeCount;
+            if (d.unusedRangeCount && d.unusedRangeSizeMax > out[k].unusedRangeSizeMax)
+                out[k].unusedRangeSizeMax = d.unusedRangeSizeMax;
+        }
+    }
+}
+
 static int tex_ps5_dedicated_on(void) {
 #ifdef MKW_PS5_NATIVE
     // MKW_PS5_DEDICATED_TEX (default 1, as since 15/11/2026; 0 or "ab" to measure): every >= 1024x1024 sampled texture
@@ -768,13 +794,14 @@ static int tex_ps5_dedicated_on(void) {
 
 VkResult vma_image(VkCtx *c, const VkImageCreateInfo *ci, const VmaAllocationCreateInfo *ai, VkImage *img,
                    VmaAllocation *alloc) {
+    tl_mir_got = tl_rt_got = 0;
     VmaPool pool = __atomic_load_n(&tex_pool, __ATOMIC_ACQUIRE);
     uint32_t type;
     if (tl_rt && !ai->pool && vmaFindMemoryTypeIndexForImageInfo(c->vma, ci, ai, &type) == VK_SUCCESS) {
         VmaPool rp = rt_pool(c, type);
         VmaAllocationCreateInfo pa = *ai;
         pa.pool = rp;
-        if (rp && vmaCreateImage(c->vma, ci, &pa, img, alloc, NULL) == VK_SUCCESS) return VK_SUCCESS;
+        if (rp && vmaCreateImage(c->vma, ci, &pa, img, alloc, NULL) == VK_SUCCESS) return tl_rt_got = 1, VK_SUCCESS;
     }
 #ifdef MKW_PS5_NATIVE
     if (tl_mir && !ai->pool && vmaFindMemoryTypeIndexForImageInfo(c->vma, ci, ai, &type) == VK_SUCCESS) {
@@ -782,7 +809,7 @@ VkResult vma_image(VkCtx *c, const VkImageCreateInfo *ci, const VmaAllocationCre
         if (mp) {
             VmaAllocationCreateInfo pa = *ai;
             pa.pool = mp;
-            if (vmaCreateImage(c->vma, ci, &pa, img, alloc, NULL) == VK_SUCCESS) return VK_SUCCESS;
+            if (vmaCreateImage(c->vma, ci, &pa, img, alloc, NULL) == VK_SUCCESS) return tl_mir_got = 1, VK_SUCCESS;
         }
     }
 #endif
@@ -929,6 +956,20 @@ uint64_t vk_texture_rt_recycle_drain(void) { return rt_recycle_sweep(1); }
 uint64_t vk_texture_rt_recycle_sweep_idle(void) { return rt_recycle_sweep(0); }
 
 // One of shape s: its image (bound to its memory) and allocation; 0 none
+int tex_rt_kept(uint64_t *mem, uint64_t *bytes, int cap) {
+    VkCtx *c = vk_ctx();
+    int n = 0;
+    if (!c) return 0;
+    plat_mutex_lock(&RR.lock);
+    for (int i = 0; i < RR.n && n < cap; i++, n++) {
+        VmaAllocationInfo vi = {0};
+        vmaGetAllocationInfo(c->vma, RR.r[i].alloc, &vi);
+        mem[n] = (uint64_t)(uintptr_t)vi.deviceMemory, bytes[n] = vi.size;
+    }
+    plat_mutex_unlock(&RR.lock);
+    return n;
+}
+
 static int rt_recycle_take(const RtShape *s, VkImage *img, VmaAllocation *alloc) {
     static uint64_t sweep_at, log_at;
     uint64_t now = plat_now_ms();
@@ -938,6 +979,7 @@ static int rt_recycle_take(const RtShape *s, VkImage *img, VmaAllocation *alloc)
     for (int i = 0; i < RR.n; i++)
         if (!memcmp(&RR.r[i].s, s, sizeof *s)) {
             *img = RR.r[i].img, *alloc = RR.r[i].alloc, RR.bytes -= RR.r[i].bytes, RR.r[i] = RR.r[--RR.n], got = 1;
+            tl_rt_got = 1;   // (most kept targets were made in rt_pool; the census groups them by block anyway)
             break;
         }
     if (got) RR.hits++;
@@ -967,7 +1009,20 @@ void vk_tex_failed_counts(int64_t *all, int64_t *gpu_targets) {
     *gpu_targets = __atomic_load_n(&n_failed_rt, __ATOMIC_RELAXED);
 }
 
+static _Thread_local uint64_t tl_vma_ns;   // create_tex_body: its first vma_image's time (the churn census)
+static Tex *create_tex_body(const tex_t *t, const TexKey *k, int defer_init);
+
+// The churn census's view of creation (vk_tex_evict.c tex_churn_made): every entry made, its time and vma_image's.
 Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
+    uint64_t t0 = plat_now_ns();
+    tl_vma_ns = 0, tl_mir_got = tl_rt_got = 0;
+    Tex *e = create_tex_body(t, k, defer_init);
+    if (e) e->mir = e->alloc && tl_mir_got, e->rtp = e->alloc && tl_rt_got;
+    if (e) tex_churn_made(k, e->pub.mirrored && !e->pub.gpu_owned, plat_now_ns() - t0, tl_vma_ns);
+    return e;
+}
+
+static Tex *create_tex_body(const tex_t *t, const TexKey *k, int defer_init) {
     static volatile int32_t n_unmapped, n_unsupported, n_unbound;
     VkCtx *c = vk_ctx();
     const nvn_texdesc *d = &t->d;
@@ -1166,8 +1221,10 @@ Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
 #endif
         int rec = tl_rt && !tex_pf_thread && tex_rt_recycle_on();
         if (rec) rt_shape_of(&ci, &e->rt_shape), e->rt_rec = 1;
+        uint64_t v0 = plat_now_ns();
         VkResult r = rec && rt_recycle_take(&e->rt_shape, &img, &e->alloc) ? VK_SUCCESS
                                                                         : vma_image(c, &ci, &ai, &img, &e->alloc);
+        tl_vma_ns = plat_now_ns() - v0;
         uint64_t vram_used = 0, vram_budget = 0;
         int vram_exact = 0;
         // the probe image only when its size is used, out of memory (MKW_TEX_MAKE_FAST; before, every new texture made
@@ -1190,12 +1247,15 @@ Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
         for (int round = 0; can_fit && r == VK_ERROR_OUT_OF_DEVICE_MEMORY && !tex_pf_thread && rel_oldest() && round < 8;
              round++) {
             VkDeviceSize freed = 0;
+            int cause0 = tex_churn_cause;
+            tex_churn_cause = VK_TC_OOM;
             for (Tex *rl; freed < 2 * need + (16ull << 20) && (rl = rel_oldest());) {
                 VmaAllocationInfo vi = {0};
                 if (rl->alloc) vmaGetAllocationInfo(c->vma, rl->alloc, &vi);
                 freed += vi.size;
                 destroy_idle(rl);
             }
+            tex_churn_cause = cause0;
             vk_mem_collect();
             r = vma_image(c, &ci, &ai, &img, &e->alloc);
         }

@@ -250,6 +250,9 @@ extern uint32_t vk_tex_reg_limit;
 void vk_sampler_register(int id, const samp_par *s);                // sampler descriptor slot (copied)
 uint64_t vk_texture_trim_gov(uint64_t bytes);   // the governor's: idle longer, oldest first, the lock released between batches
 uint64_t vk_texture_trim_gov_idle(uint64_t bytes, uint32_t max_idle);
+// MKW_GOV_COMPACT (vk_tex_evict.c): near out of memory, every entry of the least-filled mir_pool blocks goes (in use or
+// not) so whole blocks go back to the system; blocks emptied, how many
+uint32_t vk_texture_compact_mir(uint32_t max_blocks);
 uint64_t vk_texture_trim(uint64_t bytes);      // out of memory: released and idle mirrored textures go (vk_staging)
 uint64_t vk_texture_rt_recycle_drain(void);      // MKW_RT_RECYCLE: all kept render targets go (memory short)
 uint64_t vk_texture_rt_recycle_sweep_idle(void); // MKW_RT_RECYCLE: idle kept render targets go (governor soft pass)
@@ -591,7 +594,41 @@ void vk_mem_snap(VkMemSnap *s);
 typedef struct { uint64_t gov_soft, gov_hard, gov_freed, relieves, stg_deferred; } VkMemPressure;
 void vk_mem_pressure(VkMemPressure *p);
 void vk_tex_astc_deferred(uint64_t *lookups, uint64_t *frames);
-void vk_mem_shutdown(void);                        // before vk_shutdown: waits idle, frees every memory and texture object
+// Texture churn census (vk_tex_evict.c, read with no lock): why recreatable (mirrored) entries were destroyed, how soon
+// the same texture (same key) was created again, and what creating entries cost. Since start.
+enum { VK_TC_OTHER, VK_TC_GOV, VK_TC_OOM, VK_TC_REL, VK_TC_OVERWRITTEN, VK_TC_PRESSURE, VK_TC_PURGE, VK_TC_COMPACT, VK_TC_N };
+enum { VK_TC_AGES = 4 };   // created again within 1 s, 5 s, 30 s, later
+typedef struct {
+    uint64_t made, made_mir;                 // entries created; of them mirrored
+    uint64_t create_ns, vma_ns, vma_n;       // create_tex time summed over its threads; of it vma_image's (first try)
+    uint64_t gone[VK_TC_N][2];               // mirrored entries destroyed, by cause, [live, released by the game]
+    uint64_t back[VK_TC_N][2][VK_TC_AGES];   // of them created again, by how soon
+} VkTexChurn;
+void vk_tex_churn(VkTexChurn *out);
+// Block census (vk_tex_evict.c, takes tex_lock): the texture pools' VMA blocks, and for mir_pool how many 16 MiB blocks
+// would empty whole if every entry idle for more than VK_TB_IDLE[t] submits went (released ones count as idle).
+enum { VK_TB_T = 4 };
+extern const uint32_t VK_TB_IDLE[VK_TB_T];
+typedef struct {
+    uint64_t pool_block[3], pool_alloc[3], pool_hole_max[3];   // [0] mir_pool, [1] rt_pool, [2] tex_pool
+    uint32_t pool_blocks[3], pool_holes[3];
+    uint64_t all_block, all_alloc, all_hole_max;               // every pool and memory type
+    uint32_t all_blocks, all_holes;
+    uint32_t entries, mir_blocks;                              // mir_pool entries, the blocks they are in
+    uint64_t mir_live;                                         // their bytes
+    uint32_t empty_n[VK_TB_T], most_n[VK_TB_T];                // blocks wholly / >= 75 % idle at each threshold
+    uint64_t empty_live[VK_TB_T], idle_live[VK_TB_T];          // bytes in those empty blocks; idle bytes anywhere
+    // rt_pool's render targets (Tex.rtp) and the kept ones (MKW_RT_RECYCLE): per block, live bytes; blocks whose
+    // targets were all last looked up more than VK_TB_IDLE[t] ago (kept ones count as idle); blocks by fill quarter
+    uint32_t rt_entries, rt_blocks, rr_n, rt_rr_only, rt_one;  // rt_one: blocks holding a single target
+    uint64_t rt_live, rr_bytes;
+    uint32_t rt_empty_n[VK_TB_T], rt_fill[4];
+    uint64_t rt_empty_live[VK_TB_T];
+    double lock_ms, ms;
+} VkTexBlocks;
+void vk_tex_block_census(VkTexBlocks *out);
+extern const char *const vk_tc_names[VK_TC_N];
+void vk_mem_shutdown(void);                       // before vk_shutdown: waits idle, frees every memory and texture object
 
 // Textures. Images are keyed by storage GPU address plus descriptor and stay in VK_IMAGE_LAYOUT_GENERAL. A mirrored
 // texture (CPU-written pool storage, MNG tex_mirrored) is uploaded on first use and again when its storage pages were

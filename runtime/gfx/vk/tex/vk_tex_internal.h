@@ -71,6 +71,8 @@ typedef struct Tex {
     uint16_t pin;                 // held by a caller inside an upload or texel copy (tex_pin): eviction and the release
                                   // sweeps skip it, since staging that runs short trims textures on this same thread
                                   // (the lock is recursive) and the caller goes on using the entry afterwards
+    uint8_t rtp;                  // own memory in rt_pool (a GPU-only pool's render target; vk_tex_block_census)
+    uint8_t mir;                  // own memory in mir_pool (PS5: an evictable mirrored ASTC texture; vk_tex_block_census)
     uint8_t rt_rec;               // MKW_RT_RECYCLE: a GPU-only pool's render target in own memory; rt_shape made it
     RtShape rt_shape;
     uint8_t arm_pending;          // MKW_ARM_DEFER: uploaded with its pages not armed yet; checked by hash meanwhile
@@ -307,6 +309,16 @@ void upload_free_staged(MakeStaged *st);
 // tex_lock: create_tex gives up instead of freeing memory (released and idle entries are tex_lock's), upload stages
 // without the upload lock and sets tex_pf_failed when it cannot (from upstream b2aa929c's prefetch thread, #899, MIT)
 extern _Thread_local int tex_pf_thread, tex_pf_failed;
+// Texture churn census (vk_tex_evict.c, vk.h VkTexChurn): the destroying caller names its cause (VK_TC_*) in
+// tex_churn_cause around its destroy_idle / destroy_tex calls; destroy_tex notes each mirrored entry that goes, and
+// create_tex each entry it makes, with its time and vma_image's.
+extern _Thread_local int tex_churn_cause;
+void tex_churn_gone(const Tex *e);
+void tex_churn_made(const TexKey *k, int mirrored, uint64_t create_ns, uint64_t vma_ns);
+// vk_tex_image.c: the texture pools' VMA statistics, summed over memory types: [0] mir_pool, [1] rt_pool, [2] tex_pool
+void tex_pool_stats(VmaDetailedStatistics out[3]);
+// vk_tex_image.c: the render targets MKW_RT_RECYCLE keeps, as (device memory, bytes); how many, at most cap
+int tex_rt_kept(uint64_t *mem, uint64_t *bytes, int cap);
 // MKW_PRECHECK_MAKE: an entry made off tex_lock, put in the cache with its first upload's hash and generation, its
 // write watch left to MKW_ARM_DEFER's worker when that is on (vk_tex_upload.c); tex_lock held
 void tex_made_publish(Tex *e, uint32_t g0, uint64_t h);

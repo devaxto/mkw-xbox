@@ -328,6 +328,8 @@ static const CfgRow rows[] = {
     K("FLIGHT_THUMBS"),
     K("FREEZE_IDLE"),
     K("GLYPH_DUMP"),
+    K("GOV_COMPACT"),
+    K("GOV_ESCALATE"),
     K("GOV_EVICT_IDLE"),
     K("GOV_RATE_LIMIT"),
     K("GOV_TOTAL"),

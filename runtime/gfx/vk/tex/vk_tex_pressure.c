@@ -98,7 +98,8 @@ static int outside_vram(VkCtx *c, uint32_t type) {
 #define RP_IDLE 64
 
 static int drop_textures(VkCtx *c, int drain_rel, uint32_t min_age, uint64_t *bytes) {
-    int out = 0;
+    int out = 0, cause0 = tex_churn_cause;
+    tex_churn_cause = VK_TC_PURGE;
     for (Tex *r; drain_rel && (r = rel_oldest());) {   // released entries kept for reuse: the first pass takes
         VmaAllocationInfo vi = {0};                         // them all (rel_oldest: not one a caller has pinned)
         if (r->alloc) vmaGetAllocationInfo(c->vma, r->alloc, &vi);
@@ -106,7 +107,10 @@ static int drop_textures(VkCtx *c, int drain_rel, uint32_t min_age, uint64_t *by
         destroy_idle(r);
     }
     Tex **cand = malloc(sizeof *cand * (size_t)(by_key.n + 1));
-    if (!cand) return out;
+    if (!cand) {
+        tex_churn_cause = cause0;
+        return out;
+    }
     int n = 0;
     for (uint32_t i = 0; i < by_key.cap; i++) {   // collected first: destroy_idle changes the table
         Tex *e = by_key.vals[i];
@@ -120,6 +124,7 @@ static int drop_textures(VkCtx *c, int drain_rel, uint32_t min_age, uint64_t *by
         *bytes += vi.size, out++;
         destroy_idle(cand[i]);
     }
+    tex_churn_cause = cause0;
     free(cand);
     return out;
 }
@@ -196,7 +201,8 @@ void tex_pressure(void) {
     }
     qsort(cand, (size_t)n, sizeof *cand, oldest_first);
     uint64_t need = packed ? s.allocs - low : 0, freed = 0, host = 0;
-    int out = 0;
+    int out = 0, cause0 = tex_churn_cause;
+    tex_churn_cause = VK_TC_PRESSURE;
     for (int i = 0; i < n && (spilled || freed < need); i++) {   // past the budget: every idle one outside VRAM too
         VmaAllocationInfo vi = {0};
         vmaGetAllocationInfo(c->vma, cand[i]->alloc, &vi);
@@ -206,6 +212,7 @@ void tex_pressure(void) {
         else freed += vi.size;
         destroy_idle(cand[i]), out++;
     }
+    tex_churn_cause = cause0;
     free(cand);
     next_at = submit_epoch + (freed < need || (spilled && !host) ? PRESSURE_RETRY : PRESSURE_SETTLE);
     if (!out) return;   // the driver's usage over the budget with nothing outside VRAM: its own memory, not ours

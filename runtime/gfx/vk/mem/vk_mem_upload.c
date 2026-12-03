@@ -612,11 +612,30 @@ void vk_mem_governor(int force) {
         if (!force) pk_freed = pack_step(by_total ? total : avail);
         // Escalate eviction when all-free direct memory drops below 384/256 MiB: in ko-sw22 a 10 s Leg-3 burst drove
         // free memory from 321 to 0 MiB while GOV_EVICT_IDLE=900 (~3 s) refused to evict any of 1,755 MiB of textures.
-        uint32_t gov_idle = total < (256ull << 20) ? 120u : total < (384ull << 20) ? 450u : 0u;
+        // MKW_GOV_ESCALATE=0 (a test, "ab" to compare): no escalation, MKW_GOV_EVICT_IDLE alone. ko-churn1 (02/12/2026):
+        // at ~3.7 submits a frame 120 submits is ~0.5 s; 65,459 of 101,606 governor evictions came back, 12,837 within
+        // 1 s, and the 45 GiB evicted in ko-gov1 never raised free direct memory (a VMA block goes back only empty).
+        static int escalate = -1;
+        if (escalate < 0) escalate = rt_knob("GOV_ESCALATE", "1");
+        uint32_t gov_idle = !RT_KNOB_ON(escalate)       ? 0u
+                            : total < (256ull << 20) ? 120u
+                            : total < (384ull << 20) ? 450u
+                                                     : 0u;
         trim_freed = by_total ? vk_texture_trim_gov_idle(GOV_TRIM_HARD, gov_idle) : vk_texture_trim(GOV_TRIM_HARD);
         sp_freed = vk_sparse_trim(GOV_TRIM_HARD);
         sh_freed = shadow_trim(GOV_TRIM_HARD);
         h0_freed = vk_usnap_trim(8ull << 20) + (uint64_t)vk_exec_cb_trim_spare(2) * (4ull << 20);
+        // MKW_GOV_COMPACT (default 0, a test; vk_tex_evict.c vk_texture_compact_mir): under 128 MiB free in all, empty
+        // up to 4 (8 in ko-cmp1/2: one pass's re-creations made a 43 ms frame) of mir_pool's least-filled blocks, at most every 2 s, since what the trims above free stays in VMA's
+        // blocks (ko-blk1, 03/12/2026: 6 MiB available while they freed 20-100 MiB a tick, then out of memory). On the
+        // headroom thread only (not a relief, which runs on the thread that ran short).
+        static int compact = -1;
+        static uint64_t compact_at;
+        if (compact < 0) compact = rt_knob("GOV_COMPACT", "0");
+        if (RT_KNOB_ON(compact) && !force && by_total && total < (128ull << 20) && t0 - compact_at >= 2000000000ull) {
+            compact_at = t0;
+            (void)vk_texture_compact_mir(4);
+        }
         vk_mem_collect();
         // MKW_ZERO_SCAN_CACHE (default 1, "ab" to compare): skip the units found not all zero earlier in the same
         // freeze. Without it a race's hard level, every ~4 frames, read ~1.4 GB of frozen units and freed 0 MiB
