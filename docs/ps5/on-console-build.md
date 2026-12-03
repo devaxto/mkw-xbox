@@ -225,7 +225,11 @@ clang's frontend is linked into a game-free title and runs each compile in-proce
 - **Memory.** `kernel.flexibleMemorySize` may be at most 1 GiB: 6 GiB was refused at launch ("not valid ...
   max: 1073741824"). That is not the title's heap: the title links PS5_Vulkan's recipe, which sends `malloc` and
   `operator new` to the platform layer's heap in direct memory (`ps5platform/heap.h`: dlmalloc over a 12 GiB
-  pool), so flexible memory only serves libc's own heap and the system libraries. `-disable-free` is dropped from
+  pool), so flexible memory serves libc's own heap, the system libraries and, it seems, anonymous `mmap`s: the
+  title's 640 MiB of it (`build_game.py` `FLEXIBLE_MIB`) is not there for big buffers. lld's in-memory output was
+  first LLVM's own in-memory `FileOutputBuffer`, an `mmap` of the whole image, and 0.4.0's relocatable link failed
+  on a player's console with "failed to open /mem/combined.o: Cannot allocate memory" (issue #69, 04/12/2026); the
+  patch now gives it a `malloc`'d buffer, handed over without a copy. `-disable-free` is dropped from
   each job, otherwise cc1 leaks its whole compiler instance on purpose.
 - **A title cannot `chdir`** (EPERM) but reads and writes `/data` fine. The jobs pass cc1 `-working-directory`
   and absolute outputs, which keeps file names, and so the objects, as on the PC.
