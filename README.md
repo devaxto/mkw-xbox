@@ -33,8 +33,8 @@ Early, and moving fast. On 18/11/2026 on a base PS5:
 
 - **Boot, movies, menus and races work**, with direct Vulkan display over RADV, stereo sound through `sceAudioOut`, and
   up to four signed-in DualSense controllers with rumble and PlayStation button prompts.
-- **Races run at 60 fps by default, without frame generation**: about 57-59 fps on average in a Grand Prix benchmark,
-  with the occasional slower frame keeping the race at 0.95-0.98x real time (see [Performance](#performance)). The
+- **Races run at 60 fps by default, without frame generation**: about 58 fps on average in a Grand Prix benchmark,
+  with the occasional slower frame keeping the race at 0.97x real time (see [Performance](#performance)). The
   game's 30 fps mode (full speed) and frame generation are options in **Pit Stop > Display**.
 - **Multiplayer:** the game's split screen (one DualSense per signed-in player) and its local wireless mode over the
   LAN, between PS5s or with the PC build of the same version ([docs/ps5/multiplayer.md](docs/ps5/multiplayer.md)). There is no
@@ -254,22 +254,30 @@ frame generation off):
 
 | Date | Frame rate setting | Average frame time | Typical frame | 1% low | Race speed |
 |---|---|---|---|---|---|
+| 03/12/2026 | 60 fps (the default) | 17.1–17.3 ms (57.7–58.5 fps) | (not logged) | 35.5–38.1 fps | 0.97x |
+| 30/11/2026 | 60 fps (the default) | 16.8 ms (59.5–59.6 fps) | 16.7 ms (at the cap) | 43.1–43.8 fps | 0.97x |
 | 24/11/2026 | 60 fps (the default) | 17.0 ms (58.8 fps) | 16.7 ms (at the cap) | 43.1 fps | 0.98x |
 | 22/11/2026 | 60 fps (the default) | 17.1 ms (58.5 fps) | 16.8 ms | 42.1 fps | 0.97x |
 | 20/11/2026 | 60 fps (the new default) | 17.0–17.4 ms (57–59 fps) | 16.7 ms (at the cap) | 35–41 fps | 0.95–0.98x |
 | 16/11/2026 | 30 fps (the previous default) | 33.3 ms | 33.3 ms | | 1.00x |
 
-The 24/11 row is one run of `main` at `ps5-0.2.1-31-g23b2024` (with the memory fixes for issue 11: shadow maps,
-texture pressure eviction and cold memory packing): 0.1% low 21.9 fps, worst frame 63.7 ms, 38 of 12,348 frames over
-33.3 ms. The 22/11 row is one run of `main` at `v0.1.17-153-g30b6f62` (after the 0.1.17 merge and the partial texture
-re-uploads): 0.1% low 25.8 fps, worst frame 77.6 ms, 21 of 12,279 frames over 33.3 ms.
+The 03/12 row is three runs of `main` at `ps5-0.3.0-187-g0398b335` (after PRs #59 and #62) as it ships, without
+`MKW_TRACE=perf`: 0.1% low 25.8–27.2 fps, worst frame 178–180 ms, 19–27 of ~12,200 frames over 33.3 ms (7–8 over
+50 ms); all three ran to the end. It is a regression from 30/11, not a slower console: a control run of the 30/11
+build on the same console the same morning gave 16.80 ms and a 1% low of 43.9 fps, as on 30/11. The cause is not
+found yet. The 30/11 row is three runs of `main` at `ps5-0.3.0-112-g39a6772c` (after the CCX pinning fix, PR #52) as it ships,
+without `MKW_TRACE=perf`: 0.1% low 22.7–23.8 fps, worst frame 177–199 ms, 23–24 of ~12,500 frames over 33.3 ms (7–8
+over 50 ms); all three ran to the end. The 24/11 row is one run of `main` at `ps5-0.2.1-31-g23b2024` (with the memory
+fixes for issue 11: shadow maps, texture pressure eviction and cold memory packing): 0.1% low 21.9 fps, worst frame
+63.7 ms, 38 of 12,348 frames over 33.3 ms. The 22/11 row is one run of `main` at `v0.1.17-153-g30b6f62` (after the
+0.1.17 merge and the partial texture re-uploads): 0.1% low 25.8 fps, worst frame 77.6 ms, 21 of 12,279 frames over
+33.3 ms.
 
-The new default is untested on the console as it ships: these numbers come from benchmark races with the runtime's
-performance logging on (`MKW_TRACE=perf`, which costs a little), set to 60 fps by hand. Menus, time trials, long
-sessions and other courses have not been played at the new default yet.
+The rows before 30/11 come from benchmark races with the runtime's performance logging on (`MKW_TRACE=perf`, which
+costs a little). Menus, time trials, long sessions and other courses have not been played at the new default yet.
 
-**Split screen** as it ships, held at 30 fps (24/11/2026, the same benchmark and build as the 1-player row above,
-`ps5-0.2.1-31-g23b2024`; every player is driven by a script):
+**Split screen** as it ships, held at 30 fps (24/11/2026, the same benchmark and build as the 24/11 1-player row
+above, `ps5-0.2.1-31-g23b2024`; every player is driven by a script):
 
 | Players | Average frame time | Typical frame | 1% low | 0.1% low | Worst frame | Race speed |
 |---|---|---|---|---|---|---|
