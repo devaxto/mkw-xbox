@@ -545,8 +545,23 @@ static uint64_t pack_step(uint64_t avail) {
 // reliefs since start (vk_mem_pressure, with the staging uploads deferred below).
 static volatile uint64_t gov_soft_n, gov_hard_n, gov_freed_bytes, relieve_n;
 
+// MKW_OOM_WAIT (default 1; ps5_guest_memory.c): a guest fault that found no direct memory sets oom_req and waits; the
+// next tick (every 200 ms when memory is that low) takes it as an emergency: the hard level whatever the counts say, and
+// mir_pool's least-filled blocks emptied (vk_texture_compact_mir), not left to MKW_GOV_COMPACT's switch and 2 s limit,
+// since that is what gives direct memory back (texture evictions stay in their VMA blocks).
+static volatile uint64_t oom_req, oom_passes;
+static void oom_request(uint64_t need) { __atomic_add_fetch(&oom_req, need, __ATOMIC_RELAXED); }   // signal-safe
+
 void vk_mem_governor(int force) {
     static uint32_t idle_logs;
+    static volatile int oom_init;   // (set up on the first call; a second thread doing it too does the same)
+    if (!__atomic_load_n(&oom_init, __ATOMIC_ACQUIRE)) {
+        int on = rt_knob("OOM_WAIT", "1");
+        plat_mem_oom_wait_mode(RT_KNOB_ON(on));
+        plat_mem_oom_hook(oom_request);
+        __atomic_store_n(&oom_init, 1, __ATOMIC_RELEASE);
+    }
+    uint64_t oom = force ? 0 : __atomic_exchange_n(&oom_req, 0, __ATOMIC_ACQ_REL);
     if (!force) plat_mem_pack_collect();   // the blobs of units unpacked since: freed here, not in the fault handler
     // The cold tracker (ps5_guest_memory.c plat_mem_cold_census_step): runs at 20 ms/tick so cold units are already
     // frozen before dmem hits DMEM_SOFT_BYTES; when MKW_COLD_CENSUS=0 (only MKW_PACK on), line is NULL so cc_unit
@@ -588,7 +603,7 @@ void vk_mem_governor(int force) {
         uint64_t t = plat_mem_dmem_free_total();
         if (t != UINT64_MAX && t > avail) total = t;
     }
-    int hard = by_total ? total < DMEM_HARD_BYTES || avail < DMEM_FLOOR_BYTES : avail < DMEM_HARD_BYTES;
+    int hard = oom || (by_total ? total < DMEM_HARD_BYTES || avail < DMEM_FLOOR_BYTES : avail < DMEM_HARD_BYTES);
     if (!hard && total >= DMEM_SOFT_BYTES) {
         vk_mem_shadow_shed(0);
         return;
@@ -632,7 +647,19 @@ void vk_mem_governor(int force) {
         static int compact = -1;
         static uint64_t compact_at;
         if (compact < 0) compact = rt_knob("GOV_COMPACT", "0");
-        if (RT_KNOB_ON(compact) && !force && by_total && total < (128ull << 20) && t0 - compact_at >= 2000000000ull) {
+        if (oom) {   // MKW_OOM_WAIT's emergency: a guest thread is waiting for a unit
+            compact_at = t0;
+            uint32_t emptied = vk_texture_compact_mir(8);
+            uint64_t n = __atomic_add_fetch(&oom_passes, 1, __ATOMIC_RELAXED);
+            uint64_t ow[3];
+            plat_mem_oom_stats(ow);
+            if (n <= 16 || !(n & (n - 1)))
+                rt_log("vk: memory governor: emergency pass %llu for a guest fault with no direct memory (%llu KiB "
+                       "asked; %u blocks emptied; waits %llu, %.0f ms in all, %llu stopped anyway)",
+                       (unsigned long long)n, (unsigned long long)(oom >> 10), emptied, (unsigned long long)ow[0],
+                       ow[1] / 1e6, (unsigned long long)ow[2]);
+        } else if (RT_KNOB_ON(compact) && !force && by_total && total < (128ull << 20) &&
+                   t0 - compact_at >= 2000000000ull) {
             compact_at = t0;
             (void)vk_texture_compact_mir(4);
         }

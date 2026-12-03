@@ -407,6 +407,11 @@ typedef struct {
 uint64_t plat_mem_pack(const PlatPackParams *p);   // bytes of direct memory given back
 uint64_t plat_mem_pack_range(uint64_t lo, uint64_t hi, const PlatPackParams *p);   // the same over [lo, hi) only
 void plat_mem_pack_collect(void);                  // frees the blobs of units unpacked since (the governor's thread)
+// MKW_OOM_WAIT (PS5): a fault whose unit cannot be backed calls fn (signal-safe: set a flag) and retries for ~4 s before
+// stopping the game. mode: on or off (the switch); stats: [0] waits begun, [1] their ns, [2] that still stopped.
+void plat_mem_oom_hook(void (*fn)(uint64_t need));
+void plat_mem_oom_wait_mode(int on);
+void plat_mem_oom_stats(uint64_t out[3]);
 // One line for the census: what is packed now, and the packs, unpacks and skips since the last call (which resets
 // them); "" when nothing was ever packed.
 void plat_mem_pack_summary(char *out, size_t cap);

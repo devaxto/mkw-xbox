@@ -377,6 +377,7 @@ static const CfgRow rows[] = {
     K("ODD_CHECK"),
     K("ODD_CHECK_WAR"),
     K("ONE_PER_CORE"),
+    K("OOM_WAIT"),
     K("PACK_COLD_S"),
     K("PACK_FEED_S"),
     K("PACK_OVERWRITE"),
@@ -781,6 +782,11 @@ static const struct { const char *key, *value; } PS5[] = {
     // The free blocks of agl::TextureDataMgr's texture heap packed first (vk_mem_upload.c texfree_pack): 300-650 MiB of
     // backed memory sat in them while racing a Knockout Tour and 1,349 MiB at a rally's change (koTEX2, 27/11/2026).
     {"PACK_TEXFREE", "1"},
+    // The least-filled blocks of mir_pool emptied when all free direct memory is under 128 MiB (vk_tex_evict.c
+    // vk_texture_compact_mir), since evicted textures stay in their VMA blocks: every Knockout Tour with it finished both
+    // rallies (ko-cmp1/2/3, ko-seen1, ko-nobud1, ko-defer1, 02-03/12/2026, free_min 34-90), and the runs without it
+    // stopped out of memory in agl::TextureDataMgr's compaction copy (ko-blk1, texown0-ko, texown1d-ko).
+    {"GOV_COMPACT", "1"},
     // Re-uploads of a written texture whose bytes are those of its last upload left out (vk_tex_upload.c reup_skip):
     // 99.6 % of a 1.8.0 race's re-uploads (2,789 of 2,801, 678 MiB in 1,800 frames; reup-ab1), the write watch flagging
     // pages whose texture bytes did not change. In-race A/B: frame -0.11 / -0.49 ms, busy -0.10 / -0.91 (25/11/2026).
