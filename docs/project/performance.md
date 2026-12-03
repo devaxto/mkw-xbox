@@ -39,10 +39,26 @@ RecompLauncher carry only the end of the log).
 
 ## PS5 Grand Prix, 1 player
 
-Measured on a base PS5 (30/11/2026, Mario Kart World 1.8.0, 1080p, `ps5-0.3.0-112-g39a6772c`, after the CCX pinning
-fix of PR #52): the Grand Prix benchmark (`tools/ps5/bench.py run HOST --mode gp --runs 3`, 210 s from the first
-race's start, the PS5 profile as it ships: 60 fps, frame generation off, no `MKW_TRACE=perf`). Race speed is the mean
-of the log's 5-second `game: speed` lines.
+Measured on a base PS5 (Mario Kart World 1.8.0, 1080p): the Grand Prix benchmark (`tools/ps5/bench.py run HOST --mode
+gp --runs 3 --set BENCH_MAX=210`, 210 s from the first race's start, the PS5 profile as it ships: 60 fps, frame
+generation off, no `MKW_TRACE=perf`). Race speed is the mean of the log's 5-second `game: speed` lines.
+
+03/12/2026, `ps5-0.3.0-187-g0398b335` (after PRs #59 and #62):
+
+| Run | Average frame time | 1% low | 0.1% low | Worst frame | Frames over 33.3 ms (over 50 ms) | Race speed |
+|---|---|---|---|---|---|---|
+| main1203b1 | 17.33 ms (57.7 fps) | 35.5 fps | 27.2 fps | 180.0 ms | 27 of 12,119 (7) | 0.97x |
+| main1203b2 | 17.26 ms (57.9 fps) | 37.4 fps | 25.8 fps | 177.8 ms | 27 of 12,166 (7) | 0.97x |
+| main1203b3 | 17.11 ms (58.5 fps) | 38.1 fps | 26.4 fps | 179.4 ms | 19 of 12,275 (8) | 0.97x |
+| ctl1130 (control: the 30/11 build, same morning) | 16.80 ms (59.5 fps) | 43.9 fps | 23.3 fps | 179.4 ms | 26 of 12,502 (9) | |
+
+The control run puts the regression in the code, not the console or its `mkw.ini` (which has `local_wireless = lan`
+since 30/11): 0.3-0.5 ms more per frame and 1% lows 6-8 fps lower; only the 0.1% low is a little better. In every
+run the last stretch after the final autosave (about 30 s) is the slowest. Not bisected yet; the candidates are the
+PS5 profile changes since 30/11 (the memory headroom reserves, race purge and `PACK_BACKOFF=2` of f0458d30,
+`MKW_RT_RECYCLE` of 3a4a8037, `MKW_ASTC_LOD_FIRST` of 7b899de4).
+
+30/11/2026, `ps5-0.3.0-112-g39a6772c` (after the CCX pinning fix of PR #52):
 
 | Run | Average frame time | 1% low | 0.1% low | Worst frame | Frames over 33.3 ms (over 50 ms) | Race speed |
 |---|---|---|---|---|---|---|
