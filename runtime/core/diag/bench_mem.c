@@ -42,6 +42,7 @@ typedef struct {
     uint64_t ns;
     float v[M_N];
     uint32_t gov_soft, gov_hard, relieves, stg_deferred;   // since start
+    uint64_t astc_def_lookups, astc_def_frames;            // by_id() zero stand-ins from MKW_ASTC_FRAME_TEXELS
     float gov_freed;                                       // MiB, since start
 } Sample;
 
@@ -89,6 +90,7 @@ static void sample(Sample *s) {
     vk_mem_pressure(&vp);
     s->gov_soft = (uint32_t)vp.gov_soft, s->gov_hard = (uint32_t)vp.gov_hard, s->relieves = (uint32_t)vp.relieves;
     s->stg_deferred = (uint32_t)vp.stg_deferred, s->gov_freed = (float)(vp.gov_freed * MIB);
+    vk_tex_astc_deferred(&s->astc_def_lookups, &s->astc_def_frames);
 }
 
 static void log_sample(const Sample *s) {
@@ -102,6 +104,83 @@ static void log_sample(const Sample *s) {
     rt_log("%s", line);
 }
 
+// Texture churn (vk.h VkTexChurn) since the window's start: what was destroyed by cause, how much of it came back and
+// how soon, and what creating entries cost. Cumulative: a segment's share is the difference of two lines.
+static VkTexChurn churn0;
+static void churn_log(const char *label) {
+    VkTexChurn c;
+    vk_tex_churn(&c);
+    uint64_t made = c.made - churn0.made, mir = c.made_mir - churn0.made_mir, vn = c.vma_n - churn0.vma_n;
+    char line[1600];
+    int o = snprintf(line, sizeof line, "bench: tex churn %s: made %llu (mirrored %llu), create %.3f ms avg (vma %.3f)",
+                     label, (unsigned long long)made, (unsigned long long)mir,
+                     made ? (c.create_ns - churn0.create_ns) / 1e6 / made : 0.0,
+                     vn ? (c.vma_ns - churn0.vma_ns) / 1e6 / vn : 0.0);
+    for (int k = 0; k < VK_TC_N; k++)
+        for (int r = 0; r < 2; r++) {
+            uint64_t g = c.gone[k][r] - churn0.gone[k][r], b[VK_TC_AGES], bt = 0;
+            for (int a = 0; a < VK_TC_AGES; a++) b[a] = c.back[k][r][a] - churn0.back[k][r][a], bt += b[a];
+            if (!g || o >= (int)sizeof line) continue;
+            o += snprintf(line + o, sizeof line - o, "; %s%s gone %llu back %llu (<1s %llu <5s %llu <30s %llu later %llu)",
+                          vk_tc_names[k], r ? "/released" : "", (unsigned long long)g, (unsigned long long)bt,
+                          (unsigned long long)b[0], (unsigned long long)b[1], (unsigned long long)b[2],
+                          (unsigned long long)b[3]);
+        }
+    rt_log("%s", line);
+    uint64_t d[VK_TD_N][VK_TD_WHY], t[VK_TD_N] = {0}, all = 0;
+    for (int k = 0; k < VK_TD_N; k++)
+        for (int w = 0; w < VK_TD_WHY; w++) d[k][w] = c.def[k][w] - churn0.def[k][w], t[k] += d[k][w], all += d[k][w];
+    uint64_t lm = c.lod_made - churn0.lod_made, lr = c.lod_refined - churn0.lod_refined, lg = c.lod_gpu - churn0.lod_gpu;
+    if (lm) rt_log("bench: astc low-detail %s: made %llu, made full later %llu, left low (GPU-written) %llu", label,
+                   (unsigned long long)lm, (unsigned long long)lr, (unsigned long long)lg);
+    if (!all) return;
+    static const char *const cn[VK_TD_N] = {"never made", "gone >30s", "made before, record lost"};
+    o = snprintf(line, sizeof line, "bench: astc deferred %s: %llu texture-frames in %llu episodes", label,
+                 (unsigned long long)all, (unsigned long long)(c.def_episodes - churn0.def_episodes));
+    for (int k = 0; k < VK_TD_N && o < (int)sizeof line; k++)
+        o += snprintf(line + o, sizeof line - o, "; %s %llu (small cap %llu, large cap %llu, texel cap %llu)", cn[k],
+                      (unsigned long long)t[k], (unsigned long long)d[k][0], (unsigned long long)d[k][1],
+                      (unsigned long long)d[k][2]);
+    if (o < (int)sizeof line)
+        snprintf(line + o, sizeof line - o, "; levels 1: %llu (%.1f M texels) 2: %llu more: %llu (both %.1f M texels, "
+                 "%.1f M two levels lower)", (unsigned long long)(c.def_lv[0] - churn0.def_lv[0]),
+                 (c.def_tx_one - churn0.def_tx_one) / 1e6, (unsigned long long)(c.def_lv[1] - churn0.def_lv[1]),
+                 (unsigned long long)(c.def_lv[2] - churn0.def_lv[2]), (c.def_tx - churn0.def_tx) / 1e6,
+                 (c.def_tx_drop - churn0.def_tx_drop) / 1e6);
+    rt_log("%s", line);
+}
+
+// The block census (vk.h VkTexBlocks), with the churn line: what whole-block eviction could give back.
+static void blocks_log(void) {
+    VkTexBlocks b;
+    vk_tex_block_census(&b);
+    const double M = 1048576.0;
+    static const char *const pn[3] = {"mir", "rt", "texpool"};
+    char line[1800];
+    int o = snprintf(line, sizeof line, "bench: tex blocks: all %u blocks %.0f/%.0f MiB (%u holes, largest %.1f)",
+                     b.all_blocks, b.all_block / M, b.all_alloc / M, b.all_holes, b.all_hole_max / M);
+    for (int k = 0; k < 3 && o < (int)sizeof line; k++)
+        o += snprintf(line + o, sizeof line - o, "; %s %u blocks %.0f/%.0f MiB (%u holes, largest %.1f)", pn[k],
+                      b.pool_blocks[k], b.pool_block[k] / M, b.pool_alloc[k] / M, b.pool_holes[k], b.pool_hole_max[k] / M);
+    if (o < (int)sizeof line)
+        o += snprintf(line + o, sizeof line - o, "; mir entries %u in %u blocks %.0f MiB; would empty at idle", b.entries,
+                      b.mir_blocks, b.mir_live / M);
+    for (int t = 0; t < VK_TB_T && o < (int)sizeof line; t++)
+        o += snprintf(line + o, sizeof line - o, " >%u: %u blocks (%.0f MiB live, %u more >=75%%, idle anywhere %.0f MiB)",
+                      VK_TB_IDLE[t], b.empty_n[t], b.empty_live[t] / M, b.most_n[t], b.idle_live[t] / M);
+    if (o < (int)sizeof line)
+        o += snprintf(line + o, sizeof line - o,
+                      "; rt targets %u + kept %u (%.0f MiB) in %u blocks %.0f MiB, %u kept-only, %u single, fill "
+                      "<25%% %u <50%% %u <75%% %u more %u; would empty at idle",
+                      b.rt_entries, b.rr_n, b.rr_bytes / M, b.rt_blocks, b.rt_live / M, b.rt_rr_only, b.rt_one,
+                      b.rt_fill[0], b.rt_fill[1], b.rt_fill[2], b.rt_fill[3]);
+    for (int t = 0; t < VK_TB_T && o < (int)sizeof line; t++)
+        o += snprintf(line + o, sizeof line - o, " >%u: %u (%.0f MiB)", VK_TB_IDLE[t], b.rt_empty_n[t], b.rt_empty_live[t] / M);
+    if (o < (int)sizeof line)
+        snprintf(line + o, sizeof line - o, "; %.2f ms (tex_lock %.2f)", b.ms, b.lock_ms);
+    rt_log("%s", line);
+}
+
 static void sampler(void *arg) {
     (void)arg;
     uint64_t next_log = 0;
@@ -112,6 +191,8 @@ static void sampler(void *arg) {
             __atomic_store_n(&nsamples, n + 1, __ATOMIC_RELEASE);
             if (samples[n].ns >= next_log) {
                 log_sample(&samples[n]);
+                churn_log("so far");
+                blocks_log();
                 next_log = samples[n].ns + BENCH_MEM_LOG_S * 1000000000ull;
             }
         }
@@ -122,6 +203,7 @@ static void sampler(void *arg) {
 void bench_mem_start(uint64_t t0_ns) {
     if (thread) return;
     t0 = t0_ns;
+    vk_tex_churn(&churn0);
     __atomic_store_n(&running, 1, __ATOMIC_RELEASE);
     if (!(thread = plat_thread_new(sampler, NULL, "bench-mem"))) {
         rt_log("bench: no memory sampler thread: no memory report");
@@ -189,12 +271,16 @@ void bench_mem_report(const char *label, uint64_t a_ns, uint64_t b_ns, int resul
     }
     uint32_t hard = l->gov_hard - f->gov_hard, soft = l->gov_soft - f->gov_soft, rel = l->relieves - f->relieves,
              def = l->stg_deferred - f->stg_deferred;
+    uint64_t astc_def = l->astc_def_lookups - f->astc_def_lookups, astc_def_f = l->astc_def_frames - f->astc_def_frames;
     rt_log("bench: mem %s  governor %u hard and %u soft passes freeing %.0f MiB, %u out-of-memory reliefs, %u staging "
-           "uploads deferred", label, hard, soft, l->gov_freed - f->gov_freed, rel, def);
+           "uploads deferred, %llu ASTC lookups deferred (%llu frames)", label, hard, soft, l->gov_freed - f->gov_freed,
+           rel, def, (unsigned long long)astc_def, (unsigned long long)astc_def_f);
+    if (result) churn_log("whole window");
     if (result) {
         if (o > (int)sizeof res - 1) o = (int)sizeof res - 1;
         rt_log("bench: memresult samples=%u secs=%.0f gov_hard=%u gov_soft=%u gov_freed=%.0f relieves=%u "
-               "stg_deferred=%u%s", b - a, (l->ns - f->ns) / 1e9, hard, soft, l->gov_freed - f->gov_freed, rel, def,
-               o ? res : "");
+               "stg_deferred=%u astc_deferred=%llu astc_deferred_frames=%llu%s", b - a, (l->ns - f->ns) / 1e9, hard,
+               soft, l->gov_freed - f->gov_freed, rel, def, (unsigned long long)astc_def,
+               (unsigned long long)astc_def_f, o ? res : "");
     }
 }

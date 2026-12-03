@@ -92,6 +92,7 @@ void vk_texture_spin_update(void) {   // per present (vk_backend.c), so "ab" fol
     if (on != tex_spin_on) __atomic_store_n(&tex_spin_on, on, __ATOMIC_RELAXED);
 }
 uint64_t up_ph_ns[UPH_N], up_ph_n; // upload() phases (MKW_TRACE=perf)
+volatile uint64_t mk_pf_stg_ns, mk_pf_copy_ns, mk_pf_rec_ns;
 UpSlow up_slow;
 uint64_t rc_n, rc_bytes, rc_ns;   // copies out of CPU-written storage (vk_texture_region_copy), for the same perf line
 // MKW_TEX_ALIAS (default on; =0: a new image over live storage starts empty): a new descriptor over the storage of a
@@ -237,8 +238,10 @@ void vk_texture_census(VkTexCensus *s) {
                     if (e->pub.layers > 1 || e->pub.depth > 1) s->astc_rgba_arr_bytes += bytes;
                 }
             } else {
-                if (e->pub.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))
+                if (e->pub.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
                     s->target_bytes += bytes, s->target_n += bytes != 0;
+                    if (nvn_gpu_only(e->pub.addr)) s->gpu_target_bytes += bytes, s->gpu_target_n += bytes != 0;
+                }
                 if (e->pub.gpu_owned)
                     s->gpu_owned_bytes += bytes, s->gpu_owned_n += bytes != 0;
                 else if (e->pub.mirrored)
@@ -389,6 +392,7 @@ void vk_texture_range_census(uint64_t lo, uint64_t hi, VkTexRange *s) {
 }
 
 void vk_texture_shutdown(void) {
+    tex_prefetch_stop();
     VkCtx *c = vk_ctx();
     lock();
     Tex **list = malloc(sizeof *list * (size_t)(by_key.n + 1));

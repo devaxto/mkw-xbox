@@ -23,6 +23,113 @@
 // that part not yet sent (MKW_GPU_GUARD, tsvp1 frame 1 477 and tsvp2, 08/11/2026, both after evictions). The race's downscaled render targets (bloom, the final composite's inputs) found the heap full of decoded
 // ASTC textures and got no image: a black race (run-race4, 31/10/2026).
 #define EVICT_IDLE 64
+
+// ---------------------------------------------------------------- texture churn census (vk.h VkTexChurn)
+// ko-sw25 (02/12/2026) created ~62,000 entries in a two-rally Knockout Tour with ~1,700 alive at a time, and
+// MKW_ASTC_FRAME_TEXELS deferred 361,383 lookups (blank textures) re-making them. Before changing the governor or the
+// budget, this says which destroys come back and how soon, and where creation time goes (precheck_make's "create"
+// summed 89-100 ms over 240-311 textures). Each mirrored entry destroyed leaves its key's hash, time and cause in a
+// direct-mapped table (TC_SLOTS; a collision overwrites, so "back" is a lower bound); create_tex looks its key up.
+// The table has its own spin lock: create_tex also runs on MKW_PRECHECK_MAKE's workers, off tex_lock.
+#define TC_SLOTS 16384
+typedef struct { uint64_t h; uint32_t ms; uint8_t cause, rel; } TcSlot;
+static TcSlot tc_tab[TC_SLOTS];
+static char tc_spin;
+static VkTexChurn tc;   // atomics
+// Hashes of every mirrored key ever made, as one bit each: a deferral then tells "never made" from "made, but its
+// table record was overwritten". 1 Mi bits: ~60,000 distinct keys would read about 6 % of new ones as made.
+#define TC_MADE_BITS (1u << 20)
+static uint64_t tc_made[TC_MADE_BITS / 64];
+_Thread_local int tex_churn_cause;
+const char *const vk_tc_names[VK_TC_N] = {"other", "gov", "oom", "rel", "overwritten", "pressure", "purge", "compact", "lod"};
+
+static uint64_t tc_hash(const TexKey *k) {   // FNV-1a over the key (make_key zeroes its padding)
+    const uint8_t *p = (const uint8_t *)k;
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < sizeof *k; i++) h = (h ^ p[i]) * 0x100000001b3ull;
+    return h | 1;   // 0: empty slot
+}
+
+static void tc_lock(void) {
+    while (__atomic_test_and_set(&tc_spin, __ATOMIC_ACQUIRE)) plat_yield();
+}
+static void tc_unlock(void) { __atomic_clear(&tc_spin, __ATOMIC_RELEASE); }
+
+void tex_churn_gone(const Tex *e) {
+    if (!e->pub.mirrored || e->pub.gpu_owned) return;
+    int c = tex_churn_cause >= 0 && tex_churn_cause < VK_TC_N ? tex_churn_cause : VK_TC_OTHER, rel = e->released != 0;
+    __atomic_add_fetch(&tc.gone[c][rel], 1, __ATOMIC_RELAXED);
+    uint64_t h = tc_hash(&e->key);
+    tc_lock();
+    tc_tab[h % TC_SLOTS] = (TcSlot){.h = h, .ms = (uint32_t)plat_now_ms(), .cause = (uint8_t)c, .rel = (uint8_t)rel};
+    tc_unlock();
+}
+
+void tex_churn_made(const TexKey *k, int mirrored, uint64_t create_ns, uint64_t vma_ns) {
+    __atomic_add_fetch(&tc.made, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&tc.create_ns, create_ns, __ATOMIC_RELAXED);
+    if (vma_ns) __atomic_add_fetch(&tc.vma_ns, vma_ns, __ATOMIC_RELAXED), __atomic_add_fetch(&tc.vma_n, 1, __ATOMIC_RELAXED);
+    if (!mirrored) return;
+    __atomic_add_fetch(&tc.made_mir, 1, __ATOMIC_RELAXED);
+    uint64_t h = tc_hash(k);
+    __atomic_fetch_or(&tc_made[(h >> 24) % TC_MADE_BITS / 64], 1ull << ((h >> 24) % TC_MADE_BITS % 64), __ATOMIC_RELAXED);
+    TcSlot s = {0};
+    tc_lock();
+    TcSlot *t = &tc_tab[h % TC_SLOTS];
+    if (t->h == h) s = *t, t->h = 0;
+    tc_unlock();
+    if (!s.h) return;
+    uint32_t age = (uint32_t)plat_now_ms() - s.ms;
+    int a = age < 1000 ? 0 : age < 5000 ? 1 : age < 30000 ? 2 : 3;
+    __atomic_add_fetch(&tc.back[s.cause][s.rel][a], 1, __ATOMIC_RELAXED);
+}
+
+// The ASTC frame budget's exemption (vk_tex_slots.c): this key's entry was destroyed within within_ms, so the texture
+// was on screen a moment ago and deferring it draws a hole where it was.
+int tex_churn_recent(const TexKey *k, uint32_t within_ms) {
+    uint64_t h = tc_hash(k);
+    tc_lock();
+    TcSlot s = tc_tab[h % TC_SLOTS];
+    tc_unlock();
+    return s.h == h && (uint32_t)plat_now_ms() - s.ms < within_ms;
+}
+
+// One zero stand-in of the ASTC frame budget (by_id), for the low-detail budget design (03/12/2026): could the texture
+// have been made without its two largest levels instead? Each texture counts once per frame (a direct-mapped table;
+// a collision counts one twice, never hides one).
+void tex_churn_deferred(const TexKey *k, const nvn_texdesc *d, uint64_t texels, int why, uint64_t frame) {
+    static struct { uint64_t h, frame; } seen[4096];   // tex_lock
+    uint64_t h = tc_hash(k);
+    unsigned i = (h >> 12) % 4096;
+    if (seen[i].h == h && seen[i].frame == frame) return;
+    if (seen[i].h != h || seen[i].frame + 1 != frame) __atomic_add_fetch(&tc.def_episodes, 1, __ATOMIC_RELAXED);
+    seen[i].h = h, seen[i].frame = frame;
+    tc_lock();
+    int old = tc_tab[h % TC_SLOTS].h == h;
+    tc_unlock();
+    uint64_t b = (h >> 24) % TC_MADE_BITS;
+    int made = (__atomic_load_n(&tc_made[b / 64], __ATOMIC_RELAXED) >> (b % 64)) & 1;
+    int cause = old ? VK_TD_OLD : made ? VK_TD_LOST : VK_TD_NEVER;
+    __atomic_add_fetch(&tc.def[cause][why], 1, __ATOMIC_RELAXED);
+    uint32_t lv = d->levels ? d->levels : 1, drop = lv - 1 < 2 ? lv - 1 : 2;
+    __atomic_add_fetch(&tc.def_lv[lv < 3 ? lv - 1 : 2], 1, __ATOMIC_RELAXED);
+    if (!drop) {
+        __atomic_add_fetch(&tc.def_tx_one, texels, __ATOMIC_RELAXED);
+        return;
+    }
+    __atomic_add_fetch(&tc.def_tx, texels, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&tc.def_tx_drop, texels >> (2 * drop), __ATOMIC_RELAXED);
+}
+
+void tex_churn_lod(int what) {
+    __atomic_add_fetch(what == 0 ? &tc.lod_made : what == 1 ? &tc.lod_refined : &tc.lod_gpu, 1, __ATOMIC_RELAXED);
+}
+
+void vk_tex_churn(VkTexChurn *out) {
+    const uint64_t *src = (const uint64_t *)&tc;
+    uint64_t *dst = (uint64_t *)out;
+    for (size_t i = 0; i < sizeof tc / sizeof *src; i++) dst[i] = __atomic_load_n(&src[i], __ATOMIC_RELAXED);
+}
 static Tex *rel_oldest_droppable(void);   // below: released entries a trim may take (rel_keep)
 static uint64_t n_evicted, evicted_bytes;
 
@@ -41,6 +148,8 @@ VkResult evict_idle(VkCtx *c, const VkImageCreateInfo *ci, const VmaAllocationCr
                     VmaAllocation *alloc) {
     VkResult r = VK_ERROR_OUT_OF_DEVICE_MEMORY;
     uint32_t idle = tex_evict_idle();
+    int cause0 = tex_churn_cause;
+    tex_churn_cause = VK_TC_OOM;
     for (int round = 0; r == VK_ERROR_OUT_OF_DEVICE_MEMORY && round < 4; round++) {
         Tex *cand[64];
         int n = 0;
@@ -60,6 +169,7 @@ VkResult evict_idle(VkCtx *c, const VkImageCreateInfo *ci, const VmaAllocationCr
         vk_mem_collect();
         r = vma_image(c, ci, ai, img, alloc);
     }
+    tex_churn_cause = cause0;
     if (n_evicted && !(n_evicted & (n_evicted - 1)))
         rt_log("vk: %llu idle mirrored textures evicted for room (%.0f MiB)", (unsigned long long)n_evicted,
                evicted_bytes / 1048576.0);
@@ -78,6 +188,8 @@ uint64_t vk_texture_trim(uint64_t bytes) {
     if (!c || !plat_rmutex_trylock(&tex_lock)) return 0;
     TL_TOOK();
     uint64_t freed = 0;
+    int cause0 = tex_churn_cause;
+    tex_churn_cause = VK_TC_OOM;
     for (Tex *r; freed < bytes && (r = rel_oldest());) {
         VmaAllocationInfo vi = {0};
         if (r->alloc) vmaGetAllocationInfo(c->vma, r->alloc, &vi);
@@ -96,6 +208,7 @@ uint64_t vk_texture_trim(uint64_t bytes) {
         destroy_idle(e);
         i--;   // the table shifted an entry into this slot
     }
+    tex_churn_cause = cause0;
     unlock();
     return freed;
 }
@@ -119,7 +232,9 @@ static int gov_evictable(const Tex *e, uint32_t idle) {
            (uint32_t)(submit_epoch - e->seen) > idle;
 }
 
-uint64_t vk_texture_trim_gov(uint64_t bytes) {
+uint64_t vk_texture_trim_gov(uint64_t bytes) { return vk_texture_trim_gov_idle(bytes, 0); }
+
+uint64_t vk_texture_trim_gov_idle(uint64_t bytes, uint32_t max_idle) {
     VkCtx *c = vk_ctx();
     if (!c || !bytes) return 0;
     static int32_t idle_v = -1;
@@ -128,6 +243,7 @@ uint64_t vk_texture_trim_gov(uint64_t bytes) {
         idle_v = s && *s && atoi(s) > 0 ? atoi(s) : GOV_EVICT_IDLE;
     }
     uint32_t idle = (uint32_t)idle_v;
+    if (max_idle && max_idle < idle) idle = max_idle;
     if (!plat_rmutex_trylock(&tex_lock)) return 0;
     TL_TOOK();
     uint32_t cap = by_key.n + 1, n = 0;
@@ -141,6 +257,8 @@ uint64_t vk_texture_trim_gov(uint64_t bytes) {
     if (!cand) return 0;
     qsort(cand, n, sizeof *cand, cand_by_seen);
     uint64_t freed = 0;
+    int cause0 = tex_churn_cause;
+    tex_churn_cause = VK_TC_GOV;
     for (uint32_t k = 0; k < n && freed < bytes;) {
         if (!plat_rmutex_trylock(&tex_lock)) break;   // the replay holds it: the next pass carries on
         TL_TOOK();
@@ -154,19 +272,31 @@ uint64_t vk_texture_trim_gov(uint64_t bytes) {
         }
         unlock();
     }
+    tex_churn_cause = cause0;
     free(cand);
     return freed;
 }
 
 uint64_t vk_texture_trim_released(uint64_t keep_bytes) {
     VkCtx *c = vk_ctx();
-    if (!c || !plat_rmutex_trylock(&tex_lock)) return 0;
-    TL_TOOK();
-    uint64_t before = released_bytes;
-    for (Tex *r; released_bytes > keep_bytes && (r = rel_oldest_droppable());)
-        destroy_idle(r);
-    uint64_t freed = before > released_bytes ? before - released_bytes : 0;
-    unlock();
+    if (!c) return 0;
+    // Release tex_lock every GOV_EVICT_BATCH entries (matching vk_texture_trim_gov): holding tex_lock across an
+    // entire released-list drain stalled replay chunk workers for 23-102 ms (ko-sw13 f19064/f31445/f32476).
+    uint64_t freed = 0;
+    for (;;) {
+        if (!plat_rmutex_trylock(&tex_lock)) break;
+        TL_TOOK();
+        uint64_t before = released_bytes;
+        int n = 0, cause0 = tex_churn_cause;
+        tex_churn_cause = VK_TC_REL;
+        for (Tex *r; n < GOV_EVICT_BATCH && released_bytes > keep_bytes && (r = rel_oldest_droppable()); n++)
+            destroy_idle(r);
+        tex_churn_cause = cause0;
+        if (before > released_bytes) freed += before - released_bytes;
+        int more = n == GOV_EVICT_BATCH && released_bytes > keep_bytes;
+        unlock();
+        if (!more) break;
+    }
     return freed;
 }
 
@@ -259,6 +389,7 @@ void rel_unlink(Tex *e) {
 }
 
 void destroy_tex(Tex *e) {
+    tex_churn_gone(e);
     own_remove(e);
     tex_gen_bump(e->key.addr);
     nvn_hm_del(&by_key, &e->key);
@@ -276,7 +407,8 @@ void destroy_tex(Tex *e) {
     // A sparse image also waits for its binds: they are queue operations the parts sent do not cover (vk_sparse.c).
     uint64_t binds = e->sparse ? vk_sparse_destroy(e->pub.image) : 0, prev = 0;
     if (binds) prev = vk_mem_defer_fence(0), vk_mem_defer_fence(prev > binds ? prev : binds);
-    vk_defer_image(e->pub.image, e->alloc);
+    if (e->rt_rec && e->alloc && tex_rt_recycle_on()) tex_rt_recycle_defer(e);   // (MKW_RT_RECYCLE)
+    else vk_defer_image(e->pub.image, e->alloc);
     if (e->rb) vk_defer_buffer(e->rb, e->rba);   // a readback the parts sent may still write (readback_record_locked)
     if (binds) vk_mem_defer_fence(prev);
     vk_mem_defer_use(0);
@@ -392,7 +524,10 @@ static void drop_overwritten(void) {
         for (int k = a; k < nw && w[k].lo < hi; k++)
             if (w[k].hi > lo && w[k].fence > e->wr_fence) { gone[ng++] = e, freed += e->rel_bytes; break; }
     }
+    int cause0 = tex_churn_cause;
+    tex_churn_cause = VK_TC_OVERWRITTEN;
     for (int i = 0; i < ng; i++) overwritten_n++, overwritten_bytes += gone[i]->rel_bytes, destroy_idle(gone[i]);
+    tex_churn_cause = cause0;
     free(w), free(gone);
 }
 
@@ -464,12 +599,15 @@ int drop_overwritten_live(void) {
         for (int k = a; k < nw && w[k].lo < hi; k++)
             if (w[k].hi > lo && w[k].lo != lo && w[k].fence > e->wr_fence) { gone[ng++] = e; break; }
     }
+    int cause0 = tex_churn_cause;
+    tex_churn_cause = VK_TC_OVERWRITTEN;
     for (int i = 0; i < ng; i++) {
         VmaAllocationInfo vi = {0};
         vmaGetAllocationInfo(c->vma, gone[i]->alloc, &vi);
         freed += vi.size;
         destroy_idle(gone[i]);
     }
+    tex_churn_cause = cause0;
     if (ng) {
         live_dropped_n += (uint64_t)ng, live_dropped_bytes += freed;
         static int logs;
@@ -493,12 +631,16 @@ void tex_gpu_made(uint64_t bytes) {
 }
 
 void sweep_released(void) {
+    int cause0 = tex_churn_cause;
+    tex_churn_cause = VK_TC_REL;
     for (Tex *r; nreleased > RELEASED_MAX && (r = rel_oldest_droppable());) destroy_idle(r);
+    if (released_bytes > released_cap())
+        for (Tex *e = rel_head, *next; e && released_bytes > released_cap(); e = next) {
+            next = e->rel_next;
+            if (recreatable(e) && !e->pin) destroy_idle(e);   // a pinned one is in use (tex_pin)
+        }
+    tex_churn_cause = cause0;
     if (released_bytes <= released_cap()) return;
-    for (Tex *e = rel_head, *next; e && released_bytes > released_cap(); e = next) {
-        next = e->rel_next;
-        if (recreatable(e) && !e->pin) destroy_idle(e);   // a pinned one is in use (tex_pin)
-    }
     // The search walks every entry: only once the kept ones grew 64 MiB since the last one (a release at a time
     // otherwise, on the replay thread).
     // MKW_TEX_OVERWRITTEN=0 (a measurement): kept as before, for comparing a run with and without.
@@ -525,3 +667,179 @@ void sweep_released(void) {
     }
 }
 
+
+// Block census (design: build/run/ps5/design-block-evict.md, step 0). ko-churn1 (02/12/2026): at a relief VMA's
+// device-local blocks held 1,021 MiB free in 838 holes while direct memory stayed at a median 363 MiB free, and 45 GiB
+// of evictions (ko-gov1) never raised it: a block goes back to the system only empty. This measures, without changing
+// anything, how many mir_pool blocks would empty if the entries idle for more than each threshold went.
+const uint32_t VK_TB_IDLE[VK_TB_T] = {120, 450, 900, 6600};   // ~0.5, 2, 4, 30 s at ~3.7 submits a frame
+typedef struct { uint64_t mem, size; uint32_t idle; uint8_t rt, kept; } BlkEnt;
+
+static int blk_by_mem(const void *a, const void *b) {
+    uint64_t x = ((const BlkEnt *)a)->mem, y = ((const BlkEnt *)b)->mem;
+    return x < y ? -1 : x > y;
+}
+
+void vk_tex_block_census(VkTexBlocks *o) {
+    memset(o, 0, sizeof *o);
+    VkCtx *c = vk_ctx();
+    if (!c || !__atomic_load_n(&tex_ready, __ATOMIC_ACQUIRE)) return;
+    uint64_t t0 = plat_now_ns();
+    VmaDetailedStatistics ps[3];
+    tex_pool_stats(ps);
+    VmaTotalStatistics ts;
+    vmaCalculateStatistics(c->vma, &ts);
+    for (int k = 0; k < 3; k++)
+        o->pool_block[k] = ps[k].statistics.blockBytes, o->pool_alloc[k] = ps[k].statistics.allocationBytes,
+        o->pool_blocks[k] = ps[k].statistics.blockCount, o->pool_holes[k] = ps[k].unusedRangeCount,
+        o->pool_hole_max[k] = ps[k].unusedRangeCount ? ps[k].unusedRangeSizeMax : 0;
+    o->all_block = ts.total.statistics.blockBytes, o->all_alloc = ts.total.statistics.allocationBytes;
+    o->all_blocks = ts.total.statistics.blockCount, o->all_holes = ts.total.unusedRangeCount;
+    o->all_hole_max = ts.total.unusedRangeCount ? ts.total.unusedRangeSizeMax : 0;
+    plat_rmutex_lock(&tex_lock);
+    TL_TOOK();
+    uint64_t t1 = plat_now_ns();
+    enum { KEPT_MAX = 64 };
+    uint32_t cap = by_key.n + 1 + KEPT_MAX, n = 0;
+    BlkEnt *v = malloc(sizeof *v * cap);
+    for (uint32_t i = 0; v && i < by_key.cap && n < cap; i++) {
+        Tex *e = by_key.vals ? by_key.vals[i] : NULL;
+        if (!e || !e->alloc || !(e->mir || e->rtp)) continue;
+        VmaAllocationInfo vi = {0};
+        vmaGetAllocationInfo(c->vma, e->alloc, &vi);
+        uint32_t idle = e->rtp ? submit_epoch - e->seen
+                        : e->pin || e->gpu_dirty || e->pub.gpu_owned || !e->pub.mirrored ? 0
+                        : e->released                                                 ? UINT32_MAX
+                                                                                      : submit_epoch - e->seen;
+        v[n++] = (BlkEnt){(uint64_t)(uintptr_t)vi.deviceMemory, vi.size, idle, e->rtp, 0};
+    }
+    o->lock_ms = (plat_now_ns() - t1) / 1e6;
+    unlock();
+    if (!v) return;
+    uint64_t km[KEPT_MAX], kb[KEPT_MAX];
+    int nk = tex_rt_kept(km, kb, KEPT_MAX);
+    for (int i = 0; i < nk && n < cap; i++) v[n++] = (BlkEnt){km[i], kb[i], UINT32_MAX, 1, 1}, o->rr_n++, o->rr_bytes += kb[i];
+    qsort(v, n, sizeof *v, blk_by_mem);
+    for (uint32_t i = 0; i < n;) {
+        uint32_t j = i, cnt = 0, nkept = 0;
+        uint64_t live = 0, idle_b[VK_TB_T] = {0};
+        for (; j < n && v[j].mem == v[i].mem; j++) {
+            live += v[j].size, cnt++, nkept += v[j].kept;
+            for (int t = 0; t < VK_TB_T; t++)
+                if (v[j].idle > VK_TB_IDLE[t]) idle_b[t] += v[j].size;
+        }
+        if (v[i].rt) {   // (a block holds one pool's allocations: rt entries never share a block with mir ones)
+            o->rt_entries += cnt - nkept, o->rt_blocks++, o->rt_live += live;
+            o->rt_rr_only += nkept == cnt, o->rt_one += cnt == 1;
+            uint64_t q = live * 4 / (64ull << 20);
+            o->rt_fill[q > 3 ? 3 : q]++;
+            for (int t = 0; t < VK_TB_T; t++)
+                if (idle_b[t] == live) o->rt_empty_n[t]++, o->rt_empty_live[t] += live;
+            i = j;
+            continue;
+        }
+        o->entries += cnt;
+        o->mir_blocks++, o->mir_live += live;
+        for (int t = 0; t < VK_TB_T; t++) {
+            o->idle_live[t] += idle_b[t];
+            if (idle_b[t] == live) o->empty_n[t]++, o->empty_live[t] += live;
+            else if (idle_b[t] * 4 >= live * 3) o->most_n[t]++;
+        }
+        i = j;
+    }
+    free(v);
+    o->ms = (plat_now_ns() - t0) / 1e6;
+}
+
+// MKW_GOV_COMPACT: the last resort of the governor's hard pass (vk_mem_upload.c), near out of memory. Every entry of the
+// least-filled mir_pool blocks goes, looked up a moment ago or not: they are all mirrored ASTC textures made again from
+// the game's storage on their next use, into the holes of fuller blocks, and a block VMA finds empty goes back to the
+// system. ko-blk1 (03/12/2026) died at "direct memory backing failed" with 6 MiB available and 47 MiB in all, the hard
+// passes trimming 20-100 MiB of textures a tick into VMA holes that never reached the system; the census of ko-blk0 put
+// 70-300 MiB of holes in mir_pool, in blocks no idle rule empties (0-6 of 36-65 at any threshold). A block more than 3/4
+// full is left: emptying it only moves its textures into other holes.
+typedef struct { uint64_t mem, size; TexKey key; uint32_t idle; uint8_t ok; } CompEnt;
+
+static int comp_by_mem(const void *a, const void *b) {
+    uint64_t x = ((const CompEnt *)a)->mem, y = ((const CompEnt *)b)->mem;
+    return x < y ? -1 : x > y;
+}
+
+typedef struct { uint32_t at, n, idle; uint64_t live; } CompBlk;   // idle: its most recently used entry's
+
+// Coldest first (the block whose newest use is oldest), then emptiest: ko-cmp2 (03/12/2026) had a 43 ms frame right
+// after a pass emptied 75 MiB of textures in use, all made again in the next frame (precheck 24.6 ms, astc 15.7).
+static int blk_by_live(const void *a, const void *b) {
+    const CompBlk *x = a, *y = b;
+    int xc = x->idle > 450, yc = y->idle > 450;   // ~2 s at ~3.7 submits a frame
+    if (xc != yc) return yc - xc;
+    return x->live < y->live ? -1 : x->live > y->live;
+}
+
+static int comp_evictable(const Tex *e) {
+    return e && e->alloc && e->mir && !e->pin && !e->gpu_dirty && e->pub.mirrored && !e->pub.gpu_owned;
+}
+
+uint32_t vk_texture_compact_mir(uint32_t max_blocks) {
+    VkCtx *c = vk_ctx();
+    if (!c || !max_blocks || !__atomic_load_n(&tex_ready, __ATOMIC_ACQUIRE)) return 0;
+    plat_rmutex_lock(&tex_lock);
+    TL_TOOK();
+    uint32_t cap = by_key.n + 1, n = 0;
+    CompEnt *v = malloc(sizeof *v * cap);
+    for (uint32_t i = 0; v && i < by_key.cap && n < cap; i++) {
+        Tex *e = by_key.vals ? by_key.vals[i] : NULL;
+        if (!e || !e->alloc || !e->mir) continue;
+        VmaAllocationInfo vi = {0};
+        vmaGetAllocationInfo(c->vma, e->alloc, &vi);
+        v[n++] = (CompEnt){(uint64_t)(uintptr_t)vi.deviceMemory, vi.size, e->key,
+                           e->released ? UINT32_MAX : submit_epoch - e->seen, (uint8_t)comp_evictable(e)};
+    }
+    unlock();
+    if (!v) return 0;
+    qsort(v, n, sizeof *v, comp_by_mem);
+    CompBlk *bl = malloc(sizeof *bl * (n + 1));
+    uint32_t nb = 0;
+    for (uint32_t i = 0; bl && i < n;) {
+        uint32_t j = i;
+        uint64_t live = 0;
+        uint32_t idle = UINT32_MAX;
+        int ok = 1;
+        for (; j < n && v[j].mem == v[i].mem; j++) {
+            live += v[j].size, ok &= v[j].ok;
+            if (v[j].idle < idle) idle = v[j].idle;
+        }
+        if (ok && live * 4 <= (16ull << 20) * 3) bl[nb++] = (CompBlk){i, j - i, idle, live};
+        i = j;
+    }
+    if (bl) qsort(bl, nb, sizeof *bl, blk_by_live);
+    uint32_t done = 0;
+    uint64_t freed = 0;
+    int cause0 = tex_churn_cause;
+    for (uint32_t b = 0; bl && b < nb && done < max_blocks; b++) {
+        plat_rmutex_lock(&tex_lock);
+        TL_TOOK();
+        tex_churn_cause = VK_TC_COMPACT;
+        for (uint32_t k = bl[b].at; k < bl[b].at + bl[b].n; k++) {
+            Tex *e = nvn_hm_get(&by_key, &v[k].key);   // looked up again: it may have gone or been made again since
+            if (!comp_evictable(e)) continue;
+            VmaAllocationInfo vi = {0};
+            vmaGetAllocationInfo(c->vma, e->alloc, &vi);
+            if ((uint64_t)(uintptr_t)vi.deviceMemory != v[k].mem) continue;
+            freed += vi.size, n_evicted++, evicted_bytes += vi.size;
+            destroy_idle(e);
+        }
+        tex_churn_cause = cause0;
+        unlock();
+        done++;
+    }
+    static uint64_t n_passes, n_blocks;
+    n_passes++, n_blocks += done;
+    if (done && (n_passes <= 8 || !(n_passes & (n_passes - 1))))
+        rt_log("vk: compact: %u mir_pool blocks emptied (%.1f MiB of textures, %u candidates of %u entries); %llu blocks "
+               "in %llu passes so far (MKW_GOV_COMPACT)", done, freed / 1048576.0, nb, n, (unsigned long long)n_blocks,
+               (unsigned long long)n_passes);
+    free(bl);
+    free(v);
+    return done;
+}

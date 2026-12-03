@@ -1,6 +1,7 @@
 // The parts of platform.h built on its locks or its other calls rather than on the OS: recursive mutexes, one-time
 // initialisation, events and the clean-up of torn atomic writes. Every OS shares them.
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "platform.h"
@@ -168,10 +169,36 @@ __attribute__((weak)) int plat_mem_unpack_batch_mode(int on) { (void)on; return 
 __attribute__((weak)) int plat_mem_zero_pool_mode(int on) { (void)on; return -1; }
 __attribute__((weak)) int plat_mem_decommit_run_mode(int on) { (void)on; return -1; }
 __attribute__((weak)) int plat_mem_fill_window_mode(int on) { (void)on; return -1; }
+__attribute__((weak)) int plat_mem_dmem_zone_mode(int on) { (void)on; return -1; }
+__attribute__((weak)) int plat_mem_guest_slab_mode(int on) { (void)on; return -1; }
+__attribute__((weak)) void plat_mem_guest_slab_trim(void) {}
+__attribute__((weak)) void *plat_mem_alloc_host(size_t bytes, uint64_t *token) {
+    if (token) *token = 0;
+    return malloc(bytes ? bytes : 1);
+}
+__attribute__((weak)) void plat_mem_free_host(void *ptr, size_t bytes, uint64_t token) {
+    (void)bytes, (void)token;
+    free(ptr);
+}
+__attribute__((weak)) int plat_mem_commit_run_mode(int on) { (void)on; return -1; }
+__attribute__((weak)) int plat_mem_back_hold_over(uint64_t addr, size_t n, uint64_t src, size_t srcn) {
+    (void)src, (void)srcn;
+    return plat_mem_back_hold_as(addr, n, PLAT_BACK_WRITE_FAULT);
+}
+__attribute__((weak)) int plat_mem_unpack_par_mode(int n) { (void)n; return -1; }
+__attribute__((weak)) void plat_mem_unpack_par_stats(uint64_t out[4]) { out[0] = out[1] = out[2] = out[3] = 0; }
 __attribute__((weak)) int plat_mem_map_probe(char *out, size_t cap) { (void)out, (void)cap; return 0; }
 __attribute__((weak)) void plat_mem_zero_pool_stats(uint64_t out[7]) { memset(out, 0, 7 * sizeof *out); }
 __attribute__((weak)) int plat_mem_storm_take(char *out, size_t cap, uint32_t min_faults) {
     (void)out, (void)cap, (void)min_faults;
+    return 0;
+}
+__attribute__((weak)) int plat_mem_slow_back_take(char *out, size_t cap, uint64_t min_ns) {
+    (void)out, (void)cap, (void)min_ns;
+    return 0;
+}
+__attribute__((weak)) int plat_mem_slow_vm_take(char *out, size_t cap, uint64_t min_ns) {
+    (void)out, (void)cap, (void)min_ns;
     return 0;
 }
 __attribute__((weak)) void plat_mem_cost_ns(uint64_t out[PLAT_MEM_COST_N]) {

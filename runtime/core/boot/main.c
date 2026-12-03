@@ -1133,6 +1133,10 @@ int main(int argc, char **argv) {
     if (pt && !strcmp(pt, "1")) prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
 #endif
     mem_init();   // first: claim the guest address space before anything else can land there; reads mkw.ini
+    // Apply MKW_DMEM_ZONE=1 before boot guest units (~1.9 GiB) are backed so they pack from the top instead of
+    // interleaving with RADV/VMA at the bottom ("ab" still toggles in perf.c).
+    if (rt_knob("DMEM_ZONE", "0") == 1) plat_mem_dmem_zone_mode(1);
+    if (rt_knob("GUEST_SLAB", "0") == 1) plat_mem_guest_slab_mode(1);
     heap_prof_init();   // MKW_HEAP_PROFILE (core/diag/heap_prof.c): as early as mkw.ini is read, to see what follows
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);

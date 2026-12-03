@@ -337,6 +337,10 @@ static float g_aspect;           // gfx_aspect_set: the ultrawide output's aspec
 void gfx_aspect_set(float a) { g_aspect = a; }
 static int g_frames = 2;         // slots in use (create_swapchain): 2, FRAMES with frame generation
 static int g_ahead = 1;          // presents that may wait at once: the swapchain's images past its minimum
+// Swapchain image pre-acquired by vk_present_preacquire() while present_main has busy == 0 (g_pl held).
+static int g_preacq_valid;
+static unsigned g_preacq_slot;
+static uint32_t g_preacq_idx;
 
 // ---- MKW_FLIGHT thumbnails (flight.c; g_pl): each present also blits the swapchain image down into slot frame % g_th_n
 // of a host-visible ring. A slot's tag names the frame it holds complete; recording a new frame clears the tag first,
@@ -637,14 +641,24 @@ static int create_swapchain(void) {
         if (fmts[i].format == VK_FORMAT_B8G8R8A8_UNORM && fmts[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) { sf = fmts[i]; found = 1; }
     for (uint32_t i = 0; i < nf && !found; i++)
         if (fmts[i].format == VK_FORMAT_R8G8B8A8_UNORM && fmts[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) { sf = fmts[i]; found = 1; }
-    // one image past the minimum; with frame generation one for each frame of a game frame, all acquired at once
+    // one image past the minimum; on PS5 two past the minimum (clamped to maxImageCount) so vk_present_preacquire
+    // always finds a free swapchain image immediately without stalling vk_present_drain on a FIFO vblank (ko-sw19: 25% drain).
+#ifdef MKW_PS5_NATIVE
+    uint32_t count = caps.minImageCount + (vk_fg_wanted() ? VK_FG_MAX : 2);
+#else
     uint32_t count = caps.minImageCount + (vk_fg_wanted() ? VK_FG_MAX : 1);
+#endif
     if (caps.maxImageCount && count > caps.maxImageCount) count = caps.maxImageCount;
     if (count > 8) count = 8;
     g_ahead = count > caps.minImageCount ? (int)(count - caps.minImageCount) : 1;
-    // Slots in use: 2 without frame generation, as before it existed, so the pacing of the present thread (its fence
-    // waits) is unchanged where RADV hangs on it (#43, #50); the device is idle below, so no slot is in flight.
+    // Slots in use: 2 without frame generation on desktop (#43, #50); 4 on PS5 (out of FRAMES=8 already allocated)
+    // so a heavy zone-entry frame's blit fence 2 frames ago does not block present_main in vkWaitForFences and stall
+    // replay_thread behind vk_present_drain (ko-sw15: 15-50 ms PERF_DRAIN stalls).
+#ifdef MKW_PS5_NATIVE
+    g_frames = vk_fg_wanted() ? FRAMES : 4;
+#else
     g_frames = vk_fg_wanted() ? FRAMES : 2;
+#endif
     static int warned;
     if (vk_fg_wanted() && g_ahead < 2 && !warned++)
         rt_log("gfx: frame generation is on but the swapchain allows no spare image (max %u): no frames are made",
@@ -694,6 +708,12 @@ static int create_swapchain(void) {
     g_sc_n = MAX_IMAGES;
     vkGetSwapchainImagesKHR(c->device, g_sc, &g_sc_n, g_sc_img);
     VkSemaphoreCreateInfo semi = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    if (g_preacq_valid) {
+        // The pre-acquired image belonged to the retired swapchain; recreate its signaled acquire semaphore cleanly.
+        vkDestroySemaphore(c->device, g_acquire[g_preacq_slot], NULL);
+        vkCreateSemaphore(c->device, &semi, NULL, &g_acquire[g_preacq_slot]);
+        g_preacq_valid = 0;
+    }
     for (uint32_t i = 0; i < g_sc_n; i++) {
         vkCreateSemaphore(c->device, &semi, NULL, &g_render_done[i]);
         VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = g_sc_img[i],
@@ -945,41 +965,55 @@ static void present_image_ex(VkImage src, VkImageLayout layout, VkFormat fmt, in
     if (!g_capture && turbo_drop_present(kern_now_ns())) goto out;   // turbo: the window shows at most 60 a second
 
     unsigned slot = g_frame % g_frames;
-    const char *prev_f = hang_mark_val("present: vkWaitForFences", g_frame);
-    VkResult wr = vkWaitForFences(c->device, 1, &g_fence[slot], VK_TRUE, 5000000000ull);
-    hang_mark(prev_f);
-    if (wr != VK_SUCCESS) {
-        rt_log("gfx: present fence wait timed out");
-        goto out;
-    }
+    uint64_t pt0 = (rt_trace & RT_TRACE_PERF) ? plat_now_ns() : 0;
+    uint64_t pt1 = pt0, pt2 = pt0;
     uint32_t idx = slot;
-    if (!g_headless) {
-        uint64_t acq0 = plat_now_ns();
-        VkResult r = vkAcquireNextImageKHR(c->device, g_sc, 1000000000ull, g_acquire[slot], VK_NULL_HANDLE, &idx);
-        uint64_t acq_ns = plat_now_ns() - acq0;
-        // A slow or failed acquire skipped the frame without a word: the PS5's ~1 s hitches (runs memgrow2 to vo,
-        // 16/11/2026) waited on the display, the hang watch could not say where. Logged at most 50 times.
-        static int acq_logged;
-        if ((acq_ns > 100000000ull || (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR)) && acq_logged < 50) {
-            acq_logged++;
-            rt_log("gfx: swapchain acquire took %.1f ms (VkResult %d) at present %llu%s", acq_ns / 1e6, (int)r,
-                   (unsigned long long)g_frame, r == VK_TIMEOUT || r == VK_NOT_READY ? ": frame skipped" : "");
+    if (!g_headless && g_preacq_valid && g_preacq_slot == slot) {
+        idx = g_preacq_idx;
+        g_preacq_valid = 0;
+    } else {
+        // If this slot's fence was deferred to submit_thread and not yet signaled, flush parts[] before waiting on it.
+        if (vkGetFenceStatus(c->device, g_fence[slot]) != VK_SUCCESS) {
+            vk_queue_lock();
+            vk_queue_unlock();
         }
-        if (r == VK_ERROR_OUT_OF_DATE_KHR) {
-            plat_xchg32(&g_dirty, 1);
-            if (!create_swapchain()) goto out;
-            r = vkAcquireNextImageKHR(c->device, g_sc, 1000000000ull, g_acquire[slot], VK_NULL_HANDLE, &idx);
-        }
-        static int acquire_fails;   // in a row: a timeout or a failure that keeps coming means the swapchain went bad
-        if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {             // lost, not ready: skip the frame
-            if (++acquire_fails == 3) {
-                rt_log("gfx: three acquires failed in a row (%d): making the swapchain again", (int)r);
-                plat_xchg32(&g_dirty, 1);
-            }
+        const char *prev_f = hang_mark_val("present: vkWaitForFences", g_frame);
+        VkResult wr = vkWaitForFences(c->device, 1, &g_fence[slot], VK_TRUE, 5000000000ull);
+        hang_mark(prev_f);
+        pt1 = pt0 ? plat_now_ns() : 0;
+        if (wr != VK_SUCCESS) {
+            rt_log("gfx: present fence wait timed out");
             goto out;
         }
-        acquire_fails = 0;
-        if (r == VK_SUBOPTIMAL_KHR) plat_xchg32(&g_dirty, 1);
+        if (!g_headless) {
+            uint64_t acq0 = plat_now_ns();
+            VkResult r = vkAcquireNextImageKHR(c->device, g_sc, 1000000000ull, g_acquire[slot], VK_NULL_HANDLE, &idx);
+            uint64_t acq_ns = plat_now_ns() - acq0;
+            // A slow or failed acquire skipped the frame without a word: the PS5's ~1 s hitches (runs memgrow2 to vo,
+            // 16/11/2026) waited on the display, the hang watch could not say where. Logged at most 50 times.
+            static int acq_logged;
+            if ((acq_ns > 100000000ull || (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR)) && acq_logged < 50) {
+                acq_logged++;
+                rt_log("gfx: swapchain acquire took %.1f ms (VkResult %d) at present %llu%s", acq_ns / 1e6, (int)r,
+                       (unsigned long long)g_frame, r == VK_TIMEOUT || r == VK_NOT_READY ? ": frame skipped" : "");
+            }
+            if (r == VK_ERROR_OUT_OF_DATE_KHR) {
+                plat_xchg32(&g_dirty, 1);
+                if (!create_swapchain()) goto out;
+                r = vkAcquireNextImageKHR(c->device, g_sc, 1000000000ull, g_acquire[slot], VK_NULL_HANDLE, &idx);
+            }
+            static int acquire_fails;   // in a row: a timeout or a failure that keeps coming means the swapchain went bad
+            if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {             // lost, not ready: skip the frame
+                if (++acquire_fails == 3) {
+                    rt_log("gfx: three acquires failed in a row (%d): making the swapchain again", (int)r);
+                    plat_xchg32(&g_dirty, 1);
+                }
+                goto out;
+            }
+            acquire_fails = 0;
+            if (r == VK_SUBOPTIMAL_KHR) plat_xchg32(&g_dirty, 1);
+        }
+        pt2 = pt0 ? plat_now_ns() : 0;
     }
     vkResetFences(c->device, 1, &g_fence[slot]);
     if (g_th_pending[slot]) {   // that fence has signalled: the thumbnail its submission wrote is complete
@@ -1129,12 +1163,28 @@ static void present_image_ex(VkImage src, VkImageLayout layout, VkFormat fmt, in
                         .waitSemaphoreInfoCount = g_headless ? 0u : 1u, .pWaitSemaphoreInfos = &wait,
                         .commandBufferInfoCount = 1, .pCommandBufferInfos = &cbi,
                         .signalSemaphoreInfoCount = g_headless ? 0u : 1u, .pSignalSemaphoreInfos = &sig};
+    uint64_t pt3 = pt0 ? plat_now_ns() : 0;
     VkQueue bq = g_blit_q ? g_blit_q : c->gfx_queue;
-    vk_queue_lock();
-    const char *prev_s = hang_mark_val("present: vkQueueSubmit2", g_frame);
-    VkResult sr = vkQueueSubmit2(bq, 1, &si, g_fence[slot]);
-    hang_mark(prev_s);
-    vk_queue_unlock();
+    VkResult sr = VK_SUCCESS;
+    // Defer the blit submission to submit_thread (under pend_mx only, no g_ql wait) when on gfx_queue with deferred
+    // flip and no capture: avoids blocking present_main (and replay_thread in vk_present_drain) behind submit_thread's
+    // 15-40 ms RADV vkQueueSubmit2 (ko-sw15). flip_one_locked_id takes g_ql and flushes parts[] before vkQueuePresentKHR.
+    if (bq == c->gfx_queue && defer && !cap && vk_sync_present_defer(&si, g_fence[slot])) {
+        sr = VK_SUCCESS;
+    } else {
+        vk_queue_lock();
+        const char *prev_s = hang_mark_val("present: vkQueueSubmit2", g_frame);
+        sr = vkQueueSubmit2(bq, 1, &si, g_fence[slot]);
+        hang_mark(prev_s);
+        vk_queue_unlock();
+    }
+    if (pt0) {
+        uint64_t pt4 = plat_now_ns();
+        if (pt4 - pt0 >= 20000000ull)
+            rt_log("perf: slow present_blit %.1f ms (fence %.1f acq %.1f rec %.1f sub %.1f) frame %llu",
+                   (pt4 - pt0) / 1e6, (pt1 - pt0) / 1e6, (pt2 - pt1) / 1e6, (pt3 - pt2) / 1e6, (pt4 - pt3) / 1e6,
+                   (unsigned long long)g_frame);
+    }
     if (sr == VK_SUCCESS) {
         if (!g_headless) {
             g_flip_on[g_flip_n] = bq;
@@ -1247,6 +1297,35 @@ uint64_t vk_present_flip_id(uint64_t present_id) {
     return id;
 }
 
+void vk_present_preacquire(void) {
+    VkCtx *c = vk_ctx();
+    if (!c || !g_started) return;
+    plat_rmutex_lock(&g_pl);
+    if (g_headless || !g_sc || wsys_minimized() || plat_cas32(&g_dirty, 0, 0) || g_flip_n != 0 || g_preacq_valid ||
+        vk_fg_wanted()) {
+        plat_rmutex_unlock(&g_pl);
+        return;
+    }
+    unsigned slot = g_frame % g_frames;
+    if (vkGetFenceStatus(c->device, g_fence[slot]) != VK_SUCCESS) {
+        vk_queue_lock();
+        vk_queue_unlock();
+    }
+    if (vkWaitForFences(c->device, 1, &g_fence[slot], VK_TRUE, 5000000000ull) == VK_SUCCESS) {
+        uint32_t idx = 0;
+        VkResult r = vkAcquireNextImageKHR(c->device, g_sc, 1000000000ull, g_acquire[slot], VK_NULL_HANDLE, &idx);
+        if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) {
+            g_preacq_valid = 1;
+            g_preacq_slot = slot;
+            g_preacq_idx = idx;
+            if (r == VK_SUBOPTIMAL_KHR) plat_xchg32(&g_dirty, 1);
+        } else if (r == VK_ERROR_OUT_OF_DATE_KHR) {
+            plat_xchg32(&g_dirty, 1);
+        }
+    }
+    plat_rmutex_unlock(&g_pl);
+}
+
 void gfx_window_resize(int cw, int chh) {
     gfx_window_start();
     if (!g_headless) wsys_resize(cw, chh);
@@ -1265,6 +1344,7 @@ void gfx_window_release_vk(void) {
         vkDeviceWaitIdle(c->device);
         vk_queue_unlock();
         g_flip_n = 0;   // their blits are done (device idle); the swapchain goes away unpresented
+        g_preacq_valid = 0;
         menu_vk_release();
         vk_fsr_release();
         vk_hdr_ui_release();

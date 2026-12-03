@@ -92,6 +92,10 @@ int ps5_mem_decommit(Ps5MemBlock *block);
 // The same for n committed units in a row (blocks[i] at blocks[0]'s address + i units): one unmap and, where it lands in
 // place, one reservation for the whole run. MKW_MAP_PROBE, 28/11/2026 on the console: 32 unmaps of 64 KiB took 1,353 us
 // against 14.5 for one of 2 MiB (maps cost ~2 us either way). The caller holds every unit's lock.
+// Commit up to 32 contiguous fresh (zeroed) units in one direct-memory allocation, one private zeroing map, and one
+// fixed guest map; each block may still be decommitted and released individually afterwards (MKW_MAP_PROBE, 28/11/2026).
+// On failure nothing is left committed and the caller falls back to single-unit commits. Caller holds every unit's lock.
+int ps5_mem_commit_run(Ps5MemBlock *const *blocks, int n);
 int ps5_mem_decommit_run(Ps5MemBlock *const *blocks, int n);
 int ps5_mem_release(Ps5MemBlock *block);
 // MKW_ZERO_POOL: released units are kept and zeroed on a thread of their own ("zeropool"), and fresh commits take one
@@ -103,6 +107,12 @@ uint64_t ps5_mem_zero_pool_bytes(void);   // held by the pool now (free for the 
 void ps5_mem_zero_pool_stats(uint64_t out[7]);
 // MKW_FILL_WINDOW: units' first contents written through one shared window, unmapped once per 32 (ps5_memory.c)
 int ps5_mem_fill_window(int on);
+int ps5_mem_dmem_zone(int on);         // MKW_DMEM_ZONE: small units from the top of direct memory down
+int ps5_mem_guest_slab(int on);        // MKW_GUEST_SLAB: 2 MiB top-down physical slabs for 64 KiB guest units
+void ps5_mem_guest_slab_trim(void);    // release cached empty guest slabs back to direct memory
+void ps5_mem_guest_slab_stats(uint64_t out[5]);   // active slabs, free units in partial, os allocs, os frees, fallbacks
+int ps5_mem_commit_run_mode(int on);   // MKW_COMMIT_RUN: ps5_mem_commit_run allowed
+bool ps5_mem_commit_run_on(void);
 uint64_t ps5_mem_fill_window_flushes(void);   // since the last call
 // MKW_MAP_PROBE: one 2 MiB fixed map against 32 of 64 KiB, their unmaps, a part released on its own; the line into out
 void ps5_mem_map_probe(char *out, size_t cap);

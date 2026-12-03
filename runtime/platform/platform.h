@@ -300,6 +300,9 @@ void plat_mem_early_resolve(uint64_t addr, size_t n);
 void plat_mem_thaw_hook(void (*fn)(uint64_t addr, size_t n));
 enum { PLAT_BACK_WRITE_FAULT, PLAT_BACK_READ_FAULT, PLAT_BACK_RT_READ, PLAT_BACK_IMPORT, PLAT_BACK_COMMIT, PLAT_BACK_N };
 int plat_mem_back_hold_as(uint64_t addr, size_t n, int cause);
+// MKW_PACK_OVERWRITE: the same for a host copy or fill about to write all of [addr, addr + n) without reading it
+// (src, srcn: the copy's source; 0 for a fill): packed units it overwrites whole are not decompressed (PS5)
+int plat_mem_back_hold_over(uint64_t addr, size_t n, uint64_t src, size_t srcn);
 void plat_mem_back_release(uint64_t addr, size_t n);
 uint64_t plat_mem_backed_bytes(uint64_t addr, uint64_t size);
 // Returns bytes physically released. The optional callback receives each discarded span and may stop the scan.
@@ -327,10 +330,27 @@ void plat_mem_cost_ns(uint64_t out[PLAT_MEM_COST_N]);
 // The fault storm since the last call (PS5; 0 elsewhere): with min_faults or more, the busiest regions and writers into
 // out and 1; the tables are cleared either way (ps5_guest_memory.c storm_note).
 int plat_mem_storm_take(char *out, size_t cap, uint32_t min_faults);
+// The slowest commit, decommit or protect (plat_mem_*) since the last call, when it took min_ns or more (PS5; 0
+// elsewhere): its caller, range, vm_lock wait and the holder then, into out and 1 (ps5_guest_memory.c vm_slow).
+int plat_mem_slow_vm_take(char *out, size_t cap, uint64_t min_ns);
+// The unit backings since the last call, when they took min_ns or more in all (PS5; 0 elsewhere): count, unpacks, the
+// span of their addresses and the slowest one, into out and 1 (ps5_guest_memory.c bk_slow).
+int plat_mem_slow_back_take(char *out, size_t cap, uint64_t min_ns);
 int plat_mem_unpack_batch_mode(int on);   // MKW_UNPACK_BATCH (PS5; -1 elsewhere)
 int plat_mem_zero_pool_mode(int on);      // MKW_ZERO_POOL (PS5; -1 elsewhere)
 int plat_mem_decommit_run_mode(int on);   // MKW_DECOMMIT_RUN (PS5; -1 elsewhere)
 int plat_mem_fill_window_mode(int on);    // MKW_FILL_WINDOW (PS5; -1 elsewhere)
+int plat_mem_dmem_zone_mode(int on);      // MKW_DMEM_ZONE (PS5; -1 elsewhere)
+int plat_mem_guest_slab_mode(int on);     // MKW_GUEST_SLAB: 2 MiB top-down slabs for guest units (PS5; -1 elsewhere)
+void plat_mem_guest_slab_trim(void);      // PS5: release cached empty guest slabs
+// Large temporary host buffers (e.g. 2560x1440 VP9 decoder frame/NV12 buffers): on PS5, mapped directly from direct
+// memory (64 KiB aligned) so they bypass dlmalloc's 64 MiB mspace segments (which failed under 36-48 MiB largest free
+// in ko-sw11 at EdEmblem_SV01_00.webm) and return 100% of their memory immediately on free. Elsewhere: malloc/free.
+void *plat_mem_alloc_host(size_t bytes, uint64_t *token);
+void plat_mem_free_host(void *ptr, size_t bytes, uint64_t token);
+int plat_mem_commit_run_mode(int on);     // MKW_COMMIT_RUN (PS5; -1 elsewhere)
+int plat_mem_unpack_par_mode(int n);      // MKW_UNPACK_PAR: n helper threads unpack ahead (PS5; -1 elsewhere)
+void plat_mem_unpack_par_stats(uint64_t out[4]);   // queued, unpacked, skipped, queue full since the last call
 int plat_mem_map_probe(char *out, size_t cap);          // MKW_MAP_PROBE (PS5; nothing elsewhere)
 // since the last call: taken zeroed, taken not yet zeroed, missed, recycled, zeroed; units ready now (0s elsewhere)
 void plat_mem_zero_pool_stats(uint64_t out[7]);
@@ -382,6 +402,7 @@ typedef struct {
     uint32_t budget_us;      // stop after this long (0 none)
     int verify;              // keep each unit's bytes too and compare them on unpack (MKW_PACK_VERIFY)
     int backoff;             // a unit unpacked again waits twice as long, each time; 2: never packed again (MKW_PACK_BACKOFF)
+    int discard;             // release backing (and any packed blob) without compressing: caller proved bytes are dead
 } PlatPackParams;
 uint64_t plat_mem_pack(const PlatPackParams *p);   // bytes of direct memory given back
 uint64_t plat_mem_pack_range(uint64_t lo, uint64_t hi, const PlatPackParams *p);   // the same over [lo, hi) only

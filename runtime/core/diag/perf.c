@@ -120,6 +120,9 @@ static const char *const ledger_name[PERF_LG_N] = {"sync_replay", "sync_gpu",   
                                                    "capture",     "sparse",     "replay_walk",   "replay_chunks",
                                                    "draws_n"};
 
+__attribute__((weak)) int vk_mem_ww_sites_take(char *out, size_t cap, uint64_t min_ns);   // vk_mem_gen.c
+__attribute__((weak)) size_t nvn_cmd_census(char *out, size_t cap);   // nvn_api_cmd.c, absent in the tools
+
 void perf_ledger(int kind, uint64_t ns) {
     if (ns && __atomic_load_n(&perf_on, __ATOMIC_RELAXED)) plat_add64(&ledger[kind], (int64_t)ns);
 }
@@ -593,6 +596,62 @@ static void fill_window_placement(void) {
     applied = on;
 }
 
+// MKW_DMEM_ZONE (default 0, "ab"): units and small host maps take direct memory from the top down in 2 MiB steps
+// so they stay apart from the large allocations below and leave fewer holes between them (ps5_memory.c).
+static void dmem_zone_placement(void) {
+    static int mode = -1, applied = -1;
+    if (mode < 0) {
+        mode = rt_knob("DMEM_ZONE", "0");
+        if (mode && plat_mem_dmem_zone_mode(mode == 1 ? 1 : 0) < 0) mode = 0, applied = 0;
+        else if (mode) {
+            if (mode == 1) applied = 1;
+            rt_log("mem: small direct memory from the top %s (MKW_DMEM_ZONE)", mode == 2 ? "in the B blocks" : "on");
+        }
+    }
+    int on = RT_KNOB_ON(mode);
+    if (on == applied) return;
+    plat_mem_dmem_zone_mode(on);
+    applied = on;
+}
+
+// MKW_COMMIT_RUN (default 0, "ab"): runs of fresh units (a sequential write walk, a hold of a range) backed with one
+// allocation and one map instead of one each (ps5_guest_memory.c commit_fresh_run_locked).
+static void commit_run_placement(void) {
+    static int mode = -1, applied = -1;
+    if (mode < 0) {
+        mode = rt_knob("COMMIT_RUN", "0");
+        if (mode && plat_mem_commit_run_mode(0) < 0) mode = 0, applied = 0;
+        else if (mode) rt_log("mem: fresh units backed in runs %s (MKW_COMMIT_RUN)", mode == 2 ? "in the B blocks" : "on");
+    }
+    int on = RT_KNOB_ON(mode);
+    if (on == applied) return;
+    plat_mem_commit_run_mode(on);
+    applied = on;
+}
+
+// MKW_UNPACK_PAR=N (default 0; "ab": N in the B blocks): N helpers unpack ahead of sequential walks through packed
+// memory (ps5_guest_memory.c up_ahead). TRACE=perf: their counts every 600 presents.
+static void unpack_par_placement(uint64_t frame) {
+    static int mode = -1, applied = -1, n;
+    if (mode < 0) {
+        mode = rt_knob("UNPACK_PAR", "0");
+        const char *v = cfg_get("MKW_UNPACK_PAR");
+        n = mode == 2 ? 4 : v && atoi(v) > 0 ? atoi(v) : 0;   // ("ab": 4 helpers in the B blocks)
+        if (n && plat_mem_unpack_par_mode(0) < 0) mode = 0, n = 0, applied = 0;
+        else if (n) rt_log("mem: %d helpers unpack ahead of walks through packed memory%s (MKW_UNPACK_PAR)", n,
+                           mode == 2 ? " in the B blocks" : "");
+    }
+    int on = n && RT_KNOB_ON(mode) ? n : 0;
+    if (on != applied) plat_mem_unpack_par_mode(on), applied = on;
+    if (n && (rt_trace & RT_TRACE_PERF) && frame % 600 == 0) {
+        uint64_t s[4];
+        plat_mem_unpack_par_stats(s);
+        rt_log("perf: frame %llu: unpack ahead: %llu queued, %llu unpacked by the helpers, %llu reached first by the walk, "
+               "%llu not queued (full) (MKW_UNPACK_PAR)", (unsigned long long)frame, (unsigned long long)s[0],
+               (unsigned long long)s[1], (unsigned long long)s[2], (unsigned long long)s[3]);
+    }
+}
+
 void perf_present(uint64_t frame) {
     static uint64_t last, sum, max, n, win_start, ab_b;
     static int64_t win_prev[PERF_CNT_N];
@@ -641,6 +700,9 @@ void perf_present(uint64_t frame) {
     zero_pool_placement();
     decommit_run_placement();
     fill_window_placement();
+    dmem_zone_placement();
+    commit_run_placement();
+    unpack_par_placement(frame);
     if (__atomic_load_n(&overlay, __ATOMIC_RELAXED))   // the overlay's only cost while it is off: this branch
         perfmon_frame(now, d, frame_ns, rep, __atomic_load_n(&counts[PERF_CNT_TEX_UP], __ATOMIC_RELAXED));
     kern_core_diag_frame(frame, d);
@@ -655,8 +717,14 @@ void perf_present(uint64_t frame) {
         const char *e = cfg_get("MKW_PERF_SLOW_MS");
         slow_ns = (uint64_t)(e && atoi(e) > 0 ? atoi(e) : 50) * 1000000ull;
     }
-    char costs[768], storm[512];
+    char costs[768], storm[512], vmslow[256];
     ledger_take(costs, sizeof costs, rep);   // every present, so a slow frame's ledger is its own period's
+    // the period's slowest memory change, when 2 ms or more (ps5_guest_memory.c vm_slow); shown on a slow frame's line
+    int has_vm = plat_mem_slow_vm_take(vmslow, sizeof vmslow, 2000000ull);
+    char wwsites[256];   // the period's write-watch query time by caller, when 2 ms or more (vk_mem_gen.c ww_sites)
+    int has_ww = vk_mem_ww_sites_take ? vk_mem_ww_sites_take(wwsites, sizeof wwsites, 2000000ull) : 0;
+    char bkslow[256];   // the period's unit backings, when 2 ms or more in all (ps5_guest_memory.c bk_slow)
+    int has_bk = plat_mem_slow_back_take(bkslow, sizeof bkslow, 2000000ull);
     if (plat_mem_storm_take(storm, sizeof storm, 64))   // 64+ write faults: ~3x a normal frame's (protsplit, 28/11)
         rt_log("perf: fault storm frame %llu: %s", (unsigned long long)frame, storm);
     if (last) {
@@ -665,15 +733,21 @@ void perf_present(uint64_t frame) {
         if (d > max) max = d, memcpy(worst_ns, frame_ns, sizeof worst_ns);
         if (d >= slow_ns)
             rt_log("perf: slow frame %llu: %.1f ms; blocked pipeline %.1f texture %.1f astc %.1f fence %.1f pacing %.1f; "
-                   "costs ms:%s; ab=%c",
+                   "costs ms:%s; ab=%c%s%s%s%s%s%s",
                    (unsigned long long)frame, d / 1e6, frame_ns[PERF_PIPE] / 1e6,
                    frame_ns[PERF_TEX] / 1e6, frame_ns[PERF_ASTC] / 1e6, frame_ns[PERF_FENCE] / 1e6,
-                   frame_ns[PERF_PACE] / 1e6, costs, rt_ab() ? 'B' : 'A');
+                   frame_ns[PERF_PACE] / 1e6, costs, rt_ab() ? 'B' : 'A', has_vm ? "; slowest memory change " : "",
+                   has_vm ? vmslow : "", has_bk ? "; backings " : "", has_bk ? bkslow : "",
+                   has_ww ? "; write-watch queries " : "", has_ww ? wwsites : "");
     }
     memset(frame_ns, 0, sizeof frame_ns);
     last = now;
     if (!win_start) win_start = now;
     if (frame % 60) return;
+    if (frame % 1800 == 0 && (rt_trace & RT_TRACE_PERF) && nvn_cmd_census) {   // (upstream 57151073's leak, #961)
+        char cb[320];
+        if (nvn_cmd_census(cb, sizeof cb)) rt_log("mem: frame %llu: %s", (unsigned long long)frame, cb);
+    }
     uint64_t span = now - win_start;
     int64_t win[PERF_CNT_N];
     for (int i = 0; i < PERF_CNT_N; i++) {
