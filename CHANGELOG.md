@@ -5,6 +5,35 @@ Each version's section is that release's notes: `tools/build/notes.py` puts it i
 section has a summary paragraph, `### Changes` (each with its issue, #N), `### Tested` (what was run from the packages
 before publishing) and optionally `### Known issues`.
 
+## ps5-0.4.1
+
+**Mario Kart World: Pit Stop** (`PPSA99193`) 0.4.1 fixes the two builders that 0.4.0 broke: **Build on this PS5** stopped at about 60 % with "Cannot allocate memory", and the Windows PC builder stopped at the shader step with "No module named 'native_lib'". The game itself is unchanged from 0.4.0. Nothing of the game is in the release.
+
+### Changes
+
+- **Build on this PS5 finishes again** (#69, #72). The linker kept its ~360 MB output in a kind of memory a PS5 title has little of, and the relocatable link of 1.8.0 failed with `failed to open /mem/combined.o: Cannot allocate memory`. It now uses the title's main heap and no longer holds a second copy of the output.
+- **The Windows PC builder translates shaders again** (#70, #71). The package lacked `tools/shaders/native_lib.py`, which the shader step imports since the native translator. A test now checks that every module the packaged shader scripts import is in the package.
+
+### Tested
+
+- The placeholder and both builder packages pass the release's no-game-content check and match `SHA256SUMS`; the placeholder's `param.json` says `01.004.001`, and the builders' runtime is recorded as built with the console profile and ThinLTO (`runtime_build: pgo+lto`).
+- The Linux builder package, unpacked into a clean folder, passes `prepare_ps5.py --check-only` on a 1.8.0 dump with its own Python, and its `translate.py` loads.
+- The Windows builder package, unpacked into a clean folder on Windows, passes `prepare_ps5.py --check-only` on a 1.0.0 dump through its own Python; its `translate.py` loads and `native_lib` imports, where 0.4.0 stopped.
+- On a base PS5, from the code of #72 before the release: Build on this PS5 from a 1.8.0 `.nup` dump finished, the `eboot.bin` it installed is byte for byte the PC builder's, and the game started (04/12).
+
+Not run: Build on this PS5 with the placeholder from this release's zip, a whole shader translation with the Windows builder package, and an update through ProsperoStore itself.
+
+### Known issues
+
+As in 0.4.0:
+
+- Split screen with 3 or 4 players is heavy (~43 ms a frame); with the dynamic frame rate the race keeps its speed at a lower frame rate, not measured there yet.
+- The PS5 does not let every title read the free space: Build on this PS5 may say **Free space could not be read** and still allows the build. Keep about 800 MB free.
+- A dump on a USB drive must stay connected whenever you play a game built from it on the PS5; moving the dump needs a new build.
+- Very long sessions can still run short of memory; several Knockout Tours in a row have not been tested.
+- Online play has been tested only on loopback, not between homes.
+- Still open: a few sparse texture tiles stay unloaded from boot; the first multiplayer race on a course can drop a player whose shaders are still compiling.
+
 ## ps5-0.4.0
 
 **Mario Kart World: Pit Stop** (`PPSA99193`) 0.4.0 can build the game on the PS5 itself: no PC needed. Start the placeholder, press **Triangle**, pick your dump, and about 17 minutes later the game runs, played straight from your dump. Races now keep real-time speed when a frame runs long (dynamic frame rate), two-player split screen runs at full speed, the 1% low in the Grand Prix benchmark is up to ~44-45 fps, and several freezes and crashes are fixed. Building on a Windows or Linux PC works as before. Nothing of the game is in the release.
