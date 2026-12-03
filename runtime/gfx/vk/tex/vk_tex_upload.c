@@ -1673,9 +1673,21 @@ int tex_snap_scoped(void) {
 // the arm is missing, and the entry's generation becomes g1 (a write after the arm faults and carries a newer one).
 // Different bytes: the entry keeps its generation from before the upload, so its next check finds the stamps of the
 // worker's query newer and uploads again.
-// 8 MiB: 1 MiB left 2-8 MiB textures arming synchronously under tex_lock in make_fresh_snap (9.8-20.6 ms in ko-sw3-cr
-// f7575, f18926, f42751); XXH3 hashes 8 MiB in ~0.5 ms in parallel (peek_range) and off tex_lock in arm_main.
-#define ARM_DEFER_MAX (8ull << 20)
+// MKW_ARM_DEFER_MIB (default 1): the largest texture whose arm is deferred. Until the worker arms it, each check of
+// the entry hashes its storage instead, so the size bounds a cost paid every frame. 8 MiB (02/12/2026, f090af7a: 1 MiB
+// left 2-8 MiB textures arming synchronously under tex_lock in make_fresh_snap, 9.8-20.6 ms in ko-sw3-cr f7575, f18926,
+// f42751) cost the 1P GP ~0.5 fps and ~3.5 fps of 1% low: 1.8.0 GP 210 s, otherwise the same build and settings,
+// 8 MiB 58.5-58.9 fps / 1% 37.5-40.8 (6 runs), 1 MiB 59.4/59.3 / 41.5/43.3 (sw1203, 03/12/2026).
+static uint64_t arm_defer_max(void) {
+    static int64_t v = -1;
+    if (v < 0) {
+        const char *e = cfg_get("MKW_ARM_DEFER_MIB");
+        long m = e && *e ? atol(e) : 1;
+        v = (int64_t)(m > 0 ? m : 1) << 20;
+    }
+    return (uint64_t)v;
+}
+#define ARM_DEFER_MAX arm_defer_max()
 #define ARM_RING 8192u
 typedef struct { Tex *e; TexKey key; uint64_t addr, size; uint32_t nup; } ArmJob;
 static struct {
