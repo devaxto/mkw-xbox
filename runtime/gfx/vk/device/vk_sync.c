@@ -84,9 +84,12 @@ static PlatMutex st_lock = PLAT_MUTEX_INIT;
 // Each submission's fence value and time, a 1024-entry ring (st_lock): fence waits split into time waiting for
 // the replay to submit and time waiting for the GPU (perf_gpu_line).
 static uint64_t sub_val[1024], sub_ns[1024];
+// Recording start/end timestamps per fence (MKW_TRACE=perf slow sync_wait breakdown: pre_rec / rec / sub_q / gpu).
+static uint64_t rec_val[1024], rec_start_ns[1024], rec_end_ns[1024];
 static PlatCond cv_work = PLAT_COND_INIT;   // a submission, a callback or stop
 static PlatCond cv_done = PLAT_COND_INIT;   // done advanced
 static uint64_t issued, done;     // newest submitted value; newest value whose side effects ran
+static uint64_t next_fence;       // sub_lock: newest fence assigned by vk_sync_submit (>= issued while final part is in parts[])
 static uint64_t issued_part;      // the part value of issued's last part (MKW_GPU_GUARD)
 static uint64_t queued;           // newest value with a part on the GPU queue (MKW_EARLY_READ: what may be running)
 static uint64_t reserved;         // asynchronous replay: newest value handed out before its submission (>= issued)
@@ -102,11 +105,13 @@ static int qhead, qn, qcap;
 // (upload batches, sparse binds, the present, the submission's last part) still comes after them.
 typedef struct {
     VkCommandBufferSubmitInfo cbi[2 + VK_SPLIT_EXTRA];
-    VkSemaphoreSubmitInfo wait, sig[2];
+    VkSemaphoreSubmitInfo wait, sig[3];
     VkSubmitInfo2 si;
-    uint64_t fence, order_sig, at;   // at: when it was deferred (kern_now_ns), for the wait the perf line gives
+    VkFence upload_fence;   // non-NULL for deferred upload batches (vk_sync_upload_defer_try)
+    uint64_t fence, order_sig, at, part_val_done;   // at: when it was deferred (kern_now_ns)
+    uint8_t need_order, order_binds, is_final, is_present;   // is_present: present blit deferred from present_main
 } PendPart;
-#define PEND_CAP 32
+#define PEND_CAP 64
 static PendPart parts[PEND_CAP];   // queue lock
 static int pend_head, pend_n;      // queue lock; pend_n also read without it (atomic)
 static PlatMutex pend_mx = PLAT_MUTEX_INIT;
@@ -123,12 +128,13 @@ static uint64_t pend_by_thread, pend_by_other, pend_ns, pend_wait_ns;   // queue
 static int64_t qsub_since, comp_gpu_since, comp_cb_since;
 static void (*comp_cb_fn)(void *);
 
-static VkResult queue_submit(VkQueue q, const VkSubmitInfo2 *si) {
+static VkResult queue_submit_f(VkQueue q, const VkSubmitInfo2 *si, VkFence fence) {
     __atomic_store_n(&qsub_since, (int64_t)kern_now_ns(), __ATOMIC_RELAXED);
-    VkResult r = vkQueueSubmit2(q, 1, si, VK_NULL_HANDLE);
+    VkResult r = vkQueueSubmit2(q, 1, si, fence);
     __atomic_store_n(&qsub_since, 0, __ATOMIC_RELAXED);
     return r;
 }
+static VkResult queue_submit(VkQueue q, const VkSubmitInfo2 *si) { return queue_submit_f(q, si, VK_NULL_HANDLE); }
 
 static void part_sent(uint64_t fence, VkResult r) {   // queue lock held
     vk_tl_queue_submit(fence);
@@ -138,24 +144,86 @@ static void part_sent(uint64_t fence, VkResult r) {   // queue lock held
 }
 
 // vk_queue_lock, right after taking it: the waiting parts go to the queue, in order, before what the caller submits.
+// parts[] is protected only by pend_mx (never held across vkQueueSubmit2), so the replay thread can append the next
+// part/upload in ~200 ns while submit_thread holds g_ql inside a 15-35 ms RADV vkQueueSubmit2 (ko-sw12: split 35.3 ms).
+// vk_sparse_order runs here under g_ql right before vkQueueSubmit2 so timeline values always match submission order.
 void vk_sync_parts_flush(void) {
     if (!__atomic_load_n(&pend_n, __ATOMIC_ACQUIRE) || in_flush) return;
     in_flush = 1;
     VkQueue q = vk_ctx()->gfx_queue;
-    while (pend_n) {
-        PendPart *p = &parts[pend_head];
-        uint64_t t0 = kern_now_ns();
-        const char *prev = hang_mark_val("parts flush: vkQueueSubmit2", p->fence);
-        pend_wait_ns += t0 - p->at;
-        VkResult r = queue_submit(q, &p->si);
-        hang_mark(prev);
-        if (r == VK_SUCCESS && p->order_sig) vk_sparse_order_submitted(p->order_sig);
-        pend_ns += kern_now_ns() - t0;
-        if (is_submitter) pend_by_thread++;
-        else pend_by_other++;
-        part_sent(p->fence, r);
+    for (;;) {
+        plat_mutex_lock(&pend_mx);
+        if (!pend_n) {
+            plat_mutex_unlock(&pend_mx);
+            break;
+        }
+        PendPart p = parts[pend_head];
         pend_head = (pend_head + 1) % PEND_CAP;
         __atomic_store_n(&pend_n, pend_n - 1, __ATOMIC_RELEASE);
+        plat_mutex_unlock(&pend_mx);
+
+        p.si.pCommandBufferInfos = p.cbi;
+        if (p.si.waitSemaphoreInfoCount) p.si.pWaitSemaphoreInfos = &p.wait;
+        if (p.si.signalSemaphoreInfoCount) p.si.pSignalSemaphoreInfos = p.sig;
+        if (p.need_order) {
+            VkSparseOrder so = vk_sparse_order(p.fence, p.order_binds);
+            if (so.wsem && (so.wait || so.wsem != so.ssem)) {
+                p.wait = (VkSemaphoreSubmitInfo){.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+                                                 .semaphore = so.wsem, .value = so.wait,
+                                                 .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
+                p.si.waitSemaphoreInfoCount = 1, p.si.pWaitSemaphoreInfos = &p.wait;
+            }
+            if (so.ssem) {
+                p.sig[p.si.signalSemaphoreInfoCount++] = (VkSemaphoreSubmitInfo){
+                    .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = so.ssem, .value = so.signal,
+                    .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
+                p.si.pSignalSemaphoreInfos = p.sig;
+                p.order_sig = so.signal;
+            }
+        }
+        uint64_t t0 = kern_now_ns();
+        const char *prev = hang_mark_val("parts flush: vkQueueSubmit2", p.fence);
+        uint64_t wns = t0 > p.at ? t0 - p.at : 0;
+        pend_wait_ns += wns;
+        VkResult r = queue_submit_f(q, &p.si, p.upload_fence);
+        hang_mark(prev);
+        if (r == VK_SUCCESS && p.order_sig) vk_sparse_order_submitted(p.order_sig);
+        uint64_t sns = kern_now_ns() - t0;
+        pend_ns += sns;
+        if ((rt_trace & RT_TRACE_PERF) && (sns >= 15000000ull || wns >= 15000000ull))
+            rt_log("perf: slow qsubmit %.1f ms (wait=%.1f fence=%llu up=%d pres=%d fin=%d pend=%d by_sub=%d)",
+                   sns / 1e6, wns / 1e6, (unsigned long long)p.fence, p.upload_fence != VK_NULL_HANDLE,
+                   (int)p.is_present, (int)p.is_final, __atomic_load_n(&pend_n, __ATOMIC_RELAXED), is_submitter);
+        if (is_submitter) pend_by_thread++;
+        else pend_by_other++;
+        if (p.is_present) {
+            if (r != VK_SUCCESS) {
+                rt_log("gfx: deferred present submit failed (%d)", (int)r);
+                // Signal the same semaphores (render_done, timeline) as the failed present batch so
+                // vkQueuePresentKHR does not wait forever on an unsignaled render_done semaphore.
+                VkSubmitInfo2 empty = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+                                       .waitSemaphoreInfoCount = p.si.waitSemaphoreInfoCount,
+                                       .pWaitSemaphoreInfos = p.si.pWaitSemaphoreInfos,
+                                       .signalSemaphoreInfoCount = p.si.signalSemaphoreInfoCount,
+                                       .pSignalSemaphoreInfos = p.si.pSignalSemaphoreInfos};
+                VkResult re = queue_submit_f(q, &empty, p.upload_fence);
+                if (re != VK_SUCCESS) rt_log("gfx: the empty batch after it failed too (%d)", (int)re);
+            }
+        } else if (p.upload_fence) {
+            if (r == VK_ERROR_DEVICE_LOST) vk_exec_recent_log();
+            if (r != VK_SUCCESS) rt_fatal("vk: deferred upload submit failed (%d)", (int)r);
+        } else {
+            part_sent(p.fence, r);
+            if (p.is_final) {
+                plat_mutex_lock(&st_lock);
+                issued_part = p.part_val_done;
+                sub_val[p.fence & 1023] = p.fence;
+                sub_ns[p.fence & 1023] = kern_now_ns();
+                __atomic_store_n(&issued, p.fence, __ATOMIC_RELEASE);
+                plat_cond_broadcast(&cv_work);
+                plat_mutex_unlock(&st_lock);
+            }
+        }
     }
     in_flush = 0;
 }
@@ -163,6 +231,7 @@ void vk_sync_parts_flush(void) {
 static void submit_main(void *arg) {
     (void)arg;
     is_submitter = 1;
+    plat_thread_priority(PLAT_PRIO_HIGHEST);
     plat_mutex_lock(&pend_mx);
     for (;;) {
         while (!__atomic_load_n(&pend_n, __ATOMIC_ACQUIRE)) plat_cond_wait(&pend_cv, &pend_mx);
@@ -176,28 +245,95 @@ static void submit_main(void *arg) {
 PlatThread *vk_sync_submit_thread(void) { return __atomic_load_n(&submit_thread, __ATOMIC_ACQUIRE); }
 
 // Queue lock held, the part's order taken: parts[] gets it, or the queue now when it is full.
-static void part_defer(const VkSubmitInfo2 *si, const VkCommandBufferSubmitInfo *cbi, int ncbi,
-                       const VkSemaphoreSubmitInfo *sig, uint64_t fence, uint64_t order_sig) {
-    if (!submit_thread) {
-        PlatThread *t = plat_thread_new(submit_main, NULL, "vk submit");
-        if (!t) rt_fatal("vk: cannot start the submit thread");
-        __atomic_store_n(&submit_thread, t, __ATOMIC_RELEASE);
+// Enqueues into parts[] under pend_mx only (never takes g_ql unless parts[] is full and allow_drain is set).
+// Returns 1 queued, 0 if full and !allow_drain.
+static int part_defer_locked(const VkSubmitInfo2 *si, const VkCommandBufferSubmitInfo *cbi, int ncbi,
+                             const VkSemaphoreSubmitInfo *sig, VkFence upload_fence, uint64_t fence,
+                             int need_order, int order_binds, int allow_drain, int is_final, uint64_t part_val_done) {
+    for (;;) {
+        plat_mutex_lock(&pend_mx);
+        if (!submit_thread) {
+            PlatThread *t = plat_thread_new(submit_main, NULL, "vk submit");
+            if (!t) rt_fatal("vk: cannot start the submit thread");
+            __atomic_store_n(&submit_thread, t, __ATOMIC_RELEASE);
+        }
+        if (pend_n < PEND_CAP) {
+            PendPart *p = &parts[(pend_head + pend_n) % PEND_CAP];
+            memset(p, 0, sizeof *p);
+            memcpy(p->cbi, cbi, sizeof *cbi * (size_t)ncbi);
+            p->si = *si;
+            if (si->waitSemaphoreInfoCount) p->wait = *si->pWaitSemaphoreInfos;
+            if (si->signalSemaphoreInfoCount) memcpy(p->sig, sig, sizeof *sig * si->signalSemaphoreInfoCount);
+            p->upload_fence = upload_fence;
+            p->fence = fence;
+            p->need_order = (uint8_t)need_order;
+            p->order_binds = (uint8_t)order_binds;
+            p->is_final = (uint8_t)is_final;
+            p->part_val_done = part_val_done;
+            p->at = kern_now_ns();
+            __atomic_store_n(&pend_n, pend_n + 1, __ATOMIC_RELEASE);
+            plat_cond_signal(&pend_cv);
+            plat_mutex_unlock(&pend_mx);
+            return 1;
+        }
+        plat_mutex_unlock(&pend_mx);
+        if (!allow_drain) return 0;
+        vk_queue_lock();
+        vk_queue_unlock();
     }
-    if (pend_n == PEND_CAP) vk_sync_parts_flush();
-    PendPart *p = &parts[(pend_head + pend_n) % PEND_CAP];
-    memcpy(p->cbi, cbi, sizeof *cbi * (size_t)ncbi);
-    p->si = *si;
-    p->si.pCommandBufferInfos = p->cbi;
-    if (si->waitSemaphoreInfoCount) p->wait = *si->pWaitSemaphoreInfos, p->si.pWaitSemaphoreInfos = &p->wait;
-    memcpy(p->sig, sig, sizeof *sig * si->signalSemaphoreInfoCount);
-    p->si.pSignalSemaphoreInfos = p->sig;
-    p->fence = fence;
-    p->order_sig = order_sig;
-    p->at = kern_now_ns();
-    __atomic_store_n(&pend_n, pend_n + 1, __ATOMIC_RELEASE);
-    plat_mutex_lock(&pend_mx);
-    plat_cond_signal(&pend_cv);
-    plat_mutex_unlock(&pend_mx);
+}
+int vk_sync_submit_enabled(void) {
+    if (submit_on < 0) submit_on = rt_knob("SUBMIT_THREAD", "1");
+    return RT_KNOB_ON(submit_on) != 0;
+}
+int vk_sync_upload_defer_try(VkCommandBuffer cb, VkFence fence) {
+#ifdef MKW_PS5_NATIVE
+    if (!vk_sync_submit_enabled() || !fence) return 0;
+#else
+    (void)cb, (void)fence;
+    return 0;
+#endif
+    VkCommandBufferSubmitInfo cbi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cb};
+    VkSubmitInfo2 si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .commandBufferInfoCount = 1, .pCommandBufferInfos = &cbi};
+    return part_defer_locked(&si, &cbi, 1, NULL, fence, 0, 1, 0, 0, 0, 0);
+}
+int vk_sync_present_defer(const VkSubmitInfo2 *si, VkFence fence) {
+#ifdef MKW_PS5_NATIVE
+    if (!vk_sync_submit_enabled() || !si || si->commandBufferInfoCount > 2 || si->waitSemaphoreInfoCount > 1 ||
+        si->signalSemaphoreInfoCount > 2)
+        return 0;
+#else
+    (void)si, (void)fence;
+    return 0;
+#endif
+    for (;;) {
+        plat_mutex_lock(&pend_mx);
+        if (!submit_thread) {
+            PlatThread *t = plat_thread_new(submit_main, NULL, "vk submit");
+            if (!t) rt_fatal("vk: cannot start the submit thread");
+            __atomic_store_n(&submit_thread, t, __ATOMIC_RELEASE);
+        }
+        if (pend_n < PEND_CAP) {
+            PendPart *p = &parts[(pend_head + pend_n) % PEND_CAP];
+            memset(p, 0, sizeof *p);
+            if (si->commandBufferInfoCount)
+                memcpy(p->cbi, si->pCommandBufferInfos, sizeof *p->cbi * si->commandBufferInfoCount);
+            p->si = *si;
+            if (si->waitSemaphoreInfoCount) p->wait = *si->pWaitSemaphoreInfos;
+            if (si->signalSemaphoreInfoCount)
+                memcpy(p->sig, si->pSignalSemaphoreInfos, sizeof *p->sig * si->signalSemaphoreInfoCount);
+            p->upload_fence = fence;
+            p->is_present = 1;
+            p->at = kern_now_ns();
+            __atomic_store_n(&pend_n, pend_n + 1, __ATOMIC_RELEASE);
+            plat_cond_signal(&pend_cv);
+            plat_mutex_unlock(&pend_mx);
+            return 1;
+        }
+        plat_mutex_unlock(&pend_mx);
+        vk_queue_lock();
+        vk_queue_unlock();
+    }
 }
 
 // Weak stand-in for vk_exec.c's replay: only empty recordings ({OP_BEGIN, OP_END}) can be submitted.
@@ -380,6 +516,7 @@ void vk_sync_start(void) {
         }
         plat_mutex_lock(&st_lock);
         issued = done = now;
+        __atomic_store_n(&next_fence, now, __ATOMIC_RELEASE);
         if (reserved < now) reserved = now;
         stop = 0;
         plat_mutex_unlock(&st_lock);
@@ -544,9 +681,11 @@ VkCommandBuffer vk_sync_split_with(const VkCommandBuffer *extra, int nextra) {
         goto split_next;
     }
     if (ss) q1 = kern_now_ns(), ss_ns[SS_SPLIT_END] += q1 - q0, q0 = q1;
-    vk_queue_lock();
-    vk_sparse_order(cur_fence, 2);   // its sparse binds first: the uploads may copy into the levels they bind
-    vk_queue_unlock();
+    if (vk_sparse_binds_queued()) {
+        vk_queue_lock();
+        vk_sparse_order(cur_fence, 2);   // its sparse binds first: the uploads may copy into the levels they bind
+        vk_queue_unlock();
+    }
     vk_upload_flush(0);   // the uploads this part asked for precede it in queue order
     VkCommandBuffer pro = prologue(c, cur_fence);
     if (ss) q1 = kern_now_ns(), ss_ns[SS_SPLIT_PRO] += q1 - q0, q0 = q1;
@@ -563,29 +702,29 @@ VkCommandBuffer vk_sync_split_with(const VkCommandBuffer *extra, int nextra) {
     VkSemaphoreSubmitInfo sig[2] = {{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = part_sem,
                                      .value = part_val + 1, .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT}};
     wb_wait(cur_fence);
-    vk_queue_lock();
-    VkSparseOrder so = vk_sparse_order(cur_fence, 1);   // sparse binds made for it, behind every earlier submission
-    VkSemaphoreSubmitInfo bw = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = so.wsem, .value = so.wait,
-                                .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT},
-                          os = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = so.ssem, .value = so.signal,
-                                .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
-    if (so.wsem && (so.wait || so.wsem != so.ssem)) si.waitSemaphoreInfoCount = 1, si.pWaitSemaphoreInfos = &bw;
-    if (so.ssem) sig[1] = os;
-    si.signalSemaphoreInfoCount = so.ssem ? 2 : 1, si.pSignalSemaphoreInfos = sig;
     uint64_t k0 = ss ? kern_now_ns() : 0;
-    if (submit_on < 0) submit_on = rt_knob("SUBMIT_THREAD", "1");
-    if (RT_KNOB_ON(submit_on)) {
-        part_defer(&si, pro ? cbi : cbi + 1, (int)si.commandBufferInfoCount, sig, cur_fence,
-                   so.ssem ? so.signal : 0);
+    if (vk_sync_submit_enabled()) {
+        si.signalSemaphoreInfoCount = 1, si.pSignalSemaphoreInfos = sig;
+        part_defer_locked(&si, pro ? cbi : cbi + 1, (int)si.commandBufferInfoCount, sig, VK_NULL_HANDLE, cur_fence,
+                          1, 1, 1, 0, 0);
     } else {
+        vk_queue_lock();
+        VkSparseOrder so = vk_sparse_order(cur_fence, 1);   // sparse binds made for it, behind every earlier submission
+        VkSemaphoreSubmitInfo bw = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = so.wsem, .value = so.wait,
+                                    .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT},
+                              os = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = so.ssem, .value = so.signal,
+                                    .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
+        if (so.wsem && (so.wait || so.wsem != so.ssem)) si.waitSemaphoreInfoCount = 1, si.pWaitSemaphoreInfos = &bw;
+        if (so.ssem) sig[1] = os;
+        si.signalSemaphoreInfoCount = so.ssem ? 2 : 1, si.pSignalSemaphoreInfos = sig;
         const char *prev = hang_mark_val("replay part: vkQueueSubmit2", cur_fence);
         VkResult r = queue_submit(c->gfx_queue, &si);
         hang_mark(prev);
         if (r == VK_SUCCESS && so.ssem) vk_sparse_order_submitted(so.signal);
         part_sent(cur_fence, r);
+        vk_queue_unlock();
     }
     if (ss) ss_ns[SS_SPLIT_SUBMIT2] += kern_now_ns() - k0, ss_splits++;
-    vk_queue_unlock();
 split_next:;
     vk_mem_note_submit(++part_val);   // objects destroyed from here on may be in use by the part just submitted
     if (ss) k0 = kern_now_ns();
@@ -607,7 +746,9 @@ split_next:;
 uint64_t vk_sync_reserve(void) {
     vk_sync_start();
     plat_mutex_lock(&st_lock);
+    uint64_t nf = __atomic_load_n(&next_fence, __ATOMIC_ACQUIRE);
     if (reserved < issued) reserved = issued;
+    if (reserved < nf) reserved = nf;
     uint64_t v = ++reserved;
     plat_mutex_unlock(&st_lock);
     return v;
@@ -622,7 +763,8 @@ uint64_t vk_sync_submit(const uint64_t *handles, int n) {
     uint64_t c0 = 0;
     if (ss) q1 = kern_now_ns(), __atomic_fetch_add(&ss_ns[SS_LOCK], q1 - q0, __ATOMIC_RELAXED), q0 = q1, c0 = thread_cpu_ns();
     vk_mem_dirty_submit();   // MKW_TRACE=perf: what a mirror would upload before this submit
-    uint64_t fence = __atomic_load_n(&issued, __ATOMIC_ACQUIRE) + 1;
+    uint64_t fence = __atomic_add_fetch(&next_fence, 1, __ATOMIC_ACQ_REL);
+    uint64_t rec0_ns = ss ? kern_now_ns() : 0;
     cur_fence = fence;
     vk_mem_recording(fence);
     CmdSlot *s = take_slot(c, fence);
@@ -647,10 +789,13 @@ uint64_t vk_sync_submit(const uint64_t *handles, int n) {
     perf_replay(t0);
     if (ss) q1 = kern_now_ns(), ss_ns[SS_RECORD] += q1 - q0, q0 = q1, ss_ns[SS_RECORD_CPU] += thread_cpu_ns() - c0;
     // After the recording: the uploads it asked for (and every earlier one) precede it in queue order, behind the
-    // sparse binds it made (the uploads may copy into the levels they bind).
-    vk_queue_lock();
-    vk_sparse_order(fence, 2);
-    vk_queue_unlock();
+    // sparse binds it made (the uploads may copy into the levels they bind). Only take g_ql when binds are queued
+    // (ko-sw13: unconditional g_ql here flushed parts[] synchronously on the replay thread for 73.2 ms/s).
+    if (vk_sparse_binds_queued()) {
+        vk_queue_lock();
+        vk_sparse_order(fence, 2);
+        vk_queue_unlock();
+    }
     vk_upload_flush(0);
     if (ss) q1 = kern_now_ns(), ss_ns[SS_UPLOAD] += q1 - q0, q0 = q1;
     VkCommandBuffer pro = prologue(c, fence);
@@ -664,36 +809,54 @@ uint64_t vk_sync_submit(const uint64_t *handles, int n) {
                                      .value = part_val + 1, .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT}};
     VkSubmitInfo2 si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
                         .commandBufferInfoCount = (pro ? 1u : 0u) + (recorded ? 1u : 0u),
-                        .pCommandBufferInfos = pro ? cbi : cbi + 1, .signalSemaphoreInfoCount = 3,
+                        .pCommandBufferInfos = pro ? cbi : cbi + 1, .signalSemaphoreInfoCount = 2,
                         .pSignalSemaphoreInfos = sig};
     wb_wait(fence);
-    vk_queue_lock();
-    VkSparseOrder so = vk_sparse_order(fence, 1);   // sparse binds made for it, behind every earlier submission
-    VkSemaphoreSubmitInfo bw = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = so.wsem, .value = so.wait,
-                                .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
-    sig[2] = (VkSemaphoreSubmitInfo){.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = so.ssem,
-                                     .value = so.signal, .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
-    if (!so.ssem) si.signalSemaphoreInfoCount = 2;
-    if (so.wsem && (so.wait || so.wsem != so.ssem)) si.waitSemaphoreInfoCount = 1, si.pWaitSemaphoreInfos = &bw;
-    const char *prev = hang_mark_val("replay submission: vkQueueSubmit2", fence);
-    VkResult r = queue_submit(c->gfx_queue, &si);
-    hang_mark(prev);
-    if (r == VK_SUCCESS && so.ssem) vk_sparse_order_submitted(so.signal);
-    vk_queue_unlock();
-    vk_tl_queue_submit(fence);
-    __atomic_store_n(&queued, fence, __ATOMIC_RELEASE);
-    if (r == VK_ERROR_DEVICE_LOST) vk_exec_recent_log();
-    if (r != VK_SUCCESS) rt_fatal("vk: vkQueueSubmit2 of value %llu failed (%d)", (unsigned long long)fence, (int)r);
     s->fence = recorded ? fence : 0;
-    vk_mem_note_submit(++part_val);
+    uint64_t pv = ++part_val;
+    vk_mem_note_submit(pv);
     vk_mem_recording(0);
-    plat_mutex_lock(&st_lock);
-    issued_part = part_val;
-    sub_val[fence & 1023] = fence;
-    sub_ns[fence & 1023] = kern_now_ns();
-    __atomic_store_n(&issued, fence, __ATOMIC_RELEASE);
-    plat_cond_broadcast(&cv_work);
-    plat_mutex_unlock(&st_lock);
+    if (ss) {
+        uint64_t rec1_ns = kern_now_ns();
+        __atomic_store_n(&rec_start_ns[fence & 1023], rec0_ns, __ATOMIC_RELAXED);
+        __atomic_store_n(&rec_end_ns[fence & 1023], rec1_ns, __ATOMIC_RELAXED);
+        __atomic_store_n(&rec_val[fence & 1023], fence, __ATOMIC_RELEASE);
+    }
+#ifdef MKW_PS5_NATIVE
+    if (vk_sync_submit_enabled()) {
+        // Defer the final submission part to submit_thread on PS5 so the replay thread moves straight to the next
+        // submission while submit_thread runs RADV vkQueueSubmit2 (eliminating 20-42 ms post-replay stalls in ko-sw13).
+        part_defer_locked(&si, pro ? cbi : cbi + 1, (int)si.commandBufferInfoCount, sig, VK_NULL_HANDLE, fence,
+                          1, 1, 1, 1, pv);
+    } else {
+#else
+    {
+#endif
+        vk_queue_lock();
+        VkSparseOrder so = vk_sparse_order(fence, 1);   // sparse binds made for it, behind every earlier submission
+        VkSemaphoreSubmitInfo bw = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = so.wsem, .value = so.wait,
+                                    .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
+        sig[2] = (VkSemaphoreSubmitInfo){.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = so.ssem,
+                                         .value = so.signal, .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
+        if (so.ssem) si.signalSemaphoreInfoCount = 3;
+        if (so.wsem && (so.wait || so.wsem != so.ssem)) si.waitSemaphoreInfoCount = 1, si.pWaitSemaphoreInfos = &bw;
+        const char *prev = hang_mark_val("replay submission: vkQueueSubmit2", fence);
+        VkResult r = queue_submit(c->gfx_queue, &si);
+        hang_mark(prev);
+        if (r == VK_SUCCESS && so.ssem) vk_sparse_order_submitted(so.signal);
+        vk_queue_unlock();
+        vk_tl_queue_submit(fence);
+        __atomic_store_n(&queued, fence, __ATOMIC_RELEASE);
+        if (r == VK_ERROR_DEVICE_LOST) vk_exec_recent_log();
+        if (r != VK_SUCCESS) rt_fatal("vk: vkQueueSubmit2 of value %llu failed (%d)", (unsigned long long)fence, (int)r);
+        plat_mutex_lock(&st_lock);
+        issued_part = pv;
+        sub_val[fence & 1023] = fence;
+        sub_ns[fence & 1023] = kern_now_ns();
+        __atomic_store_n(&issued, fence, __ATOMIC_RELEASE);
+        plat_cond_broadcast(&cv_work);
+        plat_mutex_unlock(&st_lock);
+    }
     static unsigned subs;
     if (++subs % 4096 == 0) {
         rec_stats_log();
@@ -801,7 +964,7 @@ static int fence_wait_impl(uint64_t value, uint64_t timeout_ns, uint64_t *replay
     int ok;
     uint64_t waited = 0, res = 0, iss = 0, dn = 0;
     *replay_ns = 0;
-    if (value > issued && value > reserved) {
+    if (value > issued && value > reserved && value > __atomic_load_n(&next_fence, __ATOMIC_ACQUIRE)) {
         ok = 0;   // never submitted nor queued: never reached (as in the null back end)
     } else {
         uint64_t t0 = kern_now_ns();
@@ -816,13 +979,35 @@ static int fence_wait_impl(uint64_t value, uint64_t timeout_ns, uint64_t *replay
             }
         }
         uint64_t t1 = kern_now_ns();
+        uint64_t sn = (sub_val[value & 1023] == value) ? sub_ns[value & 1023] : 0;
         if (waited_replay) {
             if (issued < value) *replay_ns = t1 - t0;
-            else if (sub_val[value & 1023] == value && sub_ns[value & 1023] > t0)
-                *replay_ns = sub_ns[value & 1023] - t0;
+            else if (sn > t0) *replay_ns = sn - t0;
         }
         ok = done >= value;
         if (!ok) waited = kern_now_ns() - t0, res = reserved, iss = issued, dn = done;
+        int log_slow = (rt_trace & RT_TRACE_PERF) && ok && (t1 - t0) >= 20000000ull;
+        uint64_t rs = 0, re = 0;
+        if (log_slow && __atomic_load_n(&rec_val[value & 1023], __ATOMIC_ACQUIRE) == value) {
+            rs = __atomic_load_n(&rec_start_ns[value & 1023], __ATOMIC_RELAXED);
+            re = __atomic_load_n(&rec_end_ns[value & 1023], __ATOMIC_RELAXED);
+        }
+        plat_mutex_unlock(&st_lock);
+        if (log_slow) {
+            double tot = (double)(t1 - t0) / 1e6;
+            double pre = (rs > t0) ? (double)(rs - t0) / 1e6 : 0.0;
+            uint64_t rlo = rs > t0 ? rs : t0;
+            double rec = (re > rlo) ? (double)(re - rlo) / 1e6 : 0.0;
+            uint64_t slo = re > t0 ? re : t0;
+            double subq = (sn > slo) ? (double)(sn - slo) / 1e6 : 0.0;
+            uint64_t glo = sn > t0 ? sn : t0;
+            double gpu = (sn && t1 > glo) ? (double)(t1 - glo) / 1e6 : 0.0;
+            rt_log("perf: slow sync_wait fence=%llu frame=%llu total=%.1f ms (pre_rec=%.1f rec=%.1f sub_q=%.1f gpu=%.1f)",
+                   (unsigned long long)value, (unsigned long long)__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED),
+                   tot, pre, rec, subq, gpu);
+        }
+        if (!ok && waited >= 100000000ull) stall_log(value, waited, res, iss, dn);
+        return ok;
     }
     plat_mutex_unlock(&st_lock);
     if (!ok && waited >= 100000000ull) stall_log(value, waited, res, iss, dn);
@@ -837,7 +1022,9 @@ uint64_t vk_sync_fence_queued(void) { return __atomic_load_n(&queued, __ATOMIC_A
 // submission whose recording began before the call.
 uint64_t vk_sync_fence_reserved(void) {
     uint64_t r = __atomic_load_n(&reserved, __ATOMIC_ACQUIRE), i = __atomic_load_n(&issued, __ATOMIC_ACQUIRE);
-    return r > i ? r : i;
+    uint64_t nf = __atomic_load_n(&next_fence, __ATOMIC_ACQUIRE);
+    uint64_t m = r > i ? r : i;
+    return nf > m ? nf : m;
 }
 
 uint64_t vk_sync_issued(void) { return __atomic_load_n(&issued, __ATOMIC_ACQUIRE); }
@@ -848,7 +1035,7 @@ int vk_sync_issued_wait(uint64_t value, uint64_t timeout_ns) {
     vk_sync_start();
     plat_mutex_lock(&st_lock);
     uint64_t t0 = kern_now_ns();
-    while (issued < value && value <= reserved) {
+    while (issued < value && (value <= reserved || value <= __atomic_load_n(&next_fence, __ATOMIC_ACQUIRE))) {
         uint64_t el = kern_now_ns() - t0;
         if (el >= timeout_ns) break;
         plat_cond_wait_ns(&cv_work, &st_lock, timeout_ns - el);
@@ -887,6 +1074,8 @@ void vk_sync_part_wait(uint64_t value) {
 
 void vk_sync_finish_submissions(void) {
     vk_sync_start();
+    vk_queue_lock();
+    vk_queue_unlock();
     vk_sync_fence_wait(__atomic_load_n(&issued, __ATOMIC_ACQUIRE), UINT64_MAX);
     vk_upload_flush(1);
 }

@@ -121,7 +121,9 @@ static uint64_t ww_query(uint64_t addr, uint64_t size) {
 // other memory is safe to freeze for the same reason pools are: the kernel's writes into guest memory (file reads,
 // socket receives, eventfd reads, Linux's random bytes) thaw their buffer first (mem_io_begin: fs_host.c, romfs.c,
 // ov_socket.c, ov_system.c), and every user-mode write faults and thaws.
-#define FREEZE_PER_SUB 32
+// 2 regions/sub (~240-480 MiB/s at 60-120 submits/s): freezing 32 x 2 MiB in one submission held gen_lock_x/frz_lock
+// for ~45 ms of sceKernelMprotect TLB shootdowns on PS5.
+#define FREEZE_PER_SUB 2
 int freeze_idle;                       // 0: off
 uint32_t ww_ep = 1;                    // gen_lock: the submission being recorded (vk_mem_mirror_begin)
 static uint32_t reg_last[RT_ADDRESS_LIMIT >> REG_SHIFT];    // gen_lock: ww_ep of the region's last stamp
@@ -437,6 +439,17 @@ int64_t vk_mem_arm_span(uint64_t addr, uint64_t size) {
     uint64_t wp = plat_mem_watch_page();
     uint64_t lo = addr & ~(wp - 1), hi = (addr + size + wp - 1) & ~(wp - 1);
     if (hi <= lo || (hi - 1) >> REG_SHIFT >= SNAP_REGIONS) return -1;
+    // Fast path under shared gen_lock: skip exclusive lock and sceKernelMprotect if the span is already frozen or armed
+    // (e.g. an adjacent texture's arm already covered these 16 KiB pages).
+    gen_lock_s();
+    uint32_t g0 = gen_now;
+    int all_frozen = 1;
+    for (uint64_t a = lo & ~((1ull << REG_SHIFT) - 1); a < hi && all_frozen; a += 1ull << REG_SHIFT)
+        all_frozen = mem_frozen(a);
+    int w = all_frozen ? 0 : mem_written_any(lo, hi - lo);
+    plat_mutex_unlock_shared(&gen_lock);
+    if (w < 0) return -1;
+    if (!w) return (int64_t)g0;
     gen_lock_x();
     uint32_t g = ++gen_now;
     int frozen = 1, tracked = 1;   // (a span wholly in frozen regions has nothing to report: no write since the freeze)

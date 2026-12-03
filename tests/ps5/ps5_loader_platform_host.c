@@ -124,47 +124,78 @@ static void phys_init(void) {
     assert(phys != MAP_FAILED);
 }
 
+static pthread_mutex_t phys_lock = PTHREAD_MUTEX_INITIALIZER;
+static volatile unsigned alloc_calls;   // sceKernelAllocateDirectMemory calls that succeeded
+
 int32_t sceKernelAllocateDirectMemory(int64_t lo, int64_t hi, size_t bytes, size_t alignment, int type, int64_t *offset) {
-    assert(!lo && hi == sceKernelGetDirectMemorySize() && bytes == UNIT && alignment == UNIT);
+    assert(lo >= 0 && hi <= sceKernelGetDirectMemorySize() && lo < hi && bytes && !(bytes % UNIT) && alignment &&
+           !(alignment % UNIT));
     assert(type == PS5_KERNEL_DIRECT_TYPE_CPU);
+    size_t need = bytes / UNIT, align_u = alignment / UNIT, first = (size_t)lo / UNIT, last = (size_t)hi / UNIT;
+    pthread_mutex_lock(&phys_lock);
     phys_init();
-    for (size_t i = 0; i < sizeof units; ++i) {
-        if (units[i]) continue;
-        memset(phys + i * UNIT, 0xba, UNIT);
-        units[i] = true;
-        ++allocations;
+    for (size_t i = first; i + need <= last; ++i) {
+        if (i % align_u) continue;
+        bool ok = true;
+        for (size_t k = 0; k < need; ++k)
+            if (units[i + k]) { ok = false; break; }
+        if (!ok) continue;
+        memset(phys + i * UNIT, 0xba, bytes);
+        for (size_t k = 0; k < need; ++k) units[i + k] = true;
+        allocations += (unsigned)need;
+        __atomic_add_fetch(&alloc_calls, 1, __ATOMIC_RELAXED);
         *offset = (int64_t)(i * UNIT);
+        pthread_mutex_unlock(&phys_lock);
         return 0;
     }
+    pthread_mutex_unlock(&phys_lock);
     return ERROR;
 }
 
 int32_t sceKernelReleaseDirectMemory(int64_t offset, size_t bytes) {
-    assert(offset >= 0 && (size_t)offset < sizeof units * UNIT && bytes == UNIT && units[offset / UNIT]);
-    units[offset / UNIT] = false;
-    --allocations;
+    assert(offset >= 0 && bytes && !(bytes % UNIT) && (size_t)offset + bytes <= sizeof units * UNIT);
+    size_t first = (size_t)offset / UNIT, count = bytes / UNIT;
+    pthread_mutex_lock(&phys_lock);
+    for (size_t k = 0; k < count; ++k) {
+        assert(units[first + k]);
+        units[first + k] = false;
+    }
+    allocations -= (unsigned)count;
+    pthread_mutex_unlock(&phys_lock);
     return 0;
 }
 
 static volatile unsigned private_maps;   // bumped in the fault handler too
+static volatile int fail_zp_maps;        // test hook: fail next N zero-pool window/private maps to exercise error paths
 
 int32_t sceKernelMapDirectMemory(void **address, size_t bytes, int protection, int flags, int64_t offset, size_t align) {
-    assert(bytes == UNIT && align == UNIT && units[offset / UNIT]);
+    assert(bytes && !(bytes % UNIT) && align == UNIT && offset >= 0 && (size_t)offset + bytes <= sizeof units * UNIT);
+    for (size_t k = 0; k < bytes / UNIT; ++k) assert(units[(size_t)offset / UNIT + k]);
     assert(protection == (PROT_READ | PROT_WRITE));
     if (!flags) {   // OS-chosen: the private map that writes the unit's first contents
         assert(!*address);
+        if (__atomic_load_n(&fail_zp_maps, __ATOMIC_ACQUIRE) > 0) {
+            __atomic_sub_fetch(&fail_zp_maps, 1, __ATOMIC_ACQ_REL);
+            return ERROR;
+        }
         void *p = mmap(NULL, bytes, protection, MAP_SHARED, phys_fd, offset);
         assert(p != MAP_FAILED);
         *address = p;
-        ++private_maps;
+        __atomic_add_fetch(&private_maps, 1, __ATOMIC_RELAXED);
         return 0;
     }
     assert(flags == PS5_KERNEL_MAP_FIXED);
     assert((uintptr_t)*address != unexpected && (!foreign || (uintptr_t)*address != sample));
     // Nothing stale may be seen at the guest address, even for an instant: the unit is filled before this map.
     const uint64_t *w = (const uint64_t *)(phys + offset);
-    if (in_window((uintptr_t)*address)) ++private_maps;   // the fill window's slot: the map that writes first contents
-    for (size_t k = 0; !in_window((uintptr_t)*address) && k < UNIT / sizeof *w; ++k) assert(w[k] != STALE);
+    if (in_window((uintptr_t)*address)) {
+        if (__atomic_load_n(&fail_zp_maps, __ATOMIC_ACQUIRE) > 0) {
+            __atomic_sub_fetch(&fail_zp_maps, 1, __ATOMIC_ACQ_REL);
+            return ERROR;
+        }
+        __atomic_add_fetch(&private_maps, 1, __ATOMIC_RELAXED);
+    }
+    for (size_t k = 0; !in_window((uintptr_t)*address) && k < bytes / sizeof *w; ++k) assert(w[k] != STALE);
     void *p = mmap(*address, bytes, protection, MAP_SHARED | MAP_FIXED, phys_fd, offset);
     assert(p == *address);
     return 0;
@@ -461,6 +492,11 @@ static void test_unpack_par(uint64_t addr) {
 
 // MKW_PACK_OVERWRITE: a fill over three packed units and part of a fourth drops the three whole ones (backed fresh,
 // read as zeros before the fill writes them) and unpacks the fourth; a copy's source unit is unpacked, not dropped.
+static void test_thaw_rw(uint64_t a, size_t n) {
+    uint64_t lo = a & ~(uint64_t)(UNIT - 1), hi = (a + n + UNIT - 1) & ~(uint64_t)(UNIT - 1);
+    assert(plat_mem_protect(lo, (size_t)(hi - lo), PLAT_PROT_RW));
+}
+
 static void test_pack_overwrite(uint64_t addr) {
     enum { N = 5 };
     static uint8_t want[N][UNIT];
@@ -476,10 +512,12 @@ static void test_pack_overwrite(uint64_t addr) {
     char line[1024];
     plat_mem_pack_summary(line, sizeof line);
     assert(strstr(line, "5 packed"));
-    assert(plat_mem_protect(addr, N * UNIT, PLAT_PROT_RW));   // guest-writable again (a thaw), still packed
+    // Exercise real-world frozen-packed overwrite: units stay PLAT_PROT_READ until plat_mem_back_hold_over invokes thaw_fn.
+    plat_mem_thaw_hook(test_thaw_rw);
     // a fill of units 0-2 and half of unit 3; unit 4 is a copy's source inside the span's reach
     uint64_t dst = addr, n = 3 * UNIT + UNIT / 2;
     assert(plat_mem_back_hold_over(dst, n, addr + 4 * UNIT, UNIT));
+    plat_mem_thaw_hook(NULL);
     memset((void *)(uintptr_t)dst, 0x5a, n);
     plat_mem_back_release(dst, n);
     for (int u = 0; u < 3; u++)
@@ -718,8 +756,9 @@ static void test_decommit_run(uint64_t addr) {
 static void test_fill_window(uint64_t addr) {
     assert(!ps5_mem_fill_window(1));
     unsigned before = live_allocations();
-    for (int round = 0; round < 8; round++) {   // 8 x 6 units: past the window's 32 slots
-        assert(plat_mem_commit(addr, 6 * UNIT) && plat_mem_back(addr, 6 * UNIT));
+    for (int round = 0; round < 8; round++) {   // 8 x 6 single-unit backs: past the window's 32 slots
+        assert(plat_mem_commit(addr, 6 * UNIT));
+        for (int u = 0; u < 6; u++) assert(plat_mem_back(addr + (uint64_t)u * UNIT, UNIT));
         const uint64_t *w = (const uint64_t *)(uintptr_t)addr;
         for (size_t k = 0; k < 6 * UNIT / sizeof *w; k++) assert(!w[k]);
         memset((void *)(uintptr_t)addr, 0x3d, 6 * UNIT);
@@ -729,6 +768,187 @@ static void test_fill_window(uint64_t addr) {
     assert(ps5_mem_fill_window_flushes() >= 1);
     assert(!ps5_mem_fill_window(0));
     puts("fill window: 48 units zeroed through the window, released after its flushes, nothing left allocated");
+}
+
+typedef struct {
+    uint64_t base;
+    size_t n;
+    volatile int stop;
+    int bad_state;
+} StateRaceCtx;
+
+static void *state_race_reader(void *arg) {
+    StateRaceCtx *c = arg;
+    while (!__atomic_load_n(&c->stop, __ATOMIC_ACQUIRE)) {
+        for (uint64_t a = c->base, end; a < c->base + c->n; a = end) {
+            int st = plat_mem_state(a, c->base + c->n, &end);
+            if (st != PLAT_PROT_READ) {
+                __atomic_store_n(&c->bad_state, st, __ATOMIC_RELEASE);
+                return NULL;
+            }
+        }
+    }
+    return NULL;
+}
+
+typedef struct {
+    uint64_t base;
+    int units;
+    uint8_t tag;
+    volatile int *go;
+} RunFaultCtx;
+
+static void *run_fault_writer(void *arg) {
+    RunFaultCtx *c = arg;
+    while (!__atomic_load_n(c->go, __ATOMIC_ACQUIRE)) {}
+    for (int u = 0; u < c->units; u++)
+        *(volatile uint8_t *)(uintptr_t)(c->base + (uint64_t)u * UNIT + c->tag) = c->tag;
+    return NULL;
+}
+
+static void test_state_decommit_race(uint64_t base) {
+    // Reproduces ko-sw2b's 0x2505210000 crash: plat_mem_state (called by thaw_locked) racing with ps5_mem_decommit in
+    // plat_mem_reclaim_zeros. Without unit_lock in page_state(), plat_mem_state observes backing.reserved == false and
+    // returns PLAT_MEM_FREE, causing thaw_locked to skip thawing the unit while clearing frz[r].
+    assert(plat_mem_commit(base, 4 * UNIT));
+    assert(plat_mem_protect(base, 4 * UNIT, PLAT_PROT_READ));
+    pack_lo = base, pack_hi = base + 4 * UNIT;
+    plat_mem_frozen_hook(pack_frozen);
+    StateRaceCtx ctx = {.base = base, .n = 4 * UNIT, .bad_state = PLAT_PROT_READ};
+    pthread_t th;
+    assert(!pthread_create(&th, NULL, state_race_reader, &ctx));
+    for (int iter = 0; iter < 150 && __atomic_load_n(&ctx.bad_state, __ATOMIC_ACQUIRE) == PLAT_PROT_READ; iter++) {
+        assert(plat_mem_back(base, 4 * UNIT));
+        uint64_t scanned = 0;
+        assert(plat_mem_reclaim_zeros(4 * UNIT, &scanned, 0) == 4 * UNIT);
+    }
+    __atomic_store_n(&ctx.stop, 1, __ATOMIC_RELEASE);
+    assert(!pthread_join(th, NULL));
+    assert(ctx.bad_state == PLAT_PROT_READ);
+    pack_lo = pack_hi = 0;
+    assert(plat_mem_decommit(base, 4 * UNIT));
+}
+
+static void test_commit_run_concurrent(uint64_t base) {
+    assert(!plat_mem_commit_run_mode(1));
+    assert(plat_mem_commit(base, 6 * UNIT));
+    // Touch units 0 and 1 first so unit 2 triggers the fault-handler commit run while two threads race on units 2..5.
+    *(volatile uint8_t *)(uintptr_t)(base) = 0x11;
+    *(volatile uint8_t *)(uintptr_t)(base + UNIT) = 0x22;
+    volatile int go = 0;
+    RunFaultCtx a = {.base = base + 2 * UNIT, .units = 4, .tag = 1, .go = &go};
+    RunFaultCtx b = {.base = base + 2 * UNIT, .units = 4, .tag = 2, .go = &go};
+    pthread_t t1, t2;
+    assert(!pthread_create(&t1, NULL, run_fault_writer, &a));
+    assert(!pthread_create(&t2, NULL, run_fault_writer, &b));
+    __atomic_store_n(&go, 1, __ATOMIC_RELEASE);
+    assert(!pthread_join(t1, NULL) && !pthread_join(t2, NULL));
+    for (int u = 2; u < 6; u++) {
+        assert(*(volatile uint8_t *)(uintptr_t)(base + (uint64_t)u * UNIT + 1) == 1);
+        assert(*(volatile uint8_t *)(uintptr_t)(base + (uint64_t)u * UNIT + 2) == 2);
+    }
+    // Partial decommit of one unit out of the multi-unit commit run, then recommit and rewrite.
+    assert(plat_mem_decommit(base + 3 * UNIT, UNIT));
+    assert(plat_mem_commit(base + 3 * UNIT, UNIT));
+    *(volatile uint8_t *)(uintptr_t)(base + 3 * UNIT) = 0x77;
+    assert(*(volatile uint8_t *)(uintptr_t)(base + 3 * UNIT) == 0x77);
+    assert(*(volatile uint8_t *)(uintptr_t)(base + 4 * UNIT + 1) == 1);
+    assert(plat_mem_decommit(base, 6 * UNIT));
+    assert(!plat_mem_commit_run_mode(0));
+}
+
+
+// MKW_GUEST_SLAB: top-down aligned physical slabs (4-unit / 256 KiB in the 16-unit model), best-fit partial reuse,
+// COMMIT_RUN inside slabs, whole-slab return to direct memory, and fallback when no aligned slab fits.
+static void test_guest_slab(uint64_t base) {
+    assert(allocations == 0);
+    assert(!plat_mem_commit_run_mode(0));
+    assert(!plat_mem_guest_slab_mode(1));
+
+    // 1. Fault 5 units sequentially: slab allocator allocates 2 top-down 4-unit slabs (physical slots [12..15] and
+    //    [8..11]), leaving low physical units [0..7] completely untouched for GPU/VMA.
+    assert(plat_mem_commit(base, 12 * UNIT));
+    for (int i = 0; i < 5; i++) {
+        volatile uint8_t *p = (volatile uint8_t *)(uintptr_t)(base + (uint64_t)i * UNIT);
+        p[0] = (uint8_t)(0x40 + i);
+        p[UNIT - 1] = (uint8_t)(0x80 + i);
+    }
+    for (int u = 0; u < 8; u++) assert(!units[u]);
+    uint64_t st[5];
+    ps5_mem_guest_slab_stats(st);
+    assert(st[0] == 2 && st[1] == 3 && st[4] == 0);   // 2 active slabs, 3 free units in slab #2, 0 fallbacks
+
+    // 2. Best-fit packing: decommit unit 0 (slab #1 now has 1 free while slab #2 has 3 free). Next single commit must
+    //    refill slab #1 (1 free -> 0 free), leaving slab #2 at 3 free so decommitting unit 4 empties slab #2 completely!
+    assert(plat_mem_decommit(base + 0 * UNIT, UNIT));
+    ps5_mem_guest_slab_stats(st);
+    assert(st[0] == 2 && st[1] == 4);
+    *(volatile uint8_t *)(uintptr_t)(base + 5 * UNIT) = 0xaa;
+    ps5_mem_guest_slab_stats(st);
+    assert(st[0] == 2 && st[1] == 3);
+    assert(plat_mem_decommit(base + 4 * UNIT, UNIT));
+    plat_mem_guest_slab_trim();
+    ps5_mem_guest_slab_stats(st);
+    assert(st[0] == 1 && st[1] == 0 && st[3] >= 1);
+    assert(allocations == 4);   // only slab #1 (4 units) held in direct memory
+
+    // 3. COMMIT_RUN inside slabs: batched 4-unit commit lands in slab #2 ([8..11]), low [0..7] stay untouched!
+    assert(!plat_mem_commit_run_mode(1));
+    assert(plat_mem_back_hold(base + 6 * UNIT, 4 * UNIT));
+    for (int u = 0; u < 8; u++) assert(!units[u]);
+    for (int i = 6; i < 10; i++) {
+        volatile uint8_t *p = (volatile uint8_t *)(uintptr_t)(base + (uint64_t)i * UNIT);
+        assert(p[0] == 0);
+        p[0] = (uint8_t)(0xc0 + i);
+        assert(p[0] == (uint8_t)(0xc0 + i));
+    }
+    assert(plat_mem_decommit(base, 12 * UNIT));
+    plat_mem_guest_slab_trim();
+    ps5_mem_guest_slab_stats(st);
+    assert(st[0] == 0 && st[1] == 0 && allocations == 0);
+
+    // 4. Fallback when every 4-unit slab has 1 unit occupied by a foreign (VMA/GPU) allocation: guest commits still
+    //    succeed via 64 KiB fallback and release cleanly without corrupting the slab table.
+    assert(!plat_mem_commit_run_mode(0));
+    int64_t foreign_phys[4];
+    for (int s = 0; s < 4; s++) {
+        assert(!sceKernelAllocateDirectMemory(s * 4 * UNIT, (s + 1) * 4 * UNIT, UNIT, UNIT,
+                                              PS5_KERNEL_DIRECT_TYPE_CPU, &foreign_phys[s]));
+    }
+    assert(plat_mem_commit(base, 3 * UNIT));
+    uint64_t fb_before = st[4];
+    for (int i = 0; i < 3; i++) {
+        volatile uint8_t *p = (volatile uint8_t *)(uintptr_t)(base + (uint64_t)i * UNIT);
+        p[0] = (uint8_t)(0x11 + i);
+        assert(p[0] == (uint8_t)(0x11 + i));
+    }
+    ps5_mem_guest_slab_stats(st);
+    assert(st[4] == fb_before + 3 && st[0] == 0);
+    assert(plat_mem_decommit(base, 3 * UNIT));
+    for (int s = 0; s < 4; s++) assert(!sceKernelReleaseDirectMemory(foreign_phys[s], UNIT));
+
+    // 5. Zero-pool map failure under GUEST_SLAB=1: zp_zero_batch must return failed units through slab_free_unit so
+    //    the slab table stays consistent and the slab drains completely (no leaked slab bit or physical double-use).
+    //    (ZP_TOP_AVAIL=UINT64_MAX in this test disables allocate-ahead, so commit+decommit 4 units to feed zp_dirty.)
+    assert(!ps5_mem_zero_pool(1));
+    assert(plat_mem_commit(base, 4 * UNIT));
+    for (int i = 0; i < 4; i++) ((volatile uint8_t *)(uintptr_t)(base + (uint64_t)i * UNIT))[0] = (uint8_t)(0x50 + i);
+    __atomic_store_n(&fail_zp_maps, 4, __ATOMIC_RELEASE);
+    assert(plat_mem_decommit(base, 4 * UNIT));
+    for (int tries = 0; tries < 250 && __atomic_load_n(&fail_zp_maps, __ATOMIC_ACQUIRE) > 0; tries++)
+        plat_sleep_ns(2000000);
+    assert(__atomic_load_n(&fail_zp_maps, __ATOMIC_ACQUIRE) == 0);
+    assert(!ps5_mem_zero_pool(0));
+    for (int tries = 0; tries < 250; tries++) {
+        plat_mem_guest_slab_trim();
+        ps5_mem_guest_slab_stats(st);
+        if (ps5_mem_zero_pool_bytes() == 0 && st[0] == 0 && st[1] == 0 && allocations == 0) break;
+        plat_sleep_ns(2000000);
+    }
+    assert(ps5_mem_zero_pool_bytes() == 0 && st[0] == 0 && st[1] == 0 && allocations == 0);
+    assert(!plat_mem_guest_slab_mode(0));
+    assert(allocations == 0);
+    puts("guest slab: top-down slabs keep low direct memory free, best-fit packing returns emptied slabs, commit_run and fragmented fallback release cleanly");
 }
 
 static void test_memory(void) {
@@ -744,6 +964,131 @@ static void test_memory(void) {
     test_pack(RT_ALIAS_BASE + 8 * UNIT);
     test_unpack_par(RT_ALIAS_BASE + 64 * UNIT);
     test_pack_overwrite(RT_ALIAS_BASE + 96 * UNIT);
+    // Batched fresh-unit commit (ps5_mem_commit_run): 6 units backed in one alloc+map call, all zero, single-unit
+    // decommit still releases cleanly afterwards; then sequential write faults batch after 2 committed predecessors.
+    // MKW_COMMIT_RUN switches it on (default off).
+    {
+        assert(!plat_mem_commit_run_mode(1));
+        uint64_t base = RT_ALIAS_BASE + 104 * UNIT;
+        assert(plat_mem_commit(base, 6 * UNIT));
+        unsigned before = __atomic_load_n(&alloc_calls, __ATOMIC_RELAXED);
+        assert(plat_mem_back_hold(base, 6 * UNIT));
+        assert(__atomic_load_n(&alloc_calls, __ATOMIC_RELAXED) == before + 1);
+        for (size_t i = 0; i < 6 * UNIT; i += 4096) assert(*(volatile uint64_t *)(uintptr_t)(base + i) == 0);
+        // Individual unit decommit from a multi-unit allocation still works.
+        assert(plat_mem_decommit(base + UNIT, UNIT));
+        assert(plat_mem_decommit(base, 6 * UNIT));
+        // Sequential write walk: units 0 and 1 back individually, unit 2 triggers batched commit of units 2..5.
+        assert(plat_mem_commit(base, 6 * UNIT));
+        before = __atomic_load_n(&alloc_calls, __ATOMIC_RELAXED);
+        for (int u = 0; u < 6; u++) *(volatile uint8_t *)(uintptr_t)(base + (uint64_t)u * UNIT) = (uint8_t)(u + 1);
+        assert(__atomic_load_n(&alloc_calls, __ATOMIC_RELAXED) == before + 3);   // u0, u1, then [u2..u5] in 1 call
+        for (int u = 0; u < 6; u++) assert(*(volatile uint8_t *)(uintptr_t)(base + (uint64_t)u * UNIT) == (uint8_t)(u + 1));
+        assert(plat_mem_decommit(base, 6 * UNIT));
+    }
+    // pk_bounces reset on decommit + backoff=0 (texfree_pack) repacking a bounced unit.
+    {
+        uint64_t base = RT_ALIAS_BASE + 112 * UNIT;
+        static uint8_t want[UNIT];
+        fill_text(want, 19);
+        assert(plat_mem_commit(base, UNIT) && plat_mem_back(base, UNIT));
+        memcpy((void *)(uintptr_t)base, want, UNIT);
+        assert(plat_mem_protect(base, UNIT, PLAT_PROT_READ));
+        pack_lo = base, pack_hi = base + UNIT;
+        pack_since = ((uint32_t)plat_now_ms() - 10000) | 1;
+        plat_mem_frozen_hook(pack_frozen);
+        plat_mem_frozen_ms_hook(pack_frozen_ms);
+        PlatPackParams pp = {.target_bytes = 4 * UNIT, .store_cap = 64ull << 20, .cold_ms = 5000, .backoff = 2};
+        assert(plat_mem_pack_range(base, base + UNIT, &pp) > 0);
+        // Read unpacks it and sets pk_bounces = 1; backoff=2 now skips it.
+        assert(!memcmp((void *)(uintptr_t)base, want, UNIT));
+        assert(plat_mem_pack_range(base, base + UNIT, &pp) == 0);
+        // backoff=0 (texfree_pack path) still packs it once cold (wait 2 ms past pk_unpack_ms's | 1 odd rounding).
+        plat_sleep_ns(2000000);
+        pp.backoff = 0, pp.cold_ms = 0;
+        assert(plat_mem_pack_range(base, base + UNIT, &pp) > 0);
+        assert(!memcmp((void *)(uintptr_t)base, want, UNIT));
+        // Decommit clears pk_bounces so fresh data at the same VA packs under backoff=2 again.
+        assert(plat_mem_decommit(base, UNIT));
+        assert(plat_mem_commit(base, UNIT) && plat_mem_back(base, UNIT));
+        memcpy((void *)(uintptr_t)base, want, UNIT);
+        assert(plat_mem_protect(base, UNIT, PLAT_PROT_READ));
+        pp.backoff = 2, pp.cold_ms = 5000;
+        assert(plat_mem_pack_range(base, base + UNIT, &pp) > 0);
+        pack_lo = pack_hi = 0;
+        assert(plat_mem_decommit(base, UNIT));
+        plat_mem_pack_collect();
+    }
+    // PlatPackParams.discard (MKW_PACK_TEXFREE_DISCARD): releases incompressible units without ZSTD or store slabs,
+    // drops pre-existing PackBlobs, and refuses young or unfrozen units.
+    {
+        uint64_t base = RT_ALIAS_BASE + 114 * UNIT;
+        static uint8_t rand_buf[UNIT], comp_buf[UNIT];
+        uint32_t rng = 0x12345678u;
+        for (size_t i = 0; i < UNIT; i++) {
+            rng ^= rng << 13, rng ^= rng >> 17, rng ^= rng << 5;
+            rand_buf[i] = (uint8_t)rng;
+        }
+        fill_text(comp_buf, 23);
+        assert(plat_mem_commit(base, 2 * UNIT) && plat_mem_back(base, 2 * UNIT));
+        memcpy((void *)(uintptr_t)base, rand_buf, UNIT);
+        memcpy((void *)(uintptr_t)(base + UNIT), comp_buf, UNIT);
+        assert(plat_mem_protect(base, 2 * UNIT, PLAT_PROT_READ));
+        pack_lo = base, pack_hi = base + 2 * UNIT;
+        pack_since = ((uint32_t)plat_now_ms() - 10000) | 1;
+        plat_mem_frozen_hook(pack_frozen);
+        plat_mem_frozen_ms_hook(pack_frozen_ms);
+        // Normal ZSTD pack skips unit 0 (incompressible SK_RATIO) and packs unit 1 into store.
+        PlatPackParams pp = {.target_bytes = 4 * UNIT, .store_cap = 64ull << 20, .cold_ms = 2000, .backoff = 0};
+        uint64_t f0 = plat_mem_pack_range(base, base + UNIT, &pp);
+        assert(f0 == 0);   // rejected by SK_RATIO
+        assert(plat_mem_pack_range(base + UNIT, base + 2 * UNIT, &pp) > 0);
+        // Young discard refuses both units.
+        PlatPackParams dp = {.target_bytes = 4 * UNIT, .store_cap = 0, .cold_ms = 60000, .discard = 1};
+        assert(plat_mem_pack_range(base, base + 2 * UNIT, &dp) == 0);
+        // Cold discard releases incompressible unit 0 (full UNIT, bypassing SK_RATIO and store_cap=0) AND drops unit 1's PackBlob.
+        dp.cold_ms = 2000;
+        assert(plat_mem_pack_range(base, base + UNIT, &dp) == UNIT);
+        assert(plat_mem_pack_range(base + UNIT, base + 2 * UNIT, &dp) > 0);
+        plat_mem_pack_collect();
+        // Reading both discarded units commits fresh zeros (not old rand_buf / comp_buf).
+        for (size_t i = 0; i < UNIT; i++) {
+            assert(((const uint8_t *)(uintptr_t)base)[i] == 0);
+            assert(((const uint8_t *)(uintptr_t)(base + UNIT))[i] == 0);
+        }
+        // Unfrozen unit is never discarded.
+        assert(plat_mem_protect(base, UNIT, PLAT_PROT_RW));
+        memcpy((void *)(uintptr_t)base, rand_buf, UNIT);
+        assert(plat_mem_protect(base, UNIT, PLAT_PROT_READ));
+        pack_lo = pack_hi = 0;
+        assert(plat_mem_pack_range(base, base + UNIT, &dp) == 0);
+        assert(!memcmp((void *)(uintptr_t)base, rand_buf, UNIT));
+        assert(plat_mem_decommit(base, 2 * UNIT));
+        plat_mem_pack_collect();
+    }
+    // MKW_DMEM_ZONE: top-down packing in 2-unit steps leaves the low physical range contiguous and reuses high holes.
+    {
+        assert(!plat_mem_commit_run_mode(0));
+        assert(!ps5_mem_dmem_zone(1));
+        uint64_t base = RT_ALIAS_BASE + 120 * UNIT;
+        assert(plat_mem_commit(base, 7 * UNIT));
+        for (int u = 0; u < 6; u++) assert(plat_mem_back(base + (uint64_t)u * UNIT, UNIT));
+        // Units 0..9 (bottom 10) must stay completely free; top 6 (10..15) are occupied.
+        int64_t free_phys = -1;
+        size_t free_avail = 0;
+        assert(!sceKernelAvailableDirectMemorySize(0, sceKernelGetDirectMemorySize(), UNIT, &free_phys, &free_avail));
+        assert(free_phys == 0 && free_avail == 10 * UNIT);
+        // Free the first unit (which landed in the top 2-unit band) and allocate a 7th: must reuse the high hole.
+        assert(plat_mem_decommit(base, UNIT));
+        assert(plat_mem_back(base + 6 * UNIT, UNIT));
+        assert(!sceKernelAvailableDirectMemorySize(0, sceKernelGetDirectMemorySize(), UNIT, &free_phys, &free_avail));
+        assert(free_phys == 0 && free_avail == 10 * UNIT);
+        assert(plat_mem_decommit(base + UNIT, 6 * UNIT));
+        assert(!ps5_mem_dmem_zone(0));
+    }
+    test_state_decommit_race(RT_ALIAS_BASE + 128 * UNIT);
+    test_commit_run_concurrent(RT_ALIAS_BASE + 136 * UNIT);
+    test_guest_slab(RT_ALIAS_BASE + 144 * UNIT);
     test_pack_watch(RT_ALIAS_BASE + 24 * UNIT);
     test_cold_census(RT_ALIAS_BASE + 32 * UNIT);
     test_prot_watch_subpage(RT_ALIAS_BASE + 48 * UNIT);

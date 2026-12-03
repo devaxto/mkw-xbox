@@ -176,9 +176,22 @@ extern uint64_t nvn_agl_tex_pool_base, nvn_agl_tex_pool_size;
 #define TEXHEAP_SENTINEL 0xad000d1eu
 #define TEXHEAP_MAX_BLOCKS 1000000
 
-// The free blocks of the texture heap as [lo, hi) pairs, at most max (vk_mem_upload.c pack_step: MKW_PACK_TEXFREE);
-// -1 when the heap is not known or not found. Read only and racy as the census is: a block may be allocated by the
-// time the caller uses it, which packing (lossless) tolerates.
+int texheap_bounds(uint64_t *out_base, uint64_t *out_size) {
+    uint64_t base = __atomic_load_n(&nvn_agl_tex_pool_base, __ATOMIC_ACQUIRE), size = nvn_agl_tex_pool_size;
+    if (!base || rt_version()->number != 180) return 0;
+    if (!main_base) main_base = rt_main_addr(1) - 1;
+    uint64_t h = (base + size + 7) & ~7ull, vt = 0, mbase = 0, msize = 0;
+    if (!rd(h, &vt) || (vt != rt_main_addr(TEXHEAP_VT_180) && vt != rt_main_addr(TEXHEAP_BASE_VT_180)) ||
+        !rd(h + 0x1c18, &mbase) || !rd(h + 0x1c20, &msize) || !mbase || !msize)
+        return 0;
+    *out_base = mbase, *out_size = msize;
+    return 1;
+}
+
+// The free blocks of the texture heap as [lo, hi) pairs in ascending address order, at most max (vk_mem_upload.c
+// texfree_pack: MKW_PACK_TEXFREE). Returns -1 when the heap is not ready, mutated mid-walk, or overflowed max so
+// discard callers never act on a partial or torn snapshot. Each free descriptor is double-read across an acquire
+// fence to reject mid-mutation torn reads; block descriptors live in control object h outside [mbase, mbase+msize).
 int texheap_free_ranges(uint64_t (*out)[2], int max) {
     uint64_t base = __atomic_load_n(&nvn_agl_tex_pool_base, __ATOMIC_ACQUIRE), size = nvn_agl_tex_pool_size;
     if (!base || rt_version()->number != 180) return -1;
@@ -189,17 +202,26 @@ int texheap_free_ranges(uint64_t (*out)[2], int max) {
         return -1;
     int n = 0;
     uint64_t lo = mbase, hi = mbase + msize, last_end = mbase;
-    for (uint64_t blocks = 0; d != tail && n < max; blocks++) {
+    for (uint64_t blocks = 0; d != tail; blocks++) {
         uint64_t w0, addr, bsize;
-        if (blocks > TEXHEAP_MAX_BLOCKS || !rd(d, &w0) || !rd(d + 0x18, &addr) || !rd(d + 0x20, &bsize)) break;
+        if (blocks > TEXHEAP_MAX_BLOCKS || !rd(d, &w0) || !rd(d + 0x18, &addr) || !rd(d + 0x20, &bsize)) return -1;
         uint32_t magic = (uint32_t)w0;
         int32_t next = (int32_t)(w0 >> 32);
         if (magic == TEXHEAP_FREE_MAGIC) {
-            if (addr < lo || addr > hi || bsize > hi - addr || addr < last_end) break;
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            uint64_t w0_2, addr_2, bsize_2;
+            if (!rd(d, &w0_2) || !rd(d + 0x18, &addr_2) || !rd(d + 0x20, &bsize_2) ||
+                w0_2 != w0 || addr_2 != addr || bsize_2 != bsize)
+                return -1;
+            if (addr < lo || addr > hi || !bsize || bsize > hi - addr || addr < last_end) return -1;
+            if (n >= max) return -1;
             out[n][0] = addr, out[n][1] = addr + bsize, n++;
         }
-        if (magic != TEXHEAP_SENTINEL) last_end = addr + bsize;
-        if (!next) break;
+        if (magic != TEXHEAP_SENTINEL) {
+            if (addr < lo || addr > hi || bsize > hi - addr || addr < last_end) return -1;
+            last_end = addr + bsize;
+        }
+        if (!next) return -1;
         d += (uint64_t)((int64_t)next * 8);
     }
     return n;

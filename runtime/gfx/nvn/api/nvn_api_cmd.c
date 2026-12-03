@@ -189,7 +189,13 @@ _Static_assert(sizeof(copy_prefix) % 8 == 0, "records stay 8-byte aligned");
 typedef struct { uintptr_t lo, hi; uint8_t *copy; uint32_t token; } cmd_copy;   // token: its mark is in control memory
 typedef struct { cmd_copy *v; uint32_t n, cap; } copy_bucket;
 static PlatMutex copy_lock = PLAT_MUTEX_INIT;    // guards the two maps, the counters and every prefix
-static nvn_hmap copy_pages = {.klen = 8};   // page -> copy_bucket
+static nvn_hmap copy_pages = {.klen = 8};
+// Copies recorded without control memory, by their command memory position instead (released when the game adds that
+// command memory again; their own index, so another buffer sharing that memory keeps its handles). 1.8.0 records a
+// command buffer each frame with no control memory, whose copies had no key and stayed live forever: 1-2 MiB a frame at
+// 3940x2216 on Windows (upstream adriadam10/mkw-recomp 57151073, MIT, #961 #967 #467). The copy marks below cannot
+// release them either (no control memory to write a mark into).
+static nvn_hmap cmd_pages = {.klen = 8};   // page -> copy_bucket
 static nvn_hmap copy_live = {.klen = 8};    // handle -> copy_prefix of a live copy
 static uint64_t ncopies, copy_bytes, copies_made, nsubmits;
 // Asynchronous replay: copies released by the game, and per-submission clones, that a queued submission still reads.
@@ -271,17 +277,21 @@ static uint8_t *flatten_recording(const uint8_t *p, size_t n) {
     return out + sizeof(copy_prefix);
 }
 
-static void copy_add(uintptr_t lo, uintptr_t hi, uint8_t *copy, int token) {
+// MKW_TRACE=perf (nvn_cmd_census): copies with neither control nor command memory to key them, never released
+static uint64_t n_noctl, noctl_bytes;
+
+static void copy_add(nvn_hmap *pages, uintptr_t lo, uintptr_t hi, uint8_t *copy, int token) {
     copy_prefix *pf = (copy_prefix *)copy - 1;
     uint64_t handle = (uintptr_t)copy;
     uintptr_t page = lo >> COPY_PAGE_SHIFT;
     plat_mutex_lock(&copy_lock);
+    if (hi <= lo) n_noctl++, noctl_bytes += pf->bytes;
     pf->made_at = nsubmits;
-    copy_bucket *b = nvn_hm_get(&copy_pages, &page);
+    copy_bucket *b = nvn_hm_get(pages, &page);
     if (!b) {
         b = calloc(1, sizeof *b);
         if (!b) rt_fatal("nvn: command copy index");
-        nvn_hm_put(&copy_pages, &page, b);
+        nvn_hm_put(pages, &page, b);
     }
     if (b->n == b->cap) {
         b->cap = b->cap ? b->cap * 2 : 8;
@@ -298,14 +308,28 @@ static void copy_add(uintptr_t lo, uintptr_t hi, uint8_t *copy, int token) {
     plat_mutex_unlock(&copy_lock);
 }
 
-// Adding control memory again retires every recording copy made in it (the driver's handle lived there).
-static void release_copies(uintptr_t lo, uintptr_t hi) {
+// MKW_TRACE=perf (perf.c, every 1800 presents): what the recordings hold in the C heap, live copies and those made with
+// no memory to release them by (upstream 57151073's census, its Windows private-memory part left out)
+size_t nvn_cmd_census(char *out, size_t cap) {
+    plat_mutex_lock(&copy_lock);
+    uint64_t n = ncopies, b = copy_bytes, made = copies_made, nn = n_noctl, nb = noctl_bytes;
+    uint32_t nz = nzombies;
+    plat_mutex_unlock(&copy_lock);
+    int k = snprintf(out, cap, "recording copies %llu live %.1f MiB (%llu made), released and still read %u, made with no "
+                     "memory to release them by %llu %.1f MiB", (unsigned long long)n, b / 1048576.0,
+                     (unsigned long long)made, nz, (unsigned long long)nn, nb / 1048576.0);
+    return k > 0 ? (size_t)k : 0;
+}
+
+// Adding control memory again retires every recording copy made in it (the driver's handle lived there); adding command
+// memory again, the copies of cmd_pages recorded in it.
+static void release_copies(nvn_hmap *pages, uintptr_t lo, uintptr_t hi) {
     if (hi <= lo) return;
     uint64_t replayed = gfx_replayed_submits();
     plat_mutex_lock(&copy_lock);
     if (nzombies) zombie_sweep(replayed);
     for (uintptr_t pg = lo >> COPY_PAGE_SHIFT; pg <= (hi - 1) >> COPY_PAGE_SHIFT; pg++) {
-        copy_bucket *b = nvn_hm_get(&copy_pages, &pg);
+        copy_bucket *b = nvn_hm_get(pages, &pg);
         if (!b) continue;
         for (uint32_t i = 0; i < b->n;) {
             cmd_copy *k = &b->v[i];
@@ -321,7 +345,7 @@ static void release_copies(uintptr_t lo, uintptr_t hi) {
             b->v[i] = b->v[--b->n];
         }
         if (!b->n) {
-            nvn_hm_del(&copy_pages, &pg);
+            nvn_hm_del(pages, &pg);
             free(b->v);
             free(b);
         }
@@ -655,8 +679,9 @@ NVN_API(nvnCommandBufferSetControlMemoryCallbackEnabled) { cb_set_disabled(cmd_o
 NVN_API(nvnCommandBufferAddCommandMemory) {
     cmd_t *o = cmd_of(c);
     const pool_t *p = arg_p(c, 1);
-    o->cmd_base = (uintptr_t)(p ? p->mem : NULL) + (uintptr_t)arg_x(c, 2);
+    o->cmd_base = p && p->mem ? (uintptr_t)p->mem + (uintptr_t)arg_x(c, 2) : 0;   // 0: no address to key copies by
     o->game_size = arg_x(c, 3);
+    if (o->cmd_base) release_copies(&cmd_pages, o->cmd_base, o->cmd_base + o->game_size);
     o->cmd_used = 0;
     o->hw_used = 0;
 }
@@ -666,7 +691,7 @@ NVN_API(nvnCommandBufferAddControlMemory) {
     cmd_t *o = cmd_of(c);
     void *m = arg_p(c, 1);
     size_t n = arg_x(c, 2);
-    release_copies((uintptr_t)m, (uintptr_t)m + n);
+    release_copies(&copy_pages, (uintptr_t)m, (uintptr_t)m + n);
     o->ctl = m;
     o->ctl_size = n;
     o->ctl_used = 0;
@@ -709,7 +734,11 @@ NVN_API(nvnCommandBufferEndRecording) {
     int token = o->ctl && o->ctl_used + CTL_PER_RECORDING <= o->ctl_size && copy_marks_on();   // inside the game's memory only
     o->ctl_used += CTL_PER_RECORDING;
     if (token) copy_mark_write(lo, copy), copies_marked++;
-    copy_add(lo, hi, copy, token);
+    nvn_hmap *pages = &copy_pages;
+    if (!o->ctl && o->cmd_base) {   // no control memory: keyed where the recording began in the command memory
+        lo = o->cmd_base + (o->hw_start < o->game_size ? o->hw_start : 0), hi = lo + 1, pages = &cmd_pages;
+    }
+    copy_add(pages, lo, hi, copy, token);
     ret_x(c, (uintptr_t)copy);
 }
 // NVNboolean nvnCommandBufferIsRecording(const NVNcommandBuffer *cmd)

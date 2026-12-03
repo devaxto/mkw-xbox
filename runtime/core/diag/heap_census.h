@@ -5,4 +5,5 @@
 
 void heap_census_start(void);
 // The texture heap's free blocks as [lo, hi) pairs, at most max; -1 when it is not known (vk_mem_upload.c pack_step)
-int texheap_free_ranges(uint64_t (*out)[2], int max);   // bench_mem.c at the window's start: starts the thread when the switch is on
+int texheap_free_ranges(uint64_t (*out)[2], int max);   // complete walk of agl::TextureDataMgr free blocks, or -1 if unready/mutated
+int texheap_bounds(uint64_t *base, uint64_t *size);     // managed storage [base, base+size) of agl::TextureDataMgr (1 valid, 0 not)

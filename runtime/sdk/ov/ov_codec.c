@@ -98,7 +98,15 @@ typedef struct {
     int64_t pts;
     uint8_t eos;
     uint8_t *nv12;                // w * h luma, then w * h / 2 interleaved CbCr
+    uint64_t nv12_tok;
 } Frame;
+typedef struct VpxFb {
+    uint8_t *data;
+    size_t size;
+    uint64_t tok;
+    int in_use;
+    struct VpxFb *next;
+} VpxFb;
 
 typedef struct { uint8_t *data; uint64_t size; int64_t pts; int eos; } Packet;   // a copy: the player reuses its buffer
 
@@ -106,6 +114,7 @@ typedef struct Dec {
     uint32_t id;
     vpx_codec_ctx_t vpx;
     int live;
+    VpxFb *fbs;                   // direct-memory VP9 reference frame buffers (vpx_fb_get/release); freed in ov_vp9_fini
     uint64_t ready_ev;            // guest SystemEventType: submission ready
     uint64_t decoded, acquired;   // frames decoded so far; slots handed out so far
     uint64_t slot_ord[MAX_SLOTS]; // ordinal of the frame each slot holds (0: not acquired)
@@ -161,12 +170,93 @@ static void wake(void) {
     }
 }
 
+// The pictures' buffers are kept for the next pictures of their size instead of freed (nv12_take, nv12_give): a
+// movie made and freed a 5.5 MB buffer (2560x1440) for every frame, at 30-60 a second, each a mapping of the title
+// heap's large-block path, and on the PS5 a Knockout Tour ended at a rally's intro movie on that malloc ("codec: out
+// of memory", ko-memh, 01/12/2026) with the console's direct memory in pieces. NV12_KEEP buffers at most, any size;
+// on the PS5 NV12_KEEP_IDLE (2, ~11 MiB) stay warm across movies so a rally's intro movie does not need a fresh 5.5 MB
+// block on its first frame (ko-memh died on decoder 4's first frame). A malloc that fails relieves GPU memory and
+// trims the C heap once, then waits up to NV12_WAIT_MS for one of its size the player gives back before the fatal.
+extern void vk_mem_relieve(uint64_t bytes, const char *what);
+#define NV12_KEEP 8
+#ifdef MKW_PS5_NATIVE
+#define NV12_KEEP_IDLE 2
+#else
+#define NV12_KEEP_IDLE 0
+#endif
+#define NV12_WAIT_MS 200
+static PlatMutex nv12_lock = PLAT_MUTEX_INIT;
+static struct { uint8_t *p; size_t n; uint64_t tok; } nv12_free[NV12_KEEP];
+static int nv12_nfree;
+
+static size_t nv12_size(uint32_t w, uint32_t h) { return (size_t)w * h + (size_t)((w + 1) / 2) * 2 * ((h + 1) / 2); }
+
+static void nv12_free_raw(uint8_t *p, size_t n, uint64_t tok) {
+    if (!p) return;
+    if (n >= (1u << 20)) plat_mem_free_host(p, n, tok);
+    else free(p);
+}
+
+static uint8_t *nv12_alloc_raw(size_t n, uint64_t *tok) {
+    *tok = 0;
+    if (n >= (1u << 20)) return plat_mem_alloc_host(n, tok);
+    return malloc(n);
+}
+
+static uint8_t *nv12_pop(size_t n, uint64_t *tok) {
+    uint8_t *p = NULL;
+    plat_mutex_lock(&nv12_lock);
+    for (int i = 0; i < nv12_nfree; i++)
+        if (nv12_free[i].n == n) {
+            p = nv12_free[i].p, *tok = nv12_free[i].tok, nv12_free[i] = nv12_free[--nv12_nfree];
+            break;
+        }
+    plat_mutex_unlock(&nv12_lock);
+    return p;
+}
+
+static uint8_t *nv12_take(size_t n, uint64_t *tok) {
+    uint8_t *p = nv12_pop(n, tok);
+    if (!p) p = nv12_alloc_raw(n, tok);
+    if (!p) {
+        vk_mem_relieve((uint64_t)n * 2 + (8ull << 20), "a movie picture");
+        plat_heap_trim();
+        p = nv12_alloc_raw(n, tok);
+    }
+    for (uint64_t t0 = plat_now_ms(); !p && plat_now_ms() - t0 < NV12_WAIT_MS;) {
+        plat_sleep_ms(1);
+        p = nv12_pop(n, tok);
+    }
+    if (!p) rt_fatal("codec: out of memory (a %zu-byte picture)", n);
+    return p;
+}
+
+static void nv12_give(uint8_t *p, size_t n, uint64_t tok) {
+    if (!p) return;
+    plat_mutex_lock(&nv12_lock);
+    if (n > 1 && nv12_nfree < NV12_KEEP) {
+        nv12_free[nv12_nfree].p = p, nv12_free[nv12_nfree].n = n, nv12_free[nv12_nfree].tok = tok;
+        nv12_nfree++;
+        p = NULL;
+    }
+    plat_mutex_unlock(&nv12_lock);
+    nv12_free_raw(p, n, tok);
+}
+
+static void nv12_drain(void) {   // no decoder left: drop down to NV12_KEEP_IDLE
+    plat_mutex_lock(&nv12_lock);
+    while (nv12_nfree > NV12_KEEP_IDLE) {
+        nv12_nfree--;
+        nv12_free_raw(nv12_free[nv12_nfree].p, nv12_free[nv12_nfree].n, nv12_free[nv12_nfree].tok);
+    }
+    plat_mutex_unlock(&nv12_lock);
+}
+
 // A decoded picture as NV12 (w * h luma, then interleaved CbCr), made outside the lock: 5.5 MB a 2560x1440 frame, which
 // ReadDecoderOutputImageNv12 on the player's thread would otherwise wait for (MKW_HOST_TIME, live34).
-static uint8_t *nv12_of(const vpx_image_t *img) {
+static uint8_t *nv12_of(const vpx_image_t *img, uint64_t *tok) {
     uint32_t w = img->d_w, h = img->d_h, cw = (w + 1) / 2, ch = (h + 1) / 2;
-    uint8_t *out = malloc((size_t)w * h + (size_t)cw * 2 * ch);
-    if (!out) rt_fatal("codec: out of memory");
+    uint8_t *out = nv12_take(nv12_size(w, h), tok);
     for (uint32_t y = 0; y < h; y++) memcpy(out + (size_t)y * w, img->planes[0] + (size_t)y * img->stride[0], w);
     uint8_t *uv = out + (size_t)w * h;
     for (uint32_t y = 0; y < ch; y++) {
@@ -179,7 +269,7 @@ static uint8_t *nv12_of(const vpx_image_t *img) {
 
 // Appends a frame (lock held). nv12: a picture from nv12_of (taken over) or NULL with eos: the last picture again, or
 // none when there was no picture before the end of stream.
-static void push_frame(Dec *d, uint8_t *nv12, uint32_t w, uint32_t h, int64_t pts, int eos) {
+static void push_frame(Dec *d, uint8_t *nv12, uint64_t tok, uint32_t w, uint32_t h, int64_t pts, int eos) {
     if (d->nframes == d->cframes) {
         d->cframes = d->cframes ? 2 * d->cframes : 8;
         if (!(d->frames = realloc(d->frames, sizeof *d->frames * (size_t)d->cframes))) rt_fatal("codec: out of memory");
@@ -188,24 +278,86 @@ static void push_frame(Dec *d, uint8_t *nv12, uint32_t w, uint32_t h, int64_t pt
     for (int i = 0; i < d->nframes; i++)
         if (!last || d->frames[i].ord > last->ord) last = &d->frames[i];
     if (!nv12 && last && last->w) {   // end of stream: the last picture again, marked
-        size_t n = (size_t)last->w * last->h * 3 / 2;
-        if (!(nv12 = malloc(n))) rt_fatal("codec: out of memory");
+        size_t n = nv12_size(last->w, last->h);
+        nv12 = nv12_take(n, &tok);
         memcpy(nv12, last->nv12, n);
         w = last->w, h = last->h;
     } else if (!nv12) {
         if (!(nv12 = malloc(1))) rt_fatal("codec: out of memory");
-        w = h = 0;
+        tok = 0, w = h = 0;
     }
     Frame *f = &d->frames[d->nframes++];
     f->ord = ++d->decoded, f->pts = pts, f->eos = (uint8_t)eos;
-    f->w = (uint16_t)w, f->h = (uint16_t)h, f->nv12 = nv12;
+    f->w = (uint16_t)w, f->h = (uint16_t)h, f->nv12 = nv12, f->nv12_tok = tok;
     TRACE(T_FRAME, "decoder %u frame %llu %ux%u eos %d", d->id, (unsigned long long)f->ord, w, h, eos);
 }
 
+// External VP9 reference frame buffers allocated directly from direct memory (plat_mem_alloc_host): in ko-sw11
+// (02/12/2026), EdEmblem_SV01_00.webm (2560x1440) failed with VPX_CODEC_MEM_ERROR ("Failed to allocate frame buffer")
+// even with 509 MiB free (largest 48 MiB) because dlmalloc needed a 64 MiB mspace segment; direct-memory buffers need
+// only ~6-8 MiB contiguous and return 100% of their memory immediately in vpx_fb_drain (0 MiB c_heap growth).
+#ifdef MKW_PS5_NATIVE
+static int vpx_fb_get(void *priv, size_t min_size, vpx_codec_frame_buffer_t *fb) {
+    Dec *d = priv;
+    VpxFb *best = NULL;
+    for (VpxFb *b = d->fbs; b; b = b->next)
+        if (!b->in_use && b->size >= min_size && (!best || b->size < best->size)) best = b;
+    if (!best) {
+        uint64_t tok = 0;
+        uint8_t *mem = plat_mem_alloc_host(min_size, &tok);
+        if (!mem) {
+            vk_mem_relieve((uint64_t)min_size * 2 + (16ull << 20), "VP9 frame buffer");
+            mem = plat_mem_alloc_host(min_size, &tok);
+        }
+        if (!mem) return -1;
+        // Match libvpx's internal vpx_calloc: the C loop filter reads frame borders that are never written first.
+        memset(mem, 0, min_size);
+        best = calloc(1, sizeof *best);
+        if (!best) { plat_mem_free_host(mem, min_size, tok); return -1; }
+        best->data = mem, best->size = min_size, best->tok = tok;
+        best->next = d->fbs, d->fbs = best;
+    }
+    best->in_use = 1;
+    fb->data = best->data, fb->size = best->size, fb->priv = best;
+    return 0;
+}
+
+static int vpx_fb_release(void *priv, vpx_codec_frame_buffer_t *fb) {
+    (void)priv;
+    VpxFb *b = fb ? fb->priv : NULL;
+    if (b) b->in_use = 0;
+    return 0;
+}
+#endif
+
+static void vpx_fb_drain(Dec *d) {
+    for (VpxFb *b = d->fbs, *nx; b; b = nx) {
+        nx = b->next;
+        plat_mem_free_host(b->data, b->size, b->tok);
+        free(b);
+    }
+    d->fbs = NULL;
+}
+
 static int vpx_open(Dec *d) {
+#ifdef MKW_PS5_NATIVE
+    // On PS5, row-MT (VP9D_SET_ROW_MT) with >= 2 threads allocates row_mt_worker_data->dqcoeff[plane] via dlmalloc,
+    // which failed with VPX_CODEC_MEM_ERROR at EdEmblem_SV01_00.webm when largest free direct memory was < 64 MiB
+    // (ko-sw16). Single-threaded decode without row-MT allocates 0 bytes for dqcoeff and runs on the background thread.
+    vpx_codec_dec_cfg_t cfg = {.threads = 1};
+#else
     vpx_codec_dec_cfg_t cfg = {.threads = 4};
-    if (vpx_codec_dec_init(&d->vpx, vpx_codec_vp9_dx(), &cfg, 0) != VPX_CODEC_OK) return 0;
+#endif
+    if (vpx_codec_dec_init(&d->vpx, vpx_codec_vp9_dx(), &cfg, 0) != VPX_CODEC_OK) {
+        vk_mem_relieve(64ull << 20, "VP9 decoder init");
+        plat_heap_trim();
+        if (vpx_codec_dec_init(&d->vpx, vpx_codec_vp9_dx(), &cfg, 0) != VPX_CODEC_OK) return 0;
+    }
+#ifdef MKW_PS5_NATIVE
+    vpx_codec_set_frame_buffer_functions(&d->vpx, vpx_fb_get, vpx_fb_release, d);
+#else
     vpx_codec_control(&d->vpx, VP9D_SET_ROW_MT, 1);
+#endif
     d->live = 1;
     return 1;
 }
@@ -233,28 +385,55 @@ static void dec_main(void *arg) {
         d->busy = 1;
         plat_mutex_unlock(&lock);
         uint64_t t0 = kern_now_ns();
-        vpx_codec_err_t err = p.size ? vpx_codec_decode(&d->vpx, p.data, (unsigned)p.size, NULL, 0) : VPX_CODEC_OK;
+        vpx_codec_err_t err = VPX_CODEC_OK;
+        if (p.size) {
+            if (!d->live) vpx_open(d);
+            err = d->live ? vpx_codec_decode(&d->vpx, p.data, (unsigned)p.size, NULL, 0) : VPX_CODEC_MEM_ERROR;
+        }
+        // libvpx allocates working buffers on the first keyframe via malloc; under low direct memory that failed and
+        // left the ending movie stuck (ko-sw frame 39405, 01/12/2026). Relieve GPU memory, trim the C heap, and
+        // reopen cleanly before retrying once; if the retry still hits MEM_ERROR, destroy the half-initialized decoder
+        // so later packets never dereference NULL worker pointers (ko-sw16).
+        const char *err_str = NULL, *err_det = NULL;
+        if (err == VPX_CODEC_MEM_ERROR) {
+            vk_mem_relieve(128ull << 20, "VP9 decoder");
+            plat_heap_trim();
+            if (d->live) vpx_codec_destroy(&d->vpx), d->live = 0;
+            vpx_fb_drain(d);
+            if (vpx_open(d))
+                err = vpx_codec_decode(&d->vpx, p.data, (unsigned)p.size, NULL, 0);
+            if (err == VPX_CODEC_MEM_ERROR && d->live) {
+                err_str = vpx_codec_error(&d->vpx);
+                err_det = vpx_codec_error_detail(&d->vpx);
+                vpx_codec_destroy(&d->vpx), d->live = 0;
+                vpx_fb_drain(d);
+            }
+        }
         uint64_t took = kern_now_ns() - t0;
         uint8_t *pics[4];
+        uint64_t ptok[4];
         uint32_t pw[4], ph[4];
         int npics = 0;
-        if (p.size) {
+        if (p.size && d->live) {
             vpx_codec_iter_t it = NULL;
             const vpx_image_t *img;
             while ((img = vpx_codec_get_frame(&d->vpx, &it)) != NULL && npics < 4)
-                pics[npics] = nv12_of(img), pw[npics] = img->d_w, ph[npics] = img->d_h, npics++;
+                pics[npics] = nv12_of(img, &ptok[npics]), pw[npics] = img->d_w, ph[npics] = img->d_h, npics++;
         }
         plat_mutex_lock(&lock);
         if (p.size) {
             note_decode(took);
             if (err != VPX_CODEC_OK) {
                 static int warned;
-                if (warned++ < 8) rt_log("codec: VP9 decoder %u: %s (%s)", d->id, vpx_codec_error(&d->vpx),
-                                         vpx_codec_error_detail(&d->vpx) ? vpx_codec_error_detail(&d->vpx) : "");
+                if (warned++ < 8) {
+                    const char *es = err_str ? err_str : (d->live ? vpx_codec_error(&d->vpx) : "Memory allocation error");
+                    const char *ed = err_det ? err_det : (d->live ? vpx_codec_error_detail(&d->vpx) : NULL);
+                    rt_log("codec: VP9 decoder %u: %s (%s)", d->id, es, ed ? ed : "");
+                }
             }
-            for (int k = 0; k < npics; k++) push_frame(d, pics[k], pw[k], ph[k], p.pts, 0);
+            for (int k = 0; k < npics; k++) push_frame(d, pics[k], ptok[k], pw[k], ph[k], p.pts, 0);
         }
-        if (p.eos) push_frame(d, NULL, 0, 0, p.pts, 1), seqwatch_movie_end();
+        if (p.eos) push_frame(d, NULL, 0, 0, 0, p.pts, 1), seqwatch_movie_end();
         free(p.data);
         d->busy = 0;
         // a packet with no picture leaves room the player may be waiting for
@@ -367,6 +546,12 @@ static void ov_vp9_work(Cpu *c) {
 }
 static void vp9_init(Cpu *c, uint8_t *o, uint32_t w, uint32_t h) {
     fns();
+    // Large movie decoders (e.g. 2560x1440 EdEmblem_SV01_00.webm after Rally 1) allocate ~15-25 MiB of internal
+    // libvpx frame/row-MT buffers via malloc; relieve GPU memory ahead of open if contiguous direct memory is low.
+    if (w >= 1280 && plat_mem_dmem_avail() < (64ull << 20)) {
+        vk_mem_relieve(128ull << 20, "VP9 decoder init");
+        plat_heap_trim();
+    }
     Dec *d = calloc(1, sizeof *d);
     if (!d) rt_fatal("codec: out of memory");
     if (!vpx_open(d)) rt_fatal("codec: libvpx VP9 decoder init failed");
@@ -399,12 +584,18 @@ static void ov_vp9_fini(Cpu *c) {
     queue_drop(d);
     free(d->queue);
     if (d->live) vpx_codec_destroy(&d->vpx);
-    for (int i = 0; i < d->nframes; i++) free(d->frames[i].nv12);
+    vpx_fb_drain(d);
+    for (int i = 0; i < d->nframes; i++)
+        nv12_give(d->frames[i].nv12, nv12_size(d->frames[i].w, d->frames[i].h), d->frames[i].nv12_tok);
     free(d->frames);
     event_free(c, d->ready_ev);
     memset(o + 8, 0, 8);
     rt_log("codec: VP9 decoder %u finalized", d->id);
     free(d);
+    plat_mutex_lock(&lock);
+    int none = decs == NULL;
+    plat_mutex_unlock(&lock);
+    if (none) nv12_drain();   // (the kept pictures' buffers go with the last decoder)
     skip_movie_closed();   // core/hacks/skip.c: MKW_SKIP_MOVIES stops pressing
     ret_x(c, 0);
 }
@@ -427,6 +618,7 @@ static void ov_vp9_flush(Cpu *c) {   // drops what was submitted and not decoded
     queue_drop(d);
     while (d->busy) plat_cond_wait(&d->cv, &lock);
     if (d->live) vpx_codec_destroy(&d->vpx), d->live = 0;
+    vpx_fb_drain(d);
     vpx_open(d);
     plat_mutex_unlock(&lock);
     ret_x(c, 0);
@@ -508,7 +700,8 @@ static void ov_vp9_release(Cpu *c) {
         uint64_t ord = d->slot_ord[slot];
         for (int i = 0; i < d->nframes; i++)
             if (d->frames[i].ord <= ord && d->frames[i].ord != d->decoded)
-                free(d->frames[i].nv12), d->frames[i--] = d->frames[--d->nframes];
+                nv12_give(d->frames[i].nv12, nv12_size(d->frames[i].w, d->frames[i].h), d->frames[i].nv12_tok),
+                    d->frames[i--] = d->frames[--d->nframes];
         d->slot_out[slot] = 0;
     }
     plat_mutex_unlock(&lock);

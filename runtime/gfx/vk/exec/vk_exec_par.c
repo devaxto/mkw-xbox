@@ -231,9 +231,11 @@ static void tid_note(const uint64_t *h, int n) {
 // checked (vk_texture_checked) and skip the lock. MKW_REPLAY_PAR_PRECHECK=0: as before, to measure.
 // With MKW_REPLAY_PAR_PIPE, the slots noted since the last call, before the chunks holding them are handed out.
 extern uint64_t vk_pc_snap_ns, vk_pc_up_n, vk_pc_up_ns, vk_snap_q_ns, vk_snap_lock_ns;   // MKW_TRACE=perf split
+volatile int32_t vk_precheck_busy;   // >0 while replay precheck runs (arm_main yields gen_lock_x)
 
 static void precheck(void) {
     if (P.pre_from >= P.ntid) return;
+    __atomic_add_fetch(&vk_precheck_busy, 1, __ATOMIC_ACQ_REL);
     static int yield_k = -1;   // MKW_PRECHECK_YIELD (default 1; "ab"): release tex_lock periodically during upload bursts
     if (yield_k < 0) yield_k = rt_knob("PRECHECK_YIELD", "1");
     int do_yield = RT_KNOB_ON(yield_k);
@@ -324,6 +326,7 @@ static void precheck(void) {
     }
     vk_astc_batch_end();
     vk_texture_unlock();
+    __atomic_sub_fetch(&vk_precheck_busy, 1, __ATOMIC_RELEASE);
     P.pre_from = P.ntid;
     uint64_t pre_dt = kern_now_ns() - t0;
     P.pre_ns += pre_dt;
@@ -882,17 +885,21 @@ static int wrong_hits(const Chunk *c) {
 // wrong_hits is known once the chunks up to it are recorded: a drop is kept at its lowest position (vk_usnap_drop),
 // and later chunks only drop at positions after its own.
 // Only the chunks handed out (P.avail): during a pipelined walk, the later ones are not planned yet.
+static uint64_t sr_wait_ns, sr_split_ns;
 static void send_ready(int wait) {
+    int perf = (rt_trace & RT_TRACE_PERF) != 0;
     while (P.sent < P.avail) {
         int from = P.sent;
         for (int k = from; k < P.avail; k++) {
             if (!__atomic_load_n(&P.ready[k], __ATOMIC_ACQUIRE)) {
                 if (!wait || k > from) break;
+                uint64_t w0 = perf ? kern_now_ns() : 0;
                 const char *prev = hang_mark_val("replay: waiting for chunk", (uint64_t)k);
                 plat_mutex_lock(&P.lock);
                 while (!__atomic_load_n(&P.ready[k], __ATOMIC_ACQUIRE)) plat_cond_wait(&P.finished, &P.lock);
                 plat_mutex_unlock(&P.lock);
                 hang_mark(prev);
+                if (perf) sr_wait_ns += kern_now_ns() - w0;
             }
             Chunk *c = &P.ch[k];
             // the first recording was ended by its thread (chunk_record); the second is on this thread's pool
@@ -914,7 +921,9 @@ static void send_ready(int wait) {
             else vk_exec_pass_end(P.ex);
             P.first_ns += kern_now_ns() - P.t_job;
         }
+        uint64_t s0 = perf ? kern_now_ns() : 0;
         P.ex->cb = vk_sync_split_with(cbs, P.sent - from);
+        if (perf) sr_split_ns += kern_now_ns() - s0;
         if (!wait) return;
     }
 }
@@ -988,13 +997,24 @@ int vk_exec_par(VkExec *ex, const uint64_t *handles, int n, int diag) {
     // order as they are ready. Taking a chunk too, it sent the ready ones only after recording its own (a 384-768 draw
     // one, 3-4 ms): first send 4.6 ms after the chunks began against 1.3, the GPU starting 7-12 ms after the game's last
     // submit against 2-4 serial (pp60a, 16/11/2026).
+    sr_wait_ns = 0, sr_split_ns = 0;
+    __atomic_add_fetch(&vk_precheck_busy, 1, __ATOMIC_ACQ_REL);
     if (!P.pipe_now || !P.threads || RT_KNOB_ON(P.join)) take_chunks(0, P.gen);
+    uint64_t t_send = (rt_trace & RT_TRACE_PERF) ? kern_now_ns() : 0;
     send_ready(1);
+    __atomic_sub_fetch(&vk_precheck_busy, 1, __ATOMIC_RELEASE);
     // every chunk recorded (a second recording too): the sequences go on from the chunks', in their order, on this
     // thread, whose own the chunks it took have overwritten
     vk_exec_dc_seq_seed(&P.dcseq0);
     for (int k = 0; k < P.nch; k++) vk_exec_dc_seq_merge(&P.ch[k].dcseq);
     uint64_t t2 = kern_now_ns();
+    if ((rt_trace & RT_TRACE_PERF) && t2 - t1 >= 15000000ull) {
+        static volatile int32_t sc_logged;
+        if (__atomic_add_fetch(&sc_logged, 1, __ATOMIC_RELAXED) <= 128)
+            rt_log("perf: slow chunks %.1f ms (take %.1f send %.1f [wait %.1f split %.1f], %d chunks, %d draws)",
+                   (t2 - t1) / 1e6, (t_send - t1) / 1e6, (t2 - t_send) / 1e6, sr_wait_ns / 1e6, sr_split_ns / 1e6,
+                   P.nch, P.plan_draws);
+    }
     // The rest of the submission continues from the state after its last op, in the command buffer of the last send.
     VkExec keep = *ex;
     *ex = P.end;

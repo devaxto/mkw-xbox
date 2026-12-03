@@ -1017,7 +1017,7 @@ int vk_astc_record(VkCommandBuffer cb, VkBuffer src, VkDeviceSize src_size, cons
                                                .count = (uint32_t)n0, .srgb = srgb, .bc7 = bc7};
             memcpy(ab_rg + ab_nr, rg0, (size_t)n0 * sizeof *rg0);
             ab_nr += n0, ab_in += i_in, ab_out += i_out, ab_bc += i_bc;
-            vk_upload_work(cb, i_out / 4);
+            vk_upload_work_ops(cb, i_out / 4, (uint32_t)n0);
             uint64_t dt = plat_now_ns() - ar_t0;
             ar_ns[0] += dt, ar_n++;
             perf_ledger(PERF_LG_ASTC, dt);
@@ -1033,7 +1033,7 @@ int vk_astc_record(VkCommandBuffer cb, VkBuffer src, VkDeviceSize src_size, cons
         if (rg != rg0) free((void *)rg);
         return 1;
     }
-    vk_upload_work(cb, out_total / 4);   // RGBA8 texels: bounds the batch's GPU time (vk_upload_flush_over)
+    vk_upload_work_ops(cb, out_total / 4, (uint32_t)n);   // texels + region dispatches (vk_upload_flush_over)
     VkDeviceSize al = c->props.limits.minStorageBufferOffsetAlignment;   // the texels bind at cap_in, BC7 at cap_in + cap_out
     if (al < 16) al = 16;   // also the BC7 copy: its buffer offset must be a multiple of the 16-byte block
     cap_in = (cap_in + al - 1) / al * al, cap_out = (cap_out + al - 1) / al * al;

@@ -158,6 +158,9 @@ uint64_t vk_present_flip(void);
 // The same with a VkPresentIdKHR (Reflex, vk_reflex_frame.c; the vblank phase's measure), 0 none. Returns the id the
 // present went out with: MKW_LATENCY's own while it measures (vk_latency.c), else present_id.
 uint64_t vk_present_flip_id(uint64_t present_id);
+// Pre-acquire the next swapchain image after a flip while the present thread is idle (busy == 0), hiding PS5 FIFO
+// vkAcquireNextImageKHR vblank wait from present_image_ex / vk_present_drain.
+void vk_present_preacquire(void);
 // ---- MKW_LATENCY (vk_latency.c): controller read to screen
 int vk_lat_on(void);
 uint64_t vk_lat_next_id(void);                                   // the next host present's id, 0 without present wait
@@ -207,6 +210,9 @@ void vk_fg_release(void);   // before the device goes away
 void vk_queue_lock(void);
 void vk_queue_unlock(void);
 int vk_queue_trylock(void);       // 1 when taken (vk_upload_flush, which holds cmd_lock: see the lock order there)
+int vk_sync_submit_enabled(void);
+int vk_sync_upload_defer_try(VkCommandBuffer cb, VkFence fence);
+int vk_sync_present_defer(const VkSubmitInfo2 *si, VkFence fence);
 uint32_t vk_queue_owner(void);    // the thread holding it, 0 if none (hang watch; read with no lock)
 void vk_sync_parts_flush(void);   // queue lock held: the parts waiting for the submit thread to the queue (vk_sync.c)
 struct PlatThread *vk_sync_submit_thread(void);   // the thread "vk submit" once started, else NULL (vk_sync.c)
@@ -243,7 +249,13 @@ uint32_t vk_texture_reg_serial(void);
 extern uint32_t vk_tex_reg_limit;
 void vk_sampler_register(int id, const samp_par *s);                // sampler descriptor slot (copied)
 uint64_t vk_texture_trim_gov(uint64_t bytes);   // the governor's: idle longer, oldest first, the lock released between batches
+uint64_t vk_texture_trim_gov_idle(uint64_t bytes, uint32_t max_idle);
+// MKW_GOV_COMPACT (vk_tex_evict.c): near out of memory, every entry of the least-filled mir_pool blocks goes (in use or
+// not) so whole blocks go back to the system; blocks emptied, how many
+uint32_t vk_texture_compact_mir(uint32_t max_blocks);
 uint64_t vk_texture_trim(uint64_t bytes);      // out of memory: released and idle mirrored textures go (vk_staging)
+uint64_t vk_texture_rt_recycle_drain(void);      // MKW_RT_RECYCLE: all kept render targets go (memory short)
+uint64_t vk_texture_rt_recycle_sweep_idle(void); // MKW_RT_RECYCLE: idle kept render targets go (governor soft pass)
 void vk_texture_resolve_stats(uint64_t *n, uint64_t *ns, uint64_t *made, uint64_t *made_ns);   // tex_lock held
 int vk_texture_precheck_make(const uint32_t *ids, int n, uint32_t ep, uint64_t *ns);   // MKW_PRECHECK_MAKE, tex_lock held
 int vk_texture_precheck_par(const uint32_t *ids, int n, uint32_t ep);   // MKW_PRECHECK_PAR, tex_lock held: slots checked
@@ -392,9 +404,12 @@ void vk_dcache_dpool_stats(int *live_pools, int *retiring_pools);
 const VmaDeviceMemoryCallbacks *vk_headroom_callbacks(void);
 void vk_headroom_start(void);
 void vk_tex_pool_stats(uint64_t *block_bytes, uint64_t *alloc_bytes);   // the pool's blocks and allocations (vk_tex_image.c)
+// Images that could not be made, since start: all, and the render targets of GPU-only pools among them (vk_tex_image.c).
+void vk_tex_failed_counts(int64_t *all, int64_t *gpu_targets);
 void vk_tex_pool_start(void);   // MKW_VK_TEX_POOL_MIN: texture memory made at start (vk_tex_image.c)
 void vk_tex_pool_stop(void);    // after image destruction, before destroying the VMA allocator
 void vk_headroom_stop(void);   // before vmaDestroyAllocator
+void vk_headroom_drop(void);   // the spare blocks held ahead go (MKW_TEX_RACE_PURGE)
 int vk_mem_resolve(uint64_t addr, uint64_t size, VkMemSpan *out);   // 1 when all of [addr, addr+size) is backed
 int vk_mem_virt_phys(uint64_t addr, uint64_t *phys);   // virtual pool page at addr: 1 and the GPU address it maps to
 
@@ -483,6 +498,7 @@ void vk_upload_flush_over(VkDeviceSize limit);   // sends the open batch once it
 // ASTC texels the open batch decodes (vk_upload_flush_over); a decode recorded into cb, another command buffer (the
 // replay's, vk_texture_astc_copy), does not count: it did not make the batch's GPU time longer.
 void vk_upload_work(VkCommandBuffer cb, uint64_t texels);
+void vk_upload_work_ops(VkCommandBuffer cb, uint64_t texels, uint32_t ops);   // ASTC texels and region dispatches
 // The upload lock alone, without opening a batch: vk_astc_record's kept state (its scratch, counters) is under it when
 // a decode is recorded into a replay part's command buffer instead (vk_texture_astc_copy)
 void vk_upload_lock(void);
@@ -552,6 +568,7 @@ void vk_astc_release(void);             // vk_device.c, before the device goes: 
 typedef struct { uint32_t w, h, slices, level, layer; } VkTexpreRegion;   // one region of an upload, in upload order
 int vk_texpre_on(void);
 uint64_t vk_texpre_hash(const void *p, uint64_t n);
+int vk_texpre_hash_guarded(const void *p, uint64_t n, uint64_t *out);   // 0 if reading p faulted (concurrent unmap)
 uint64_t vk_texpre_region_bytes(const VkTexpreRegion *r);   // BC7 bytes of a region
 int vk_texpre_has(uint64_t h);          // 1: the directory held BC7 for h when it was listed
 int vk_texpre_load(uint64_t h, void *dst, uint64_t size);   // 1: dst holds the size bytes of BC7 stored for h
@@ -576,7 +593,51 @@ typedef struct { uint64_t drv_usage, vma_block, vma_used, tex_live, tex_released
 void vk_mem_snap(VkMemSnap *s);
 typedef struct { uint64_t gov_soft, gov_hard, gov_freed, relieves, stg_deferred; } VkMemPressure;
 void vk_mem_pressure(VkMemPressure *p);
-void vk_mem_shutdown(void);                        // before vk_shutdown: waits idle, frees every memory and texture object
+void vk_tex_astc_deferred(uint64_t *lookups, uint64_t *frames);
+// Texture churn census (vk_tex_evict.c, read with no lock): why recreatable (mirrored) entries were destroyed, how soon
+// the same texture (same key) was created again, and what creating entries cost. Since start.
+enum { VK_TC_OTHER, VK_TC_GOV, VK_TC_OOM, VK_TC_REL, VK_TC_OVERWRITTEN, VK_TC_PRESSURE, VK_TC_PURGE, VK_TC_COMPACT, VK_TC_LOD, VK_TC_N };
+enum { VK_TC_AGES = 4 };   // created again within 1 s, 5 s, 30 s, later
+enum { VK_TD_NEVER, VK_TD_OLD, VK_TD_LOST, VK_TD_N };        // deferred key: never made; gone >30 s ago; made before, record overwritten
+enum { VK_TD_SMALL, VK_TD_LARGE, VK_TD_TEXELS, VK_TD_WHY };  // the cap it hit: small count, large count, texels
+typedef struct {
+    uint64_t made, made_mir;                 // entries created; of them mirrored
+    uint64_t create_ns, vma_ns, vma_n;       // create_tex time summed over its threads; of it vma_image's (first try)
+    uint64_t gone[VK_TC_N][2];               // mirrored entries destroyed, by cause, [live, released by the game]
+    uint64_t back[VK_TC_N][2][VK_TC_AGES];   // of them created again, by how soon
+    // MKW_ASTC_FRAME_TEXELS' zero stand-ins (by_id), each texture counted once per frame: why it was not exempt and
+    // which cap it hit, its levels (1, 2, more), L0 texels of those with levels, the same two levels lower, texels of
+    // the single-level ones; episodes: a texture's runs of consecutive such frames
+    uint64_t def[VK_TD_N][VK_TD_WHY], def_lv[3], def_tx, def_tx_drop, def_tx_one, def_episodes;
+    // MKW_ASTC_LOD_FIRST: made without their top levels instead of the stand-in; made full on a later frame (their
+    // low-detail entry destroyed); left low-detail because the GPU wrote them meanwhile (the storage is not the content)
+    uint64_t lod_made, lod_refined, lod_gpu;
+} VkTexChurn;
+void vk_tex_churn(VkTexChurn *out);
+// Block census (vk_tex_evict.c, takes tex_lock): the texture pools' VMA blocks, and for mir_pool how many 16 MiB blocks
+// would empty whole if every entry idle for more than VK_TB_IDLE[t] submits went (released ones count as idle).
+enum { VK_TB_T = 4 };
+extern const uint32_t VK_TB_IDLE[VK_TB_T];
+typedef struct {
+    uint64_t pool_block[3], pool_alloc[3], pool_hole_max[3];   // [0] mir_pool, [1] rt_pool, [2] tex_pool
+    uint32_t pool_blocks[3], pool_holes[3];
+    uint64_t all_block, all_alloc, all_hole_max;               // every pool and memory type
+    uint32_t all_blocks, all_holes;
+    uint32_t entries, mir_blocks;                              // mir_pool entries, the blocks they are in
+    uint64_t mir_live;                                         // their bytes
+    uint32_t empty_n[VK_TB_T], most_n[VK_TB_T];                // blocks wholly / >= 75 % idle at each threshold
+    uint64_t empty_live[VK_TB_T], idle_live[VK_TB_T];          // bytes in those empty blocks; idle bytes anywhere
+    // rt_pool's render targets (Tex.rtp) and the kept ones (MKW_RT_RECYCLE): per block, live bytes; blocks whose
+    // targets were all last looked up more than VK_TB_IDLE[t] ago (kept ones count as idle); blocks by fill quarter
+    uint32_t rt_entries, rt_blocks, rr_n, rt_rr_only, rt_one;  // rt_one: blocks holding a single target
+    uint64_t rt_live, rr_bytes;
+    uint32_t rt_empty_n[VK_TB_T], rt_fill[4];
+    uint64_t rt_empty_live[VK_TB_T];
+    double lock_ms, ms;
+} VkTexBlocks;
+void vk_tex_block_census(VkTexBlocks *out);
+extern const char *const vk_tc_names[VK_TC_N];
+void vk_mem_shutdown(void);                       // before vk_shutdown: waits idle, frees every memory and texture object
 
 // Textures. Images are keyed by storage GPU address plus descriptor and stay in VK_IMAGE_LAYOUT_GENERAL. A mirrored
 // texture (CPU-written pool storage, MNG tex_mirrored) is uploaded on first use and again when its storage pages were
@@ -753,6 +814,9 @@ typedef struct {
     // Live and released entries whose memory is not device-local: VMA's AUTO_PREFER_DEVICE puts an image in the host
     // heap once the device-local one is at MKW_GPU_MEM_LIMIT's cap, where an allocation does not fail.
     uint64_t host_n, host_bytes;
+    // Render targets in a GPU-only pool (address in the GPU window) that could not alias its memory and took their own:
+    // they compete with the textures for the device-local heap (mem7, 29/11/2026: the scene black at the 2nd race).
+    uint64_t gpu_target_bytes, gpu_target_n;
     uint32_t epoch;
 } VkTexCensus;
 void vk_texture_census(VkTexCensus *s);
