@@ -30,7 +30,7 @@ diff -ru a/lld/Common/Filesystem.cpp b/lld/Common/Filesystem.cpp
      return std::error_code();
    if (path == "-")
      return std::error_code();
-@@ -155,3 +160,68 @@
+@@ -155,3 +160,108 @@
      return fs;
    return openFile(file);
  }
@@ -72,13 +72,53 @@ diff -ru a/lld/Common/Filesystem.cpp b/lld/Common/Filesystem.cpp
 +  return memoryFiles().outputs.count(path);
 +}
 +
-+void lld::keepMemoryOutput(StringRef path, const uint8_t *data, size_t size) {
-+  char *copy = static_cast<char *>(malloc(size ? size : 1));
-+  memcpy(copy, data, size);
++static void keepMemoryOutput(StringRef path, char *data, size_t size) {
 +  std::lock_guard<std::mutex> g(memoryFiles().lock);
 +  auto &slot = memoryFiles().outputs[path];
 +  free(slot.first);
-+  slot = {copy, size};
++  slot = {data, size};
++}
++
++namespace {
++// The output of a link into memory: malloc'd and zeroed (lld leaves the gaps
++// between sections unwritten, as in a new file), handed to the registry by
++// commit() without a copy.
++class MemoryOutputBuffer final : public FileOutputBuffer {
++public:
++  MemoryOutputBuffer(StringRef path, char *data, size_t size)
++      : FileOutputBuffer(path), data(data), size(size) {}
++  ~MemoryOutputBuffer() override { free(data); }
++  uint8_t *getBufferStart() const override {
++    return reinterpret_cast<uint8_t *>(data);
++  }
++  uint8_t *getBufferEnd() const override {
++    return reinterpret_cast<uint8_t *>(data) + size;
++  }
++  size_t getBufferSize() const override { return size; }
++  Error commit() override {
++    keepMemoryOutput(getPath(), data, size);
++    data = nullptr;
++    return Error::success();
++  }
++
++private:
++  char *data;
++  size_t size;
++};
++} // namespace
++
++// memset through a volatile pointer: the compiler would fold malloc + memset
++// into calloc, and a PS5 title's calloc can return recycled memory that is not
++// zero (mkw-pit-stop ps5link/zalloc.h).
++static void *(*volatile zeroBytes)(void *, int, size_t) = memset;
++
++Expected<std::unique_ptr<FileOutputBuffer>>
++lld::createMemoryOutput(StringRef path, size_t size) {
++  char *data = static_cast<char *>(malloc(size ? size : 1));
++  if (!data)
++    return errorCodeToError(std::make_error_code(std::errc::not_enough_memory));
++  zeroBytes(data, 0, size);
++  return std::make_unique<MemoryOutputBuffer>(path, data, size);
 +}
 +
 +bool lld::takeMemoryOutput(StringRef path, char **data, size_t *size) {
@@ -136,20 +176,7 @@ diff -ru a/lld/ELF/Writer.cpp b/lld/ELF/Writer.cpp
  #include "lld/Common/Filesystem.h"
  #include "lld/Common/Strings.h"
  #include "llvm/ADT/STLExtras.h"
-@@ -384,7 +385,11 @@
-     if (errCount(ctx))
-       return;
- 
--    if (!ctx.e.disableOutput) {
-+    if (!ctx.e.disableOutput && isMemoryOutput(ctx.arg.outputFile)) {
-+      keepMemoryOutput(ctx.arg.outputFile, buffer->getBufferStart(),
-+                       buffer->getBufferSize());
-+      buffer->discard();
-+    } else if (!ctx.e.disableOutput) {
-       if (auto e = buffer->commit())
-         Err(ctx) << "failed to write output '" << buffer->getPath()
-                  << "': " << std::move(e);
-@@ -2926,14 +2931,19 @@
+@@ -2926,14 +2927,21 @@
      return;
    }
  
@@ -161,13 +188,15 @@ diff -ru a/lld/ELF/Writer.cpp b/lld/ELF/Writer.cpp
      flags |= FileOutputBuffer::F_executable;
    if (ctx.arg.mmapOutputFile)
      flags |= FileOutputBuffer::F_mmap;
-+  // An in-memory output ("-": a buffer of its own, never committed) need not
-+  // have a folder on disk.
++  // An in-memory output is a malloc'd buffer that commit() hands to the
++  // registry: no folder on disk, and not FileOutputBuffer's own in-memory
++  // buffer, which is an anonymous mmap (a PS5 title has far less of that than
++  // heap: ~325 MB failed there with ENOMEM, mkw-pit-stop issue #69).
    Expected<std::unique_ptr<FileOutputBuffer>> bufferOrErr =
 -      FileOutputBuffer::create(ctx.arg.outputFile, fileSize, flags);
-+      FileOutputBuffer::create(
-+          isMemoryOutput(ctx.arg.outputFile) ? "-" : ctx.arg.outputFile,
-+          fileSize, flags);
++      isMemoryOutput(ctx.arg.outputFile)
++          ? createMemoryOutput(ctx.arg.outputFile, fileSize)
++          : FileOutputBuffer::create(ctx.arg.outputFile, fileSize, flags);
  
    if (!bufferOrErr) {
      ErrAlways(ctx) << "failed to open " << ctx.arg.outputFile << ": "
@@ -186,11 +215,33 @@ diff -ru a/lld/include/lld/Common/Driver.h b/lld/include/lld/Common/Driver.h
 +// Hands over the kept output (malloc'd, the caller frees it); false if the link did not write it.
 +bool takeMemoryOutput(llvm::StringRef path, char **data, size_t *size);
 +void clearMemoryFiles();
-+// For the linker: the data of an in-memory input, whether a path is an in-memory output, and keeping one.
++// For the linker: the data of an in-memory input and whether a path is an in-memory output (whose buffer is
++// lld/Common/Filesystem.h's createMemoryOutput).
 +bool memoryInput(llvm::StringRef path, llvm::StringRef &data);
 +bool isMemoryOutput(llvm::StringRef path);
-+void keepMemoryOutput(llvm::StringRef path, const uint8_t *data, size_t size);
 +
  Result lldMain(llvm::ArrayRef<const char *> args, llvm::raw_ostream &stdoutOS,
                 llvm::raw_ostream &stderrOS, llvm::ArrayRef<DriverDef> drivers);
  } // namespace lld
+diff -ru a/lld/include/lld/Common/Filesystem.h b/lld/include/lld/Common/Filesystem.h
+--- a/lld/include/lld/Common/Filesystem.h
++++ b/lld/include/lld/Common/Filesystem.h
+@@ -10,6 +10,7 @@
+ #define LLD_FILESYSTEM_H
+ 
+ #include "lld/Common/LLVM.h"
++#include "llvm/Support/FileOutputBuffer.h"
+ #include "llvm/Support/raw_ostream.h"
+ #include <memory>
+ #include <system_error>
+@@ -19,6 +20,10 @@
+ std::error_code tryCreateFile(StringRef path);
+ std::unique_ptr<llvm::raw_fd_ostream> openFile(StringRef file);
+ std::unique_ptr<llvm::raw_fd_ostream> openLTOOutputFile(StringRef file);
++// The buffer of an in-memory output (lld/Common/Driver.h): heap memory, kept
++// by commit() for takeMemoryOutput.
++llvm::Expected<std::unique_ptr<llvm::FileOutputBuffer>>
++createMemoryOutput(StringRef path, size_t size);
+ } // namespace lld
+ 
+ #endif

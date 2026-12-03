@@ -8,8 +8,8 @@ built against them with tools/ps5/ps5_llvm-lld-memory-files.patch (build/ps5-cla
 """
 
 import argparse
+import importlib.util
 import subprocess
-import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -19,8 +19,12 @@ LLVM = Path("/usr/lib/llvm-21")
 CLANG = ROOT / "build/ps5-clang"
 HOST_LLD = CLANG / "host-lld"
 SHADERC = ROOT / "build/ps5-shaderc"   # tools/ps5/build_shaderc_ps5.py --target host
-sys.path.insert(0, str(ROOT / "sm86/native"))
-from build import SOURCES as SM86  # noqa: E402   the translator library's files
+# The translator library's files, from sm86/native/build.py loaded under its own name: check.py imports
+# tools/ps5/prepare_ps5.py first, which leaves tools/build/build.py in sys.modules as "build".
+_spec = importlib.util.spec_from_file_location("sm86_native_build", ROOT / "sm86/native/build.py")
+_sm86 = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_sm86)
+SM86 = _sm86.SOURCES
 
 
 def build_lld() -> None:
