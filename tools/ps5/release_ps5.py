@@ -20,8 +20,10 @@ Why: a PS5 title release cannot carry game code (linked into eboot.bin), exefs/,
 
 Usage: python3 tools/ps5/release_ps5.py --version 0.1.0 [--target all|linux|windows|placeholder]
                                         [--with-toolchain] [--include-radv] [--no-console-builder] [--check-dir DIR]
+                                        [--allow-plain-runtime]
 The console builder needs build/ps5-clang (build_clang_ps5.py), build/ps5-shaderc (build_shaderc_ps5.py) and the
-runtime object of this tree (build_game.py --inventory).
+runtime object of this tree (build_game.py --inventory), built with runtime PGO and ThinLTO (build/pgo/rt.profdata
+present; --allow-plain-runtime packs one without).
 """
 
 from __future__ import annotations
@@ -194,6 +196,26 @@ def _build_windows_native_tool(vulkan: Path, zig: Path, out_exe: Path) -> None:
         ], env=env, check=True)
 
 
+ALLOW_PLAIN_RUNTIME = False   # --allow-plain-runtime
+
+
+def check_runtime_build(path: Path) -> str:
+    """How build_game.py compiled the runtime object both builders link: "pgo+lto", or exit unless
+    --allow-plain-runtime. Runtime PGO with ThinLTO gave the 1P GP +1.5 fps of 1% low and -15 ms worst frame
+    (30/11/2026) and needs build/pgo/rt.profdata on the machine that makes the release (not in git)."""
+    try:
+        rb = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        rb = {}
+    kind = ("pgo" if rb.get("pgo") == "use" else "gen" if rb.get("pgo") == "gen" else "plain") + \
+        ("+lto" if rb.get("lto") == "thin" else "")
+    if kind != "pgo+lto" and not ALLOW_PLAIN_RUNTIME:
+        sys.exit(f"the runtime object was built as {kind} ({path} {'missing' if not rb else 'says so'}): run "
+                 "build_game.py --inventory with build/pgo/rt.profdata present (runtime PGO + ThinLTO, its defaults), "
+                 "or pass --allow-plain-runtime")
+    return kind
+
+
 def stage_ps5_bundle(bundle: Path, target_os: str, version: str, include_radv: bool) -> None:
     """Build a self-contained SDK-free ps5-bundle/ for linux or windows."""
     rt_obj = GAME_WORK / "inventory-objects/loader-inventory.o"
@@ -207,12 +229,13 @@ def stage_ps5_bundle(bundle: Path, target_os: str, version: str, include_radv: b
     zig = _ensure_host_zig()
 
     bundle.mkdir(parents=True, exist_ok=True)
+    runtime_build = check_runtime_build(rt_obj.parent / "runtime-build.json")
     shutil.copy2(rt_obj, bundle / "loader-inventory.o")
 
     rt_id = build.game_id(PROFILE)
     (bundle / "pitstop-runtime.json").write_text(
-        json.dumps({"title_id": TITLE_ID, "port_version": version, "rt_game_id": rt_id, "profile": PROFILE},
-                   indent=2) + "\n",
+        json.dumps({"title_id": TITLE_ID, "port_version": version, "rt_game_id": rt_id, "profile": PROFILE,
+                    "runtime_build": runtime_build}, indent=2) + "\n",
         encoding="utf-8",
     )
 
@@ -473,7 +496,11 @@ def main() -> int:
     ap.add_argument("--check-dir", type=Path, help="only run the no-game-content check on DIR and exit")
     ap.add_argument("--allow-placeholder-eboot", action="store_true",
                     help="with --check-dir: allow a game-free placeholder eboot.bin while scanning its symbols")
+    ap.add_argument("--allow-plain-runtime", action="store_true",
+                    help="pack a runtime object built without the console profile or ThinLTO (default: refuse)")
     args = ap.parse_args()
+    global ALLOW_PLAIN_RUNTIME
+    ALLOW_PLAIN_RUNTIME = args.allow_plain_runtime
 
     if args.check_dir:
         errors = check_no_game_ps5(args.check_dir.resolve(), allow_placeholder_eboot=args.allow_placeholder_eboot)

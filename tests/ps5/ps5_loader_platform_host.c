@@ -201,6 +201,7 @@ int32_t sceKernelMapDirectMemory(void **address, size_t bytes, int protection, i
     return 0;
 }
 
+static unsigned munmap_calls;   // pk_discard_run: one unmap per run
 int32_t sceKernelMunmap(void *address, size_t bytes) {
     uint64_t start = (uintptr_t)address;
     assert(!foreign || start >= sample + UNIT || start + bytes <= sample);
@@ -208,6 +209,7 @@ int32_t sceKernelMunmap(void *address, size_t bytes) {
         pending = false;
         return ERROR;
     }
+    __atomic_add_fetch(&munmap_calls, 1, __ATOMIC_RELAXED);
     return munmap(address, bytes);
 }
 
@@ -1064,6 +1066,38 @@ static void test_memory(void) {
         assert(plat_mem_pack_range(base, base + UNIT, &dp) == 0);
         assert(!memcmp((void *)(uintptr_t)base, rand_buf, UNIT));
         assert(plat_mem_decommit(base, 2 * UNIT));
+        plat_mem_pack_collect();
+    }
+    // Discard with MKW_DECOMMIT_RUN (pk_discard_run): 4 dead units go back in one unmap and read back zero; a unit
+    // written meanwhile (thawed: read-write) ends the run and keeps its bytes.
+    {
+        uint64_t base = RT_ALIAS_BASE + 116 * UNIT;
+        static uint8_t keep[UNIT];
+        fill_text(keep, 29);
+        assert(!plat_mem_decommit_run_mode(1));
+        assert(plat_mem_commit(base, 4 * UNIT) && plat_mem_back(base, 4 * UNIT));
+        for (int u = 0; u < 4; u++) memset((void *)(uintptr_t)(base + (uint64_t)u * UNIT), 0x40 + u, UNIT);
+        assert(plat_mem_protect(base, 4 * UNIT, PLAT_PROT_READ));
+        pack_lo = base, pack_hi = base + 4 * UNIT;
+        pack_since = ((uint32_t)plat_now_ms() - 10000) | 1;
+        plat_mem_frozen_hook(pack_frozen);
+        plat_mem_frozen_ms_hook(pack_frozen_ms);
+        PlatPackParams dp = {.target_bytes = 8 * UNIT, .store_cap = 0, .cold_ms = 2000, .discard = 1};
+        unsigned before = __atomic_load_n(&munmap_calls, __ATOMIC_RELAXED);
+        assert(plat_mem_pack_range(base, base + 4 * UNIT, &dp) == 4 * UNIT);
+        unsigned unmaps = __atomic_load_n(&munmap_calls, __ATOMIC_RELAXED) - before;
+        assert(unmaps >= 1 && unmaps <= 2);   // the run's unmap (+ one only if its reservation landed elsewhere)
+        for (size_t i = 0; i < 4 * UNIT; i += 4096) assert(((const uint8_t *)(uintptr_t)base)[i] == 0);
+        // Unit 1 written (read-write) breaks the run: units 0, 2 and 3 go one by one, unit 1 keeps its bytes.
+        assert(plat_mem_protect(base, 4 * UNIT, PLAT_PROT_RW));
+        memcpy((void *)(uintptr_t)(base + UNIT), keep, UNIT);
+        assert(plat_mem_protect(base, UNIT, PLAT_PROT_READ));
+        assert(plat_mem_protect(base + 2 * UNIT, 2 * UNIT, PLAT_PROT_READ));
+        assert(plat_mem_pack_range(base, base + 4 * UNIT, &dp) == 3 * UNIT);   // 0 alone, then 2-3 as a run
+        assert(!memcmp((void *)(uintptr_t)(base + UNIT), keep, UNIT));
+        pack_lo = pack_hi = 0;
+        assert(plat_mem_decommit(base, 4 * UNIT));
+        assert(!plat_mem_decommit_run_mode(0));
         plat_mem_pack_collect();
     }
     // MKW_DMEM_ZONE: top-down packing in 2-unit steps leaves the low physical range contiguous and reuses high holes.

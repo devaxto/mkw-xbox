@@ -21,9 +21,13 @@ compiles it with the merged profile (`llvm-profdata merge`). `--lto thin` compil
 code in the relocatable links (`ld.lld -r`, given `-mllvm -emulated-tls` as prospero-lld gives the final link: the
 console needs it and the code generation of a link does not take it from the objects). Each combination has its own
 object folder (game-objects/rt-gen, rt-pgo, rt-lto, rt-pgo-lto), so switching between them recompiles nothing twice.
+By default the runtime is ThinLTO and takes build/pgo/rt.profdata when that file exists (`--lto off`,
+`--pgo-use-runtime none` for neither): both builders link the runtime object made here, so a release gets the
+profile's gain only when the build that makes it has the profile (release_ps5.py checks runtime-build.json).
 """
 
 import argparse
+import hashlib
 import json
 import re
 import os
@@ -47,6 +51,10 @@ import catalog  # noqa: E402  (tools/i18n: the menu texts of every language, fro
 from layout import output_lock, placement_defines, read_checked
 
 WORK = ROOT / "build/ps5-game"
+# The runtime's console profile, used by default when present (--pgo-use-runtime); kept out of git (taken from a
+# game run). RT_BUILD_JSON beside the objects says how the runtime was compiled (release_ps5.py checks it).
+RT_PROFILE = ROOT / "build/pgo/rt.profdata"
+RT_BUILD_JSON = "runtime-build.json"
 PROFILE = "ps5-high144"
 TITLE_ID = "PPSA99193"
 TITLE_NAME = "Mario Kart World: Pit Stop"
@@ -376,16 +384,26 @@ def main() -> int:
                         help="profile for the generated C (.profdata from tools/build/build.py --pgo-gen runs)")
     parser.add_argument("--pgo-gen-runtime", action="store_true",
                         help="instrument the runtime (not the generated C) for a profile taken on the console")
-    parser.add_argument("--pgo-use-runtime", type=Path, metavar="FILE",
-                        help="profile for the runtime (.profdata merged from --pgo-gen-runtime runs)")
-    parser.add_argument("--lto", choices=("off", "thin"), default="off",
-                        help="ThinLTO for the runtime, compiled in the relocatable links")
+    parser.add_argument("--pgo-use-runtime", metavar="FILE|none",
+                        help="profile for the runtime (.profdata merged from --pgo-gen-runtime runs; default "
+                             f"{RT_PROFILE.relative_to(ROOT)} when it exists, 'none' for no profile)")
+    parser.add_argument("--lto", choices=("off", "thin"), default="thin",
+                        help="ThinLTO for the runtime, compiled in the relocatable links (default thin)")
     args = parser.parse_args()
-    if args.pgo_gen_runtime and args.pgo_use_runtime:
+    if args.pgo_gen_runtime and args.pgo_use_runtime not in (None, "none"):
         parser.error("--pgo-gen-runtime and --pgo-use-runtime exclude each other")
-    rt_use = args.pgo_use_runtime.resolve() if args.pgo_use_runtime else None
-    if rt_use is not None and not rt_use.is_file():
-        parser.error(f"--pgo-use-runtime: {rt_use} is not a file")
+    # The console runtime profile by default (docs/ps5/ps5.md, "Runtime PGO"): 1% low +1.5 fps with ThinLTO, worst
+    # frame -15 ms (1.8.0 GP, 3 alternating rounds, 30/11/2026). An instrumented build takes none.
+    if args.pgo_use_runtime == "none" or args.pgo_gen_runtime:
+        rt_use = None
+    elif args.pgo_use_runtime:
+        rt_use = Path(args.pgo_use_runtime).resolve()
+        if not rt_use.is_file():
+            parser.error(f"--pgo-use-runtime: {rt_use} is not a file")
+    else:
+        rt_use = RT_PROFILE if RT_PROFILE.is_file() else None
+    print(f"build_game: runtime {'PGO with ' + str(rt_use) if rt_use else 'without a profile'}, "
+          f"LTO {args.lto}", flush=True)
     if not args.inventory and args.generated is None:
         parser.error("use --inventory or specify --generated (with --exefs on first build)")
     if args.jobs < 1:
@@ -434,6 +452,12 @@ def main() -> int:
                     f"--thinlto-cache-dir={WORK / 'lto-cache'}"]
     aggregate = import_inventory(sdk, objects, env, out, reachable=False, lto_args=lto_args)
     loader = import_inventory(sdk, objects, env, out, reachable=True, lto_args=lto_args)
+    # How the runtime in these objects was compiled, for release_ps5.py (the builders link loader-inventory.o)
+    write_changed(out / RT_BUILD_JSON, (json.dumps({
+        "pgo": "gen" if args.pgo_gen_runtime else "use" if rt_use else "none",
+        "profile_sha256": hashlib.sha256(rt_use.read_bytes()).hexdigest() if rt_use else None,
+        "lto": args.lto,
+    }, indent=2) + "\n").encode())
     if args.inventory or not complete:
         return 0 if complete and aggregate and loader else 1
     if not loader:

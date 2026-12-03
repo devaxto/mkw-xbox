@@ -246,6 +246,7 @@ static const CfgRow rows[] = {
     K("ALPHA_CACHE_FILE"),
     K("APP_POOL"),
     K("ARM_DEFER"),
+    K("ARM_DEFER_MIB"),
     K("ASSUME_FOCUS"),
     K("ASTC_BATCH"),
     K("ASTC_BC1"),
