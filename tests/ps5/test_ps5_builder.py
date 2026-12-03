@@ -162,6 +162,20 @@ def test_builder_package_ships_what_prepare_imports() -> None:
                     assert f"tools/ps5/{name}.py" in release_ps5.SOURCES, f"{script} imports {name}"
 
 
+def test_builder_package_ships_what_shader_step_imports() -> None:
+    """Every tools/shaders module the shipped shader scripts import is in the package: native_lib.py was not, and the
+    0.4.0 builder stopped at the shader step with "No module named 'native_lib'" (issue #70, 04/12/2026)."""
+    import ast
+
+    shipped = [s for s in release_ps5.SOURCES if s.startswith("tools/shaders/")]
+    for script in shipped:
+        for node in ast.walk(ast.parse((ROOT / script).read_text(encoding="utf-8"))):
+            names = [a.name for a in node.names] if isinstance(node, ast.Import) else [node.module] if isinstance(node, ast.ImportFrom) and node.module else []
+            for name in names:
+                if (ROOT / "tools/shaders" / f"{name}.py").is_file():
+                    assert f"tools/shaders/{name}.py" in release_ps5.SOURCES, f"{script} imports {name}"
+
+
 def test_free_space_only_from_a_receiver_that_measures_it() -> None:
     import send_ps5
 

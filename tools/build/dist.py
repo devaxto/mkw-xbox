@@ -130,10 +130,13 @@ PINS = {
 # every tool it names is here: until 13/11/2026 none was, and the page failed with "no setup tools" in every package)
 # tools/build/ext_glue.py and plugin_glue.py: build.py imports them (--ext, --plugin); the 0.2.0 PS5 builder first packed
 # without them stopped at that import (22/11/2026)
+# tools/shaders/native_lib.py: translate.py imports it since the native translator (be4269ee); the 0.4.0 builder
+# packed without it stopped at the shader step (issue #70, 04/12/2026)
 SOURCES = ["recomp", "sm86", "tools/build/build.py", "tools/build/icon.py", "tools/prepare", "tools/mod", "tools/romfs/resolution.py",
            "tools/build/ext_glue.py", "tools/build/plugin_glue.py",
            "tools/i18n/catalog.py", "tools/i18n/game_texts.py", "tools/i18n/game_fonts.py", "i18n/game",
            "tools/shaders/extract.py", "tools/shaders/translate.py", "tools/shaders/shaderc_lib.py",
+           "tools/shaders/native_lib.py",
            "tools/ps5/prepare_ps5.py", "tools/ps5/ps5_prepare_common.py", "tools/ps5/nup_reader.py",
            "tools/ps5/nup_writer.py",
            "tools/ps5/send_ps5.py", "tools/ps5/deploy.py", "tools/ps5/console_probe.py",
