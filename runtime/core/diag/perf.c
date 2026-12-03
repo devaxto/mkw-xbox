@@ -121,6 +121,8 @@ static const char *const ledger_name[PERF_LG_N] = {"sync_replay", "sync_gpu",   
                                                    "draws_n"};
 
 __attribute__((weak)) int vk_mem_ww_sites_take(char *out, size_t cap, uint64_t min_ns);   // vk_mem_gen.c
+__attribute__((weak)) size_t nvn_cmd_census(char *out, size_t cap);   // nvn_api_cmd.c, absent in the tools
+
 void perf_ledger(int kind, uint64_t ns) {
     if (ns && __atomic_load_n(&perf_on, __ATOMIC_RELAXED)) plat_add64(&ledger[kind], (int64_t)ns);
 }
@@ -742,6 +744,10 @@ void perf_present(uint64_t frame) {
     last = now;
     if (!win_start) win_start = now;
     if (frame % 60) return;
+    if (frame % 1800 == 0 && (rt_trace & RT_TRACE_PERF) && nvn_cmd_census) {   // (upstream 57151073's leak, #961)
+        char cb[320];
+        if (nvn_cmd_census(cb, sizeof cb)) rt_log("mem: frame %llu: %s", (unsigned long long)frame, cb);
+    }
     uint64_t span = now - win_start;
     int64_t win[PERF_CNT_N];
     for (int i = 0; i < PERF_CNT_N; i++) {
