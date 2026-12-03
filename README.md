@@ -15,269 +15,274 @@
 </p>
 <!-- i18n-bar:end -->
 
-A native PlayStation 5 homebrew port (`PPSA99193`) of [**mkw-recomp**](https://github.com/adriadam10/mkw-recomp),
-Adrià's static recompilation of *Mario Kart World* (Nintendo Switch 2, versions 1.8.0 and 1.0.0). It needs your own copy of the
-game, dumped from your own Switch 2 console: nothing of the game is in this repository or in its releases.
+<p align="center">
+  <b>Mario Kart World, running natively on a jailbroken PS5.</b><br>
+  <a href="#install">Install</a> ·
+  <a href="#update">Update</a> ·
+  <a href="#the-pit-stop-overlay">Pit Stop overlay</a> ·
+  <a href="#performance">Performance</a> ·
+  <a href="#troubleshooting">Troubleshooting</a> ·
+  <a href="#building-from-source">Build from source</a> ·
+  <a href="https://github.com/exploitizm/mkw-pit-stop/releases">Releases</a>
+</p>
 
-**It is a static recompilation, not an emulator.** The game's AArch64 code is translated to C ahead of time and
-compiled for the PS5's x86-64 Zen 2 CPU (`ps5-high144` guest address layout); there is no CPU interpreter or JIT. The
-GPU is not emulated either: NVN2, the Switch 2 graphics API, is reimplemented on top of Vulkan at the API level using
-Mesa's RADV driver for the PS5, and the game's SM86 shaders are translated to SPIR-V ahead of time on your PC. Nintendo
-SDK functions (`nn::*`) are replaced by name with our own code.
+**Pit Stop** (`PPSA99193`) is a PlayStation 5 homebrew port of [**mkw-recomp**](https://github.com/adriadam10/mkw-recomp),
+Adrià's static recompilation of *Mario Kart World* (Nintendo Switch 2, versions **1.8.0** and **1.0.0**).
 
-> **Upstream PC project:** Looking for the Linux or Windows version? See [**adriadam10/mkw-recomp**](https://github.com/adriadam10/mkw-recomp) ([PC instructions below](#playing-on-pc-linux-and-windows)).
+- **You bring the game.** It is built from your own dump of your own Switch 2 copy. Nothing of the game is in this
+  repository or its releases.
+- **Not an emulator.** The game's AArch64 code is translated to C ahead of time and compiled for the PS5's Zen 2 CPU.
+  NVN2, the Switch 2 graphics API, is reimplemented on Vulkan (Mesa's RADV for the PS5), and the game's shaders are
+  translated to SPIR-V ahead of time. There is no CPU interpreter, JIT or GPU emulation.
 
-## Status (PS5)
+> Looking for the **PC version** (Linux or Windows)? That is upstream:
+> [**adriadam10/mkw-recomp**](https://github.com/adriadam10/mkw-recomp) ([quick steps below](#playing-on-pc)).
 
-Early, and moving fast. On 18/11/2026 on a base PS5:
+## PS5 features
 
-- **Boot, movies, menus and races work**, with direct Vulkan display over RADV, stereo sound through `sceAudioOut`, and
-  up to four signed-in DualSense controllers with rumble and PlayStation button prompts.
-- **Races run at 60 fps by default, without frame generation**: about 58 fps on average in a Grand Prix benchmark,
-  with the occasional slower frame keeping the race at 0.97x real time (see [Performance](#performance)). The
-  game's 30 fps mode (full speed) and frame generation are options in **Pit Stop > Display**.
-- **Multiplayer:** the game's split screen (one DualSense per signed-in player) and its local wireless mode over the
-  LAN, between PS5s or with the PC build of the same version ([docs/ps5/multiplayer.md](docs/ps5/multiplayer.md)). There is no
-  Nintendo online play.
-- **Pit Stop in-game overlay.** Press **Options + touchpad click** at any time to open **Pit Stop**, a controller-first
-  settings menu with quick rows (**Master volume**, **Vibration strength**, **Performance HUD**), every settings
-  category and live DualSense button remapping, saved to `/app0/mkw.ini`.
-- **Known issues ([docs/ps5/roadmap.md](docs/ps5/roadmap.md)):**
-  - *Long sessions:* free memory falls race after race as the game keeps earlier courses' data; when it runs low,
-    textures can come out corrupted or missing. Restart the title after a few races if that happens.
-  - *Sparse tiles:* from boot a few sparse texture tiles stay unloaded: minor texture corruption near the start line
-    and a black-and-white race intro.
-  - *Multiplayer:* the first race on a course can drop a player whose shaders are still compiling; later races work.
-    Split screen is held at 30 fps: 2 players run at full speed, 3 or 4 players at ~23 fps in slight slow motion
-    (0.75-0.78x; see [Performance](#performance)).
-  - *Menus:* mode, character and vehicle select screens still differ slightly from the console.
+**Performance and display**
+- **60 fps by default** (~59 fps in a Grand Prix), no frame generation needed; a 30 fps mode is one setting away.
+- **Dynamic frame rate:** when a frame runs long, the game catches up, so races stay at real-time speed.
+- Optional **frame generation**, with a 120 Hz display mode where the TV supports it.
+- **Memory management for the PS5's shared 12 GiB:** idle game memory is compressed and unused textures are
+  dropped first, so long races and Knockout Tours keep going.
 
-## What you need ("You bring")
+**Controls and sound**
+- Up to **4 DualSense controllers**, one per signed-in PS5 user (guest users work).
+- **PlayStation button prompts**, **HD rumble** with adjustable strength, and the light bar shows each player's number.
+- **Live button remapping** from the overlay; the console's language is used by default.
+- **Stereo or 5.1 surround** sound.
 
-1. **Your own *Mario Kart World* dump** from your own Nintendo Switch 2: version **1.8.0** (`exefs/main` build ID
-   `d00e4f399e411d06`) or 1.0.0 (`9e244438c3d8ef1c`), as decrypted `exefs/` and `romfs/` folders or a `.nup` file. A
-   console dump that holds the 1.8.0 update in `updates/` is used as it is, and 1.8.0 is built when both are there.
-2. **A jailbroken PS5** running a homebrew payload loader (`etaHEN` or `elfldr`), `kstuff`, and **ShadowMountPlus 1.7
-   Beta 5** or newer (which mounts and registers `/data/homebrew/PPSA99193` on the home screen). Firmware support
-   follows your jailbreak, `kstuff`, and RADV homebrew environment (see [docs/ps5/ps5.md](docs/ps5/ps5.md)).
-3. **A PC with about 30 GB free** on the same network as the PS5, to build the title from your dump:
-   - **Windows 10 or 11 (64-bit):** nothing else to install, no WSL. The Windows builder carries its own Python, zig
-     and glslc ([Windows steps](#installing-on-windows-no-wsl)).
-   - **Linux x86-64 or WSL2:** nothing else to install either. The Linux builder carries its own Python 3.14, zig and
-     glslc ([Linux steps](#installing-and-updating-on-ps5-linux-or-wsl2)). Building from a source checkout instead
-     needs Python 3.14 or newer and [uv](https://docs.astral.sh/uv/) ([Building from source](#building-from-source)).
+**Multiplayer**
+- **Split screen** for 2-4 players.
+- The game's **local wireless mode over the LAN**: PS5 to PS5, or PS5 to the PC build of the same version.
+- **Online play over the internet** through a lobby server: public rooms, private rooms with invite codes, and a
+  relay for players behind strict NATs. Set `local_wireless = online` and `lobby = <address>:11461` in `mkw.ini`
+  (on the PS5, use the lobby's IP address, not a name), or put an invite code in `net_join`
+  ([details](docs/ps5/multiplayer.md#online-lobby-rooms-invite-codes-relay)).
+- This uses the game's own local wireless mode, not Nintendo's online service, and every player needs the same build.
 
-## Installing on Windows (no WSL)
+**Pit Stop overlay**
+- **Options + touchpad click** opens a controller-first settings menu on any screen.
+- Quick volume, vibration and **performance HUD** rows, every settings category, unlock-all hacks, and pages added by
+  mods.
 
-1. **Put the placeholder title on the PS5.** Unzip `mkw-pit-stop-<version>-ps5-placeholder-PPSA99193.zip` from
-   [**Releases**](https://github.com/exploitizm/mkw-pit-stop/releases) and upload its `PPSA99193` folder to `/data/homebrew/` with an FTP client (FileZilla, WinSCP), so that
-   `/data/homebrew/PPSA99193/eboot.bin` exists. Once ShadowMountPlus registers it, launch **Mario Kart World: Pit
-   Stop**: it shows **Game files missing** and `Console IP: <address> (port 19913)`. Leave that screen open; the PS5
-   receives files only while it is shown.
-   <p align="center"><img src="docs/images/placeholder-ps5.png" width="560" alt="The placeholder title on the PS5: Game files missing, the console's address, and the PC build's step and progress"></p>
-2. **Unpack the builder on the PC.** Download `mkw-pit-stop-<version>-ps5-builder-windows-x86_64.zip`, right-click it,
-   **Properties**, tick **Unblock**, then extract it to a short folder on a drive with 30 GB free, such as
-   `C:\PitStop` (not `Program Files` or OneDrive).
-3. **Build and send.** Run `mkw.exe` from that folder. On **Game files**, choose your dump with **Choose folder** (or
-   **Choose .nup or .nx file**); under **Build for PS5**, type the address from the PS5 screen into **PS5 IP** and
-   press **Build for PS5**. The desktop **Set up** button is not needed for the PS5. Or, from a Command Prompt in that
-   folder:
-   ```bat
-   prepare_ps5.bat --source "D:\Dumps\MKW" --send 192.168.1.50
-   ```
-   <p align="center"><img src="docs/images/launcher-ps5.png" width="560" alt="The PS5 builder's start screen: your copy chosen, the PS5's address typed in, and the Build for PS5 button"></p>
-4. **Start the game.** While the PC builds, the PS5 screen shows its step and progress; it shows **Transfer
-   complete!** when every file has arrived and been checked: press
-   **Cross**, then launch **Mario Kart World: Pit Stop** again.
+**Install and update**
+- **Build on the PS5 itself**, no PC needed, or on a Windows or Linux PC that sends the game over the network.
+- Installs over the network, over FTP, or to a USB drive.
+- The game plays **straight from your dump** (folder or `.nup`): nothing is copied.
+- **Updates keep your saves and settings**; hold **L1 + R1** at start-up to receive an update from the PC, and
+  ProsperoStore updates keep your build.
 
-**Your copy already on the PS5?** Tick **My game files are already on the PS5** and type its folder there (for
-example `/data/mkw`, with `exefs` and `romfs` in it or in its `updates\<version>`): only the game code and
-shaders are sent, and the title finds the game in that folder. The PC still needs your dump to build.
+## Known issues
 
-**No network? Use a USB drive.** In step 3, pick **To a USB drive** and **Choose drive** instead of typing the PS5's
-address: the title is written to `homebrew\PPSA99193` on the drive (**exFAT**, about 25 GB free), and
-ShadowMountPlus finds it there once the drive is plugged into the PS5 (it scans `/mnt/usb0`-`usb7/homebrew/`).
-The placeholder of step 1 is not needed for this; if it is installed, remove `/data/homebrew/PPSA99193` first so
-only one copy of the title is registered. Building again updates only what changed on the drive.
+- **Very long sessions** can still run short of memory: several Knockout Tours in a row are not tested.
+- **Split screen with 3-4 players** is heavy: frames take ~43 ms. With the dynamic frame rate the race keeps its speed
+  at a lower frame rate; it has not been measured there yet.
+- **Online play** has been tested only on one machine so far (loopback), not between homes over the internet.
+- **First multiplayer race on a course** can drop a player whose shaders are still compiling. Later races work.
+- **Sparse texture tiles:** a few stay unloaded from boot, giving minor texture glitches near the start line and a
+  black-and-white race intro.
+- **Menus:** the mode, character and vehicle select screens still differ slightly from the console.
 
-If the PS5 stays on **Waiting for connection**, check the address and that both are on the same network; a failed
-build is explained in `logs/setup.log` beside `mkw.exe`.
+The full list, with what was measured and tried, is in the [PS5 roadmap](docs/ps5/roadmap.md).
 
-**Updating:** hold **L1 + R1** while you launch the title on the PS5: it opens the receiver screen (**Ready to receive
-an update**) instead of the game. Then unpack the new builder over the old folder and build again; only the new game
-code and changed shaders are sent, and your game files, saves and settings stay. A title built before this option
-existed needs the new release's placeholder uploaded over it by FTP once instead (or the update from ProsperoStore);
-the release notes' **Updating** section has the steps. On a USB drive, just build to the drive again.
+## What you need
 
-## Installing and updating on PS5 (Linux or WSL2)
+| | |
+|---|---|
+| **Your game dump** | *Mario Kart World* **1.8.0** (recommended) or 1.0.0, from your own Switch 2, decrypted: `exefs/` + `romfs/` folders, or a `.nup` file. A console dump with the 1.8.0 update in `updates/917504/` works as it is. |
+| **A jailbroken PS5** | A payload loader (`etaHEN` or `elfldr`), `kstuff`, and **ShadowMountPlus 1.7 Beta 5** or newer. Firmware support follows your jailbreak ([details](docs/ps5/ps5.md)). |
+| **A way to copy files** | An FTP client (FileZilla, WinSCP) with an FTP server on the PS5, or an **exFAT** USB drive. |
+| **A PC** *(optional)* | Only if you build on a PC: Windows 10/11 64-bit, or Linux x86-64 / WSL2, about **30 GB** free, on the same network as the PS5. The builders bring their own Python, zig and glslc. |
 
-Because `eboot.bin` links the recompiled game code and `spirv/` holds the game's translated shaders, **no ready-to-run
-`eboot.bin` or `spirv/` is distributed**. You build the `PPSA99193` title folder on your PC from the game-free release
-builder and your own dump. The builder carries its own Python 3.14 (with the modules it needs), zig and glslc: run it
-with that Python, `setup/python/bin/python3`, not your system's `python3`, which may be older or lack the modules.
+<details>
+<summary>Supported build IDs</summary>
 
-1. **Put the placeholder title on the PS5**, as in [Windows step 1](#installing-on-windows-no-wsl): upload the
-   `PPSA99193` folder from `mkw-pit-stop-<version>-ps5-placeholder-PPSA99193.zip` to `/data/homebrew/` and launch
-   **Mario Kart World: Pit Stop**. It shows **Game files missing** and `Console IP: <address> (port 19913)`; leave that
-   screen open.
-2. **Unpack the builder.** Download `mkw-pit-stop-<version>-ps5-builder-linux-x86_64.tar.zst` from
-   [**Releases**](https://github.com/exploitizm/mkw-pit-stop/releases), check its digest against `SHA256SUMS`, and
-   unpack it on Linux or WSL2:
-   ```sh
+`exefs/main` build ID: 1.8.0 = `d00e4f399e411d06`, 1.0.0 = `9e244438c3d8ef1c`. When a dump has both, 1.8.0 is built.
+</details>
+
+## Install
+
+No ready-to-run game is distributed: you install a small **placeholder** title, then build the game from your dump,
+**on the PS5** or **on a PC**. Both give the same result. Full guide: [docs/ps5/installation.md](docs/ps5/installation.md).
+
+### 1. Install the placeholder
+
+1. Download `mkw-pit-stop-<version>-ps5-placeholder-PPSA99193.zip` from
+   [**Releases**](https://github.com/exploitizm/mkw-pit-stop/releases) and unzip it.
+2. Copy its `PPSA99193` folder to `/data/homebrew/` on the PS5, so `/data/homebrew/PPSA99193/eboot.bin` exists.
+3. Let ShadowMountPlus register it, then start **Mario Kart World: Pit Stop**. It shows **Game files missing** and the
+   console's IP address. Leave it open.
+
+<p align="center"><img src="docs/images/placeholder-ps5.png" width="560" alt="The placeholder title on the PS5: Game files missing, the console's address, and the PC build's step and progress"></p>
+
+### 2. Build the game — pick one
+
+#### Option A: on the PS5 (no PC)
+
+> Needs a placeholder with **Build on this PS5**: its screen says *"No PC? Press Triangle to build the game on this
+> PS5 from your dump."* Releases up to 0.3.0 don't have it yet: use option B with those.
+
+1. **Put your dump on the console**, for example `/data/mkw/` over FTP (fastest), or anywhere on an exFAT USB drive.
+   A `.nup` file works too. The game is played from the dump where it is, so **leave it there** afterwards.
+2. On the **Game files missing** screen, press **Triangle**.
+3. Browse to your dump. A folder that holds the game shows **Mario Kart World 1.8.0** (or 1.0.0) next to its name.
+   Open it and press **Square** (for a `.nup`, select the file and press **Cross**).
+
+   | Button | Action |
+   |---|---|
+   | D-pad / left stick | Move (L / R: ten at a time) |
+   | Cross | Open a folder, or choose a `.nup` |
+   | Circle | Up one folder |
+   | Square | Build from the folder you are in |
+
+4. Check the summary (version, folder, ~800 MB free space needed) and press **Cross**.
+5. Wait about **17 minutes** on a base PS5 while it compiles the game code and 11,604 shaders. Keep the screen open.
+6. On **Build complete!**, press **Cross** and start the title again.
+
+#### Option B: on a PC
+
+<details open>
+<summary><b>Windows 10 / 11</b> (no WSL needed)</summary>
+
+1. Download `mkw-pit-stop-<version>-ps5-builder-windows-x86_64.zip`. Right-click it, **Properties**, tick
+   **Unblock**, then extract it to a short folder with 30 GB free, like `C:\PitStop` (not Program Files or OneDrive).
+2. Run `mkw.exe`. The setup wizard finds your PS5 on the network (or type the IP from the PS5 screen), then choose
+   your dump under **Game files**.
+3. Press **Build for PS5**. The PS5 screen shows the progress.
+
+<p align="center"><img src="docs/images/launcher-ps5.png" width="560" alt="The PS5 builder's start screen: your copy chosen, the PS5's address typed in, and the Build for PS5 button"></p>
+
+From a Command Prompt instead:
+
+```bat
+prepare_ps5.bat --source "D:\Dumps\MKW" --send 192.168.1.50
+```
+
+A failed build is explained in `logs/setup.log` next to `mkw.exe`.
+</details>
+
+<details>
+<summary><b>Linux / WSL2</b></summary>
+
+1. Download `mkw-pit-stop-<version>-ps5-builder-linux-x86_64.tar.zst`, check it against `SHA256SUMS`, and unpack it:
+
+   ```bash
    tar --zstd -xf mkw-pit-stop-*-ps5-builder-linux-x86_64.tar.zst
    cd mkw-pit-stop-*
    ```
-3. **Build and send**, pointing at your *Mario Kart World* dump (a folder or a `.nup` file) and the address from the
-   PS5 screen:
-   ```sh
+
+2. Build and send, with the builder's own Python (your system's `python3` may be too old or lack modules):
+
+   ```bash
    ./setup/python/bin/python3 prepare_ps5.py --source /path/to/your/mkw-dump --out ./PPSA99193 --send 192.168.1.50
    ```
-   The script finds your dump's version (1.8.0 or 1.0.0), translates the AArch64 ExeFS to C (`ps5-high144`), compiles
-   and links `eboot.bin` against the prebuilt runtime and PS5 RADV archive, downloads NVIDIA's `nvdisasm` and `ptxas`
-   (pinned by SHA-256) to generate the SM86 instruction spec locally, and translates all 11,561 shaders. The RomFS goes
-   into one `romfs.nup` and the shaders into one `spirv.nup`, which the title reads in place. It then sends the title
-   to the PS5's receiver, which checks every file by SHA-256 and shows the progress on the TV. When the receiver does
-   not answer and the PS5 runs an FTP server (ftpsrv or etaHEN's, port 2121 or 1337), it installs over FTP instead.
-   Without the network, `--usb /path/to/drive` copies the title to `homebrew/PPSA99193` on an exFAT drive (about
-   25 GB free), where ShadowMountPlus finds it.
-4. **Start the game.** When the PS5 shows **Transfer complete!**, press **Cross** and launch **Mario Kart World: Pit
-   Stop** again.
 
-Don't copy `PPSA99193` to the PS5 by hand: it also holds the translator's loose `spirv/` folder (about 46,000 files)
-that the title never reads, since it reads `spirv.nup`. `--send` and `--usb` leave that folder out. If you do copy by
-hand, leave out `spirv/`. How the placeholder, the receiver and the `.nup` packages work is in
-[docs/ps5/ps5.md](docs/ps5/ps5.md#pit-stop-placeholder-and-pc-builder).
+The script detects your version, translates and compiles the game code, translates all shaders, packs the RomFS
+into `romfs.nup` and the shaders into `spirv.nup`, and sends everything to the PS5, which checks each file by SHA-256.
+If the receiver doesn't answer but the PS5 runs an FTP server (port 2121 or 1337), it installs over FTP instead.
 
-**Updating:** hold **L1 + R1** while you launch the title on the PS5, so it opens the receiver screen instead of the
-game (a title built before this option existed: upload the new placeholder over it by FTP first). Then unpack the
-newer builder and run `./setup/python/bin/python3 prepare_ps5.py --send <PS5_IP>` with the same `--work` and `--out`
-directories. Steps whose inputs did not change (such as the RomFS and unchanged shaders) are skipped, and your saves
-(`profile/`) and settings (`mkw.ini`) on the console are kept.
+Don't copy `PPSA99193` to the PS5 by hand: it also holds a loose `spirv/` folder (~46,000 files) the title never
+reads. `--send` and `--usb` leave it out.
+</details>
 
-## Pit Stop settings overlay
+When the PS5 shows **Transfer complete!**, press **Cross** and start **Mario Kart World: Pit Stop** again.
 
-Press **Options + touchpad click** on the DualSense (or **F1** on desktop) from any screen to open **Pit Stop**
-([docs/ps5/pit-stop.md](docs/ps5/pit-stop.md)):
+**Dump already on the PS5?** Tick **My game files are already on the PS5** (Windows) or pass
+`--console-game /data/mkw` (Linux): only the game code and shaders are sent.
+
+**No network?** Choose **To a USB drive** (Windows) or `--usb /path/to/drive` (Linux). The title goes to
+`homebrew/PPSA99193` on an exFAT drive (~25 GB free), where ShadowMountPlus finds it. Skip the placeholder in that
+case, or remove `/data/homebrew/PPSA99193` so only one copy is registered.
+
+## Update
+
+Your saves and `mkw.ini` settings are always kept. Full guide: [docs/ps5/updating.md](docs/ps5/updating.md).
+
+| You want to… | Do this |
+|---|---|
+| **Install a new Pit Stop release** (built on the PS5) | Copy the new placeholder's `PPSA99193` folder over `/data/homebrew/PPSA99193`, start the title, press **Triangle**, choose the same dump, **Square**, **Cross**. |
+| **Install a new Pit Stop release** (built on a PC) | Hold **L1 + R1** while starting the title to open the receiver (**Ready to receive an update**). Unpack the new builder over the old one and build again: only changed files are sent. |
+| **Move to a newer game version** (e.g. 1.0.0 → 1.8.0) | Add the update to your dump (`updates/917504/` beside the base game, or a `.nup` with it) and build again. The newest version found is built. |
+| **Move your dump** (e.g. USB → internal) | Move it, then build again from its new place on the PS5. |
+
+> A title built before the **L1 + R1** option existed needs the new placeholder copied over it by FTP once (or the
+> update from ProsperoStore). On a USB drive, just build to the drive again.
+
+## The Pit Stop overlay
+
+Press **Options + touchpad click** (or **F1** on PC) on any screen ([design notes](docs/ps5/pit-stop.md)).
 
 | Control | Action |
 |---|---|
-| **Options + touchpad click** | Open or close Pit Stop from any screen |
-| **D-pad / Left stick Up & Down** | Move one row |
-| **D-pad / Left stick Left & Right** | Adjust the focused setting (Off/On or step value) |
-| **Circle / Cross** | Confirm / Back (follows your Nintendo or Xbox button layout) |
-| **L1 / R1** | Previous / Next category inside **All settings** |
+| **Options + touchpad click** | Open / close |
+| **Up / Down** (d-pad or left stick) | Move one row |
+| **Left / Right** | Change the setting |
+| **Cross / Circle** | Confirm / Back (follows your Nintendo or Xbox layout) |
+| **L1 / R1** | Previous / next category in **All settings** |
 
-- **Quick rows** on the first screen adjust **Master volume** (0–100%), **Vibration strength** (0–300%), and
-  **Performance HUD** (Off, FPS, Full) live.
-- **All settings** opens **Display**, **Graphics**, **Controls** (with live per-action button capture), **Audio**,
-  **General**, **Advanced**, **Hacks** (unlock all drivers, vehicles, stickers and Special Cup) and **Multiplayer**.
-  Changes save automatically to `/app0/mkw.ini`.
+- **Quick rows:** Master volume (0-100%), Vibration strength (0-300%), Performance HUD (Off, FPS, Full).
+- **All settings:** Display, Graphics, Controls (live button remapping), Audio, General, Advanced, Multiplayer, and
+  **Hacks** (dynamic frame rate, unlock all drivers, vehicles, stickers and the Special Cup). Mods can add pages.
+- Changes save automatically to `mkw.ini` in the title folder.
 
-## Playing on PC (Linux and Windows)
+## Troubleshooting
 
-From upstream [mkw-recomp](https://github.com/adriadam10/mkw-recomp):
-
-<p align="center">
-  <img src="docs/images/launcher-files.png" width="400" alt="The start screen's Game files page before the setup">
-  <img src="docs/images/launcher-main.png" width="400" alt="The start screen once the game is set up">
-</p>
-
-1. Dump Mario Kart World 1.0.0 or 1.8.0 from your Switch 2 (`exefs/` and `romfs/`, decrypted).
-2. Download the PC launcher from [mkw-recomp Releases](https://github.com/adriadam10/mkw-recomp/releases): on Linux the
-   `.AppImage` (keeps the game it builds in `~/.local/share/mkw-recomp`; glibc 2.31 or newer), on Windows the `.zip`.
-   Either needs about 30 GB free.
-3. Run the AppImage or `mkw.exe`, open **Game files**, point it at your dump and press **Prepare**, then **Play**.
-
-## Building from source
-
-### PS5 native target (`PPSA99193`)
-
-From a source checkout, the tools need Python 3.14 or newer and the modules pinned in `uv.lock` (`lz4`, `capstone`,
-`pyelftools`, `zstandard` and others): run `uv sync` once, then run each tool with `uv run python` in place of the
-`python3` below (or activate `.venv`). An older Python stops at the first f-string with a backslash
-(`recomp/patches.py`), and a Python without the modules at `import lz4`.
-
-See [docs/ps5/ps5.md](docs/ps5/ps5.md) and [tools/ps5/README.md](tools/ps5/README.md) for the pinned `PS5_VulkanTemplate`,
-`PS5_Vulkan`, `PS5_Mesa` and `PS5_PayloadSDK` checkouts:
-
-```sh
-python3 recomp/gen.py --exefs "$MKW_GAME/exefs" --guest-layout ps5-high144 \
-    --out build/ps5-game/generated --patches recomp/patches-mkw.txt
-python3 tools/shaders/extract.py && python3 tools/shaders/translate.py
-python3 tools/ps5/build_game.py --stack "$stack" --include "$headers" \
-    --generated build/ps5-game/generated --exefs "$MKW_GAME/exefs"
-python3 tools/ps5/deploy.py <PS5_IP> --game
-```
-
-To pack a game-free PS5 builder release from the runtime inventory (`--inventory`):
-
-```sh
-python3 tools/ps5/build_game.py --stack "$stack" --include "$headers" --inventory
-python3 tools/ps5/release_ps5.py --stack "$stack" --version 0.1.0
-```
-
-### Linux and Windows host builds
-
-Details in [tools/build/README.md](tools/build/README.md):
-
-```sh
-python3 recomp/gen.py --exefs game/exefs --out build/generated --jobs 8 --patches recomp/patches-mkw.txt
-python3 tools/shaders/extract.py && python3 tools/shaders/translate.py
-python3 tools/build/build.py              # build/mkw; --target windows builds mkw.exe with llvm-mingw
-build/mkw
-```
-
-| Folder | Contents |
+| What you see | What to do |
 |---|---|
-| [recomp/](recomp/README.md) | The generator: AArch64 → C |
-| [rlift/](rlift/README.md) | `rlift`, the generator in C (byte-identical to `recomp/gen.py`), for building on the PS5 without Python |
-| [ps5build/](ps5build/README.md) | The code half of a PS5 build in one process (lift, compile, link, sign, all in memory), for building on the PS5 |
-| [ps5link/](ps5link/README.md) | `ps5link`, the PS5 module writer and fake-SELF signer in C (byte-identical to PS5_Vulkan's GPL tool), for linking on the PS5 |
-| [runtime/](runtime/README.md) | What plays the console: kernel, memory, SDK replacements, NVN2 over Vulkan, audio, input, Pit Stop and launcher |
-| [sm86/](sm86/README.md) | The shader translator: SM86 SASS → GLSL → SPIR-V |
-| [tools/](tools/README.md) | Analysis, setup, build, PS5 packaging, game runs and diagnostics |
-| [tests/](tests/README.md) | Tests without the game or a GPU, in the CI on Linux and Windows |
-| [docs/](docs/README.md) | PS5 architecture, Pit Stop, research, sources, roadmap and performance |
-| [i18n/](i18n/README.md) | The menu's texts as gettext files (`mkw.pot`, one `.po` per language) |
-| [server/](server/README.md) | The lobby server for online local-wireless play (`server/lobby`) |
-| `.github/` | CI, issue and pull request templates |
+| No **Triangle** line on the placeholder | That placeholder has no builder. Use a newer release, or build on a PC. |
+| The folder list shows no game | Open the folder that holds `exefs/` and `romfs/` (or `updates/`), or select the `.nup`. |
+| "an incomplete copy" / "another version's than its exefs/main" | `romfs/` is missing files, or `exefs/` and `romfs/` come from different versions: copy both again from one dump. |
+| **Game files missing** again after a build | The dump was moved, renamed or unplugged. Put it back, or build again from its new place. |
+| PC builder stuck on **Waiting for connection** | Check the IP, and that the PC and PS5 are on the same network. |
 
-At the root: `pyproject.toml` and `uv.lock` (the Python environment of the tools), `Makefile` (shortcuts for the
-release and CI flows), `.gitignore`, `.gitattributes` (the lists every pull request appends to merge as a
-union), `LICENSE`, `CONTRIBUTING.md`, `CHANGELOG.md` (each release's changes, its notes), `AGENTS.md` (a guide for
-coding agents).
+More cases in [docs/ps5/installation.md](docs/ps5/installation.md#when-something-goes-wrong).
 
 ## Performance
 
-On a base PS5, Mario Kart World 1.8.0, a Grand Prix race benchmark (`tools/ps5/bench.py`, 210 s of racing, 1080p,
-frame generation off):
+Base PS5, game 1.8.0, Grand Prix benchmark (`tools/ps5/bench.py`, 210 s of racing, 1080p, frame generation off):
+
+| Build | Average | 1% low | Notes |
+|---|---|---|---|
+| **`main` after PR #65** (03/12/2026) | **16.9 ms (59.3-59.4 fps)** | **43.8-45.1 fps** | Runtime PGO + ThinLTO, texture heap fixes; two runs |
+| `main` 30/11/2026 | 16.8 ms (59.5-59.6 fps) | 43.1-43.8 fps | Three runs, race speed 0.97x |
+| 0.3.0 code (24/11/2026) | 17.0 ms (58.8 fps) | 43.1 fps | Race speed 0.98x |
+
+**Split screen** (24/11/2026, held at 30 fps, before the dynamic frame rate): 2 players 30.0 fps at full speed,
+3 players 23.3 fps (0.78x), 4 players 22.7 fps (0.75x). With the dynamic frame rate (27/11/2026): 1 player 57.6 fps
+and 2 players 45.4 fps, both at full speed.
+
+About 2% of race frames take over 20 ms, where a course streams in new textures; they set the 1% low. What was
+measured and what is left: [roadmap](docs/ps5/roadmap.md), [frame rate notes](docs/ps5/ps5.md#frame-rate). PC
+numbers: [docs/project/performance.md](docs/project/performance.md).
+
+<details>
+<summary>Full benchmark history</summary>
 
 | Date | Frame rate setting | Average frame time | Typical frame | 1% low | Race speed |
 |---|---|---|---|---|---|
-| 03/12/2026 | 60 fps (the default) | 17.1–17.3 ms (57.7–58.5 fps) | (not logged) | 35.5–38.1 fps | 0.97x |
-| 30/11/2026 | 60 fps (the default) | 16.8 ms (59.5–59.6 fps) | 16.7 ms (at the cap) | 43.1–43.8 fps | 0.97x |
+| 03/12/2026, after PR #65 | 60 fps (the default) | 16.9 ms (59.3-59.4 fps) | (not logged) | 43.8-45.1 fps | (not logged) |
+| 03/12/2026, before PR #65 | 60 fps (the default) | 17.1-17.3 ms (57.7-58.5 fps) | (not logged) | 35.5-38.1 fps | 0.97x |
+| 30/11/2026 | 60 fps (the default) | 16.8 ms (59.5-59.6 fps) | 16.7 ms (at the cap) | 43.1-43.8 fps | 0.97x |
 | 24/11/2026 | 60 fps (the default) | 17.0 ms (58.8 fps) | 16.7 ms (at the cap) | 43.1 fps | 0.98x |
 | 22/11/2026 | 60 fps (the default) | 17.1 ms (58.5 fps) | 16.8 ms | 42.1 fps | 0.97x |
-| 20/11/2026 | 60 fps (the new default) | 17.0–17.4 ms (57–59 fps) | 16.7 ms (at the cap) | 35–41 fps | 0.95–0.98x |
+| 20/11/2026 | 60 fps (the new default) | 17.0-17.4 ms (57-59 fps) | 16.7 ms (at the cap) | 35-41 fps | 0.95-0.98x |
 | 16/11/2026 | 30 fps (the previous default) | 33.3 ms | 33.3 ms | | 1.00x |
 
-The 03/12 row is three runs of `main` at `ps5-0.3.0-187-g0398b335` (after PRs #59 and #62) as it ships, without
-`MKW_TRACE=perf`: 0.1% low 25.8–27.2 fps, worst frame 178–180 ms, 19–27 of ~12,200 frames over 33.3 ms (7–8 over
-50 ms); all three ran to the end. It is a regression from 30/11, not a slower console: a control run of the 30/11
-build on the same console the same morning gave 16.80 ms and a 1% low of 43.9 fps, as on 30/11. The cause is not
-found yet. The 30/11 row is three runs of `main` at `ps5-0.3.0-112-g39a6772c` (after the CCX pinning fix, PR #52) as it ships,
-without `MKW_TRACE=perf`: 0.1% low 22.7–23.8 fps, worst frame 177–199 ms, 23–24 of ~12,500 frames over 33.3 ms (7–8
-over 50 ms); all three ran to the end. The 24/11 row is one run of `main` at `ps5-0.2.1-31-g23b2024` (with the memory
-fixes for issue 11: shadow maps, texture pressure eviction and cold memory packing): 0.1% low 21.9 fps, worst frame
-63.7 ms, 38 of 12,348 frames over 33.3 ms. The 22/11 row is one run of `main` at `v0.1.17-153-g30b6f62` (after the
-0.1.17 merge and the partial texture re-uploads): 0.1% low 25.8 fps, worst frame 77.6 ms, 21 of 12,279 frames over
-33.3 ms.
+- **03/12, after PR #65:** two runs of the fix build (`ARM_DEFER_MAX` back to 1 MiB, texture heap discards in runs,
+  runtime PGO + ThinLTO). It fixed the regression of the row below.
+- **03/12, before PR #65:** three runs of `main` at `ps5-0.3.0-187-g0398b335` (after PRs #59 and #62), without
+  `MKW_TRACE=perf`: 0.1% low 25.8-27.2 fps, worst frame 178-180 ms, 19-27 of ~12,200 frames over 33.3 ms. A control
+  run of the 30/11 build on the same console the same morning gave 16.80 ms and 43.9 fps, so it was the code; the
+  cause was the 8 MiB deferred-arm limit.
+- **30/11:** three runs of `main` at `ps5-0.3.0-112-g39a6772c` (after the CCX pinning fix, PR #52), without
+  `MKW_TRACE=perf`: 0.1% low 22.7-23.8 fps, worst frame 177-199 ms, 23-24 of ~12,500 frames over 33.3 ms.
+- **24/11:** one run of `ps5-0.2.1-31-g23b2024` (memory fixes for issue 11): 0.1% low 21.9 fps, worst frame 63.7 ms.
+- **22/11:** one run of `v0.1.17-153-g30b6f62` (after the 0.1.17 merge): 0.1% low 25.8 fps, worst frame 77.6 ms.
+- Rows before 30/11 were measured with `MKW_TRACE=perf` on, which costs a little.
 
-The rows before 30/11 come from benchmark races with the runtime's performance logging on (`MKW_TRACE=perf`, which
-costs a little). Menus, time trials, long sessions and other courses have not been played at the new default yet.
-
-**Split screen** as it ships, held at 30 fps (24/11/2026, the same benchmark and build as the 24/11 1-player row
-above, `ps5-0.2.1-31-g23b2024`; every player is driven by a script):
+**Split screen at the 30 fps cap** (24/11/2026, `ps5-0.2.1-31-g23b2024`, every player scripted):
 
 | Players | Average frame time | Typical frame | 1% low | 0.1% low | Worst frame | Race speed |
 |---|---|---|---|---|---|---|
@@ -285,11 +290,7 @@ above, `ps5-0.2.1-31-g23b2024`; every player is driven by a script):
 | 3 | 43.0 ms (23.3 fps) | 43.6 ms | 17.3 fps | 13.3 fps | 87 ms | 0.78x |
 | 4 | 44.1 ms (22.7 fps) | 44.8 ms | 16.9 fps | 11.1 fps | 105 ms | 0.75x |
 
-At 30 fps the game counts every frame as 1/30 s, so 3 and 4 players, whose frames take ~43-44 ms, run at about three
-quarters of real time.
-
-Before the cap (22/11/2026, the split-screen cap off, i.e. at 60 fps, one build for all four runs,
-`ps5-0.1.0-12-g77aae4a`):
+**Split screen uncapped at 60 fps** (22/11/2026, `ps5-0.1.0-12-g77aae4a`):
 
 | Players | Average frame time | Typical frame | 1% low | 0.1% low | Worst frame | Race speed |
 |---|---|---|---|---|---|---|
@@ -298,39 +299,117 @@ Before the cap (22/11/2026, the split-screen cap off, i.e. at 60 fps, one build 
 | 3 | 41.9 ms (23.9 fps) | 42.2 ms | 19.5 fps | 14.3 fps | 99 ms | 0.40x |
 | 4 | 41.9 ms (23.9 fps) | 42.7 ms | 19.2 fps | 14.2 fps | 99 ms | 0.40x |
 
-At 60 fps the game counts every frame as 1/60 s, so frames slower than that make the race slow motion: 2 players ran
-at about three quarters of real time, 3 and 4 at under half. So split screen on the PS5 is now held at 30 fps
-(`split_fps = 30` in the PS5 profile; `same` follows the frame rate setting), where a frame has 33.3 ms at full speed.
+Without the dynamic frame rate, the game counts every frame as 1/60 s (or 1/30 s at the cap), so slower frames make
+the race run in slow motion. The 30 fps split-screen cap is now an off-by-default hack (`split_fps`); the dynamic
+frame rate (`MKW_DYN_FPS`, on in the PS5 profile) keeps the race at full speed instead.
+</details>
 
-About 2% of race frames take over 20 ms: they are where a course streams in new textures, and they set the 1% lows
-and the slight slow motion. What was measured and what is left is in
-[docs/ps5/roadmap.md](docs/ps5/roadmap.md) and [docs/ps5/ps5.md](docs/ps5/ps5.md#frame-rate); PC numbers are in
-[docs/project/performance.md](docs/project/performance.md).
+## Playing on PC
+
+From upstream [mkw-recomp](https://github.com/adriadam10/mkw-recomp):
+
+1. Dump Mario Kart World 1.0.0 or 1.8.0 from your Switch 2 (`exefs/` and `romfs/`, decrypted).
+2. Download the launcher from [mkw-recomp Releases](https://github.com/adriadam10/mkw-recomp/releases): the
+   `.AppImage` on Linux (glibc 2.31+), the `.zip` on Windows. About 30 GB free is needed.
+3. Run it, open **Game files**, point it at your dump, press **Prepare**, then **Play**.
+
+<p align="center">
+  <img src="docs/images/launcher-files.png" width="400" alt="The start screen's Game files page before the setup">
+  <img src="docs/images/launcher-main.png" width="400" alt="The start screen once the game is set up">
+</p>
+
+## Building from source
+
+<details>
+<summary>PS5 title (<code>PPSA99193</code>)</summary>
+
+From a source checkout the tools need **Python 3.14+** and the modules in `uv.lock`: run `uv sync` once, then use
+`uv run python` in place of `python3` below. The pinned `PS5_VulkanTemplate`, `PS5_Vulkan`, `PS5_Mesa` and
+`PS5_PayloadSDK` checkouts are described in [docs/ps5/ps5.md](docs/ps5/ps5.md) and [tools/ps5/README.md](tools/ps5/README.md).
+
+```bash
+python3 recomp/gen.py --exefs "$MKW_GAME/exefs" --guest-layout ps5-high144 \
+    --out build/ps5-game/generated --patches recomp/patches-mkw.txt
+python3 tools/shaders/extract.py && python3 tools/shaders/translate.py
+python3 tools/ps5/build_game.py --stack "$stack" --include "$headers" \
+    --generated build/ps5-game/generated --exefs "$MKW_GAME/exefs"
+python3 tools/ps5/deploy.py <PS5_IP> --game
+```
+
+To pack a game-free builder release (the runtime is built with ThinLTO, and with PGO when `build/pgo/rt.profdata`
+exists; `release_ps5.py` refuses a runtime built without them):
+
+```bash
+python3 tools/ps5/build_game.py --stack "$stack" --include "$headers" --inventory
+python3 tools/ps5/release_ps5.py --stack "$stack" --version 0.1.0
+```
+</details>
+
+<details>
+<summary>Linux and Windows desktop builds</summary>
+
+Details in [tools/build/README.md](tools/build/README.md):
+
+```bash
+python3 recomp/gen.py --exefs game/exefs --out build/generated --jobs 8 --patches recomp/patches-mkw.txt
+python3 tools/shaders/extract.py && python3 tools/shaders/translate.py
+python3 tools/build/build.py              # build/mkw; --target windows builds mkw.exe with llvm-mingw
+build/mkw
+```
+</details>
+
+### Repository layout
+
+| Folder | Contents |
+|---|---|
+| [recomp/](recomp/README.md) | The generator: AArch64 → C |
+| [rlift/](rlift/README.md) | `rlift`, the generator in C (byte-identical to `recomp/gen.py`), for building on the PS5 without Python |
+| [ps5build/](ps5build/README.md) | The code half of a PS5 build in one process (lift, compile, link, sign, all in memory), for building on the PS5 |
+| [ps5link/](ps5link/README.md) | `ps5link`, the PS5 module writer and fake-SELF signer in C (byte-identical to PS5_Vulkan's GPL tool) |
+| [runtime/](runtime/README.md) | What plays the console: kernel, memory, SDK replacements, NVN2 over Vulkan, audio, input, Pit Stop and launcher |
+| [sm86/](sm86/README.md) | The shader translator: SM86 SASS → GLSL → SPIR-V |
+| [tools/](tools/README.md) | Analysis, setup, build, PS5 packaging, game runs and diagnostics |
+| [tests/](tests/README.md) | Tests without the game or a GPU, in the CI on Linux and Windows |
+| [docs/](docs/README.md) | PS5 install and update guides, architecture, Pit Stop, research, sources, roadmap and performance |
+| [i18n/](i18n/README.md) | The menu's texts as gettext files (`mkw.pot`, one `.po` per language) |
+| [server/](server/README.md) | The lobby server for online local-wireless play (`server/lobby`) |
+| `.github/` | CI, issue and pull request templates |
+
+At the root: `pyproject.toml` and `uv.lock` (the tools' Python environment), `Makefile` (release and CI shortcuts),
+`.gitignore`, `.gitattributes` (lists every pull request appends to, merged as a union), `LICENSE`,
+`CONTRIBUTING.md`, `CHANGELOG.md` (each release's notes) and `AGENTS.md` (a guide for coding agents).
 
 ## Reporting bugs
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). Report PS5 issues on [this fork's issues](https://github.com/exploitizm/mkw-pit-stop/issues) and attach the console kernel log (`klog`, prefixed with
-`[Mario Kart World: Pit Stop]`) and `logs/setup.log` from the PC builder. For desktop issues, attach `logs/mkw.log` and
-`logs/setup.log`. Never attach game files, dumps, or `eboot.bin` binaries built from your dump.
+Open an issue on [this fork's issue tracker](https://github.com/exploitizm/mkw-pit-stop/issues) (see
+[CONTRIBUTING.md](CONTRIBUTING.md)) and attach:
+
+- the console kernel log (`klog`, lines starting with `[Mario Kart World: Pit Stop]`),
+- `logs/setup.log` from the builder folder, if you built on a PC,
+- for PC issues, `logs/mkw.log` and `logs/setup.log`.
+
+Never attach game files, dumps, or an `eboot.bin` built from your dump.
 
 ## Licenses, credits and disclaimer
 
-This repository's source code is under the [MIT License](LICENSE) (`Copyright (c) 2026 Adrià`).
+The source code here is under the [MIT License](LICENSE) (`Copyright (c) 2026 Adrià`).
 
-**The PS5 release files are GPL-3.0-or-later.** Every PS5 title links the payload SDK fork's platform layer and
-`PS5_Vulkan`'s start-up code (GPL-3.0-or-later), so the placeholder title, the builder's `ps5-bundle/` and every title
-you build with them are under GPL-3.0-or-later as a whole; mkw-recomp's own code stays MIT. Each release carries
-`LEGAL.txt` and `licenses/` (every part with its licence, copyright and source revision) and attaches the complete
-source of every part as `source/*.tar.gz` (`source/SOURCES.txt`), made by
+**PS5 release files are GPL-3.0-or-later.** Every PS5 title links the payload SDK fork's platform layer and
+`PS5_Vulkan`'s start-up code (GPL-3.0-or-later), so the placeholder, the builder's `ps5-bundle/` and every title built
+with them are GPL-3.0-or-later as a whole; mkw-recomp's own code stays MIT. Each release carries `LEGAL.txt`,
+`licenses/` and the complete source of every part (`source/*.tar.gz`, listed in `source/SOURCES.txt`), made by
 [tools/ps5/release_notices.py](tools/ps5/release_notices.py).
 
-- **Upstream project:** [**mkw-recomp**](https://github.com/adriadam10/mkw-recomp) by Adrià — the AArch64→C lifter,
-  Switch 2 kernel and `nn::*` SDK replacements, NVN2-over-Vulkan renderer, and offline SM86→SPIR-V shader translator.
+<details>
+<summary>Credits</summary>
+
+- **Upstream:** [**mkw-recomp**](https://github.com/adriadam10/mkw-recomp) by Adrià: the AArch64 → C lifter, Switch 2
+  kernel and `nn::*` SDK replacements, the NVN2-over-Vulkan renderer and the offline SM86 → SPIR-V shader translator.
 - **MIT and permissive projects** (`LICENSE.*` files in [recomp/](recomp/), [runtime/](runtime/),
   [sm86/decode/](sm86/decode/) and [runtime/third_party/](runtime/third_party/README.md)):
   [totk-pc-recomp](https://github.com/valentderah/totk-pc-recomp) and its Linux port,
   [SavageWindRecomp](https://github.com/Revivedx/SavageWindRecomp),
-  [DocumentSASS](https://github.com/0xD0GF00D/DocumentSASS) and
+  [DocumentSASS](https://github.com/0xD0GF00D/DocumentSASS),
   [nvsass-disassembler](https://github.com/reoLantern/nvsass-disassembler),
   [Ryujinx](https://git.ryujinx.app/ryubing/ryujinx), [Mesa NAK](https://gitlab.freedesktop.org/mesa/mesa/-/tree/main/src/nouveau/compiler),
   [mario-kart-world-save-editor](https://github.com/Ca1nM/mario-kart-world-save-editor), Dear ImGui,
@@ -340,13 +419,12 @@ source of every part as `source/*.tar.gz` (`source/SOURCES.txt`), made by
   Willems and Mihawk), [PS5_Mesa](https://github.com/mihawk-99/PS5_Mesa) (MIT, RADV for PS5),
   [PS5_Vulkan](https://github.com/mihawk-99/PS5_Vulkan) and [PS5_PayloadSDK](https://github.com/mihawk-99/PS5_PayloadSDK)
   (GPL-3.0-or-later, Mihawk and [John Törnblom / ps5-payload-dev](https://github.com/ps5-payload-dev/sdk)), and
-  [ShadowMountPlus](https://github.com/drakmor/shadowMountPlus). When linked into a PS5 title with the payload SDK
-  platform layer and `PS5_Vulkan` CRT/stubs, the combined PS5 title binary is covered by GPL-3.0-or-later
-  (`LEGAL.txt` and `licenses/` inside the built title).
+  [ShadowMountPlus](https://github.com/drakmor/shadowMountPlus).
 - **Research and design ideas only** (no code copied from GPL or unlicensed projects): eden-nx2, Hookshot,
-  PS5_Hookshot, EglantinePS5, AnyPS5, prosper, and shadPS4. Every source is documented in
+  PS5_Hookshot, EglantinePS5, AnyPS5, prosper and shadPS4. Every source is listed in
   [docs/project/research.md](docs/project/research.md#sources).
+</details>
 
 **Disclaimer:** *Mario Kart World* and *Mario* are trademarks of Nintendo. "PlayStation" and "PS5" are trademarks of
 Sony Interactive Entertainment Inc. This project is not affiliated with or endorsed by Nintendo, Sony Interactive
-Entertainment, or any game publisher, contains no game code, shaders or assets, and does not help to obtain them.
+Entertainment or any game publisher, contains no game code, shaders or assets, and does not help to obtain them.
