@@ -253,6 +253,7 @@ static const CfgRow rows[] = {
     K("ASTC_BC7"),
     K("ASTC_BC_ARRAYS"),
     K("ASTC_BC_CHECK"),
+    K("ASTC_BUD_SEEN"),
     K("ASTC_ERRORS"),
     K("ASTC_ERRORS_LAG"),
     K("ASTC_FRAME_TEXELS"),

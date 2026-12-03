@@ -315,6 +315,8 @@ extern _Thread_local int tex_pf_thread, tex_pf_failed;
 extern _Thread_local int tex_churn_cause;
 void tex_churn_gone(const Tex *e);
 void tex_churn_made(const TexKey *k, int mirrored, uint64_t create_ns, uint64_t vma_ns);
+int tex_churn_recent(const TexKey *k, uint32_t within_ms);   // its entry destroyed less than within_ms ago
+void tex_churn_deferred(const TexKey *k, const nvn_texdesc *d, uint64_t texels, int why, uint64_t frame);   // under tex_lock; why: VK_TD_*
 // vk_tex_image.c: the texture pools' VMA statistics, summed over memory types: [0] mir_pool, [1] rt_pool, [2] tex_pool
 void tex_pool_stats(VmaDetailedStatistics out[3]);
 // vk_tex_image.c: the render targets MKW_RT_RECYCLE keeps, as (device memory, bytes); how many, at most cap

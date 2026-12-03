@@ -127,6 +127,24 @@ static void churn_log(const char *label) {
                           (unsigned long long)b[3]);
         }
     rt_log("%s", line);
+    uint64_t d[VK_TD_N][VK_TD_WHY], t[VK_TD_N] = {0}, all = 0;
+    for (int k = 0; k < VK_TD_N; k++)
+        for (int w = 0; w < VK_TD_WHY; w++) d[k][w] = c.def[k][w] - churn0.def[k][w], t[k] += d[k][w], all += d[k][w];
+    if (!all) return;
+    static const char *const cn[VK_TD_N] = {"never made", "gone >30s", "made before, record lost"};
+    o = snprintf(line, sizeof line, "bench: astc deferred %s: %llu texture-frames in %llu episodes", label,
+                 (unsigned long long)all, (unsigned long long)(c.def_episodes - churn0.def_episodes));
+    for (int k = 0; k < VK_TD_N && o < (int)sizeof line; k++)
+        o += snprintf(line + o, sizeof line - o, "; %s %llu (small cap %llu, large cap %llu, texel cap %llu)", cn[k],
+                      (unsigned long long)t[k], (unsigned long long)d[k][0], (unsigned long long)d[k][1],
+                      (unsigned long long)d[k][2]);
+    if (o < (int)sizeof line)
+        snprintf(line + o, sizeof line - o, "; levels 1: %llu (%.1f M texels) 2: %llu more: %llu (both %.1f M texels, "
+                 "%.1f M two levels lower)", (unsigned long long)(c.def_lv[0] - churn0.def_lv[0]),
+                 (c.def_tx_one - churn0.def_tx_one) / 1e6, (unsigned long long)(c.def_lv[1] - churn0.def_lv[1]),
+                 (unsigned long long)(c.def_lv[2] - churn0.def_lv[2]), (c.def_tx - churn0.def_tx) / 1e6,
+                 (c.def_tx_drop - churn0.def_tx_drop) / 1e6);
+    rt_log("%s", line);
 }
 
 // The block census (vk.h VkTexBlocks), with the churn line: what whole-block eviction could give back.

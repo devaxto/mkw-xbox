@@ -598,11 +598,17 @@ void vk_tex_astc_deferred(uint64_t *lookups, uint64_t *frames);
 // the same texture (same key) was created again, and what creating entries cost. Since start.
 enum { VK_TC_OTHER, VK_TC_GOV, VK_TC_OOM, VK_TC_REL, VK_TC_OVERWRITTEN, VK_TC_PRESSURE, VK_TC_PURGE, VK_TC_COMPACT, VK_TC_N };
 enum { VK_TC_AGES = 4 };   // created again within 1 s, 5 s, 30 s, later
+enum { VK_TD_NEVER, VK_TD_OLD, VK_TD_LOST, VK_TD_N };        // deferred key: never made; gone >30 s ago; made before, record overwritten
+enum { VK_TD_SMALL, VK_TD_LARGE, VK_TD_TEXELS, VK_TD_WHY };  // the cap it hit: small count, large count, texels
 typedef struct {
     uint64_t made, made_mir;                 // entries created; of them mirrored
     uint64_t create_ns, vma_ns, vma_n;       // create_tex time summed over its threads; of it vma_image's (first try)
     uint64_t gone[VK_TC_N][2];               // mirrored entries destroyed, by cause, [live, released by the game]
     uint64_t back[VK_TC_N][2][VK_TC_AGES];   // of them created again, by how soon
+    // MKW_ASTC_FRAME_TEXELS' zero stand-ins (by_id), each texture counted once per frame: why it was not exempt and
+    // which cap it hit, its levels (1, 2, more), L0 texels of those with levels, the same two levels lower, texels of
+    // the single-level ones; episodes: a texture's runs of consecutive such frames
+    uint64_t def[VK_TD_N][VK_TD_WHY], def_lv[3], def_tx, def_tx_drop, def_tx_one, def_episodes;
 } VkTexChurn;
 void vk_tex_churn(VkTexChurn *out);
 // Block census (vk_tex_evict.c, takes tex_lock): the texture pools' VMA blocks, and for mir_pool how many 16 MiB blocks

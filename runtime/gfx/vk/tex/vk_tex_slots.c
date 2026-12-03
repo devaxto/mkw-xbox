@@ -258,6 +258,17 @@ static uint64_t astc_budget_texels(const tex_t *t, int *is_small) {
     return tx ? tx : 1;
 }
 
+// MKW_ASTC_BUD_SEEN (default 1; 0 as before, "ab"): a texture whose entry was destroyed in the last 30 s (evicted,
+// trimmed, compacted, released) is made at once, outside the budget. It was on screen a moment ago, and deferring it
+// drew the zero stand-in where it had been: the black and white scenery flashes the user saw in ko-watch1
+// (03/12/2026), where the budget deferred 358k lookups in 3,699 frames and the governor's evictions came back 12,291
+// times within 1 s. The budget keeps pacing what nobody has seen yet (zone entries, a new course's first frames).
+static int astc_budget_seen_exempt(const TexKey *k) {
+    static int on = -1;
+    if (on < 0) on = rt_knob("ASTC_BUD_SEEN", "1");
+    return RT_KNOB_ON(on) && tex_churn_recent(k, 30000);
+}
+
 static int astc_budget_try(uint64_t tx, int is_small, uint32_t *cnt, uint32_t *scnt, uint64_t *used) {
     uint64_t lim = astc_budget_limit();
     if (!lim || !tx) return 1;
@@ -302,12 +313,14 @@ static const VkTexImage *by_id(int id, view_t *view, int *has_view, int sampled)
             if (btx) {
                 TexKey bk;
                 make_key(&s->t, &bk);
-                if (!nvn_hm_get(&by_key, &bk) && !nvn_hm_get(&by_addr, &bk.addr)) {
+                if (!nvn_hm_get(&by_key, &bk) && !nvn_hm_get(&by_addr, &bk.addr) && !astc_budget_seen_exempt(&bk)) {
                     astc_budget_sync_frame();
                     if (!astc_budget_try(btx, bsmall, &astc_bud_cnt, &astc_bud_scnt, &astc_bud_tx)) {
                         astc_bud_def++;
                         __atomic_add_fetch(&astc_bud_byid_total, 1, __ATOMIC_RELAXED);
                         if (!astc_bud_byid_def++) __atomic_add_fetch(&astc_bud_byid_frames, 1, __ATOMIC_RELAXED);
+                        tex_churn_deferred(&bk, &s->t.d, btx, bsmall ? VK_TD_SMALL : astc_bud_cnt >= ASTC_BUD_MAX_COUNT
+                                           ? VK_TD_LARGE : VK_TD_TEXELS, astc_bud_frame);
                         if (view) *view = s->v;
                         if (has_view) *has_view = s->has_view;
                         return NULL;   // zero stand-in this frame; precheck_make/by_id creates it on a following frame
@@ -536,7 +549,7 @@ int vk_texture_precheck_make(const uint32_t *ids, int n, uint32_t ep, uint64_t *
         if (bud_on) {
             int bsmall = 0;
             uint64_t btx = astc_budget_texels(&s->t, &bsmall);
-            if (btx && !astc_budget_try(btx, bsmall, &tmp_cnt, &tmp_scnt, &tmp_tx)) {
+            if (btx && !astc_budget_seen_exempt(&k) && !astc_budget_try(btx, bsmall, &tmp_cnt, &tmp_scnt, &tmp_tx)) {
                 def_here++;
                 continue;
             }

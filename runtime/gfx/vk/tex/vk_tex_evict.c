@@ -36,6 +36,10 @@ typedef struct { uint64_t h; uint32_t ms; uint8_t cause, rel; } TcSlot;
 static TcSlot tc_tab[TC_SLOTS];
 static char tc_spin;
 static VkTexChurn tc;   // atomics
+// Hashes of every mirrored key ever made, as one bit each: a deferral then tells "never made" from "made, but its
+// table record was overwritten". 1 Mi bits: ~60,000 distinct keys would read about 6 % of new ones as made.
+#define TC_MADE_BITS (1u << 20)
+static uint64_t tc_made[TC_MADE_BITS / 64];
 _Thread_local int tex_churn_cause;
 const char *const vk_tc_names[VK_TC_N] = {"other", "gov", "oom", "rel", "overwritten", "pressure", "purge", "compact"};
 
@@ -68,6 +72,7 @@ void tex_churn_made(const TexKey *k, int mirrored, uint64_t create_ns, uint64_t 
     if (!mirrored) return;
     __atomic_add_fetch(&tc.made_mir, 1, __ATOMIC_RELAXED);
     uint64_t h = tc_hash(k);
+    __atomic_fetch_or(&tc_made[(h >> 24) % TC_MADE_BITS / 64], 1ull << ((h >> 24) % TC_MADE_BITS % 64), __ATOMIC_RELAXED);
     TcSlot s = {0};
     tc_lock();
     TcSlot *t = &tc_tab[h % TC_SLOTS];
@@ -77,6 +82,43 @@ void tex_churn_made(const TexKey *k, int mirrored, uint64_t create_ns, uint64_t 
     uint32_t age = (uint32_t)plat_now_ms() - s.ms;
     int a = age < 1000 ? 0 : age < 5000 ? 1 : age < 30000 ? 2 : 3;
     __atomic_add_fetch(&tc.back[s.cause][s.rel][a], 1, __ATOMIC_RELAXED);
+}
+
+// The ASTC frame budget's exemption (vk_tex_slots.c): this key's entry was destroyed within within_ms, so the texture
+// was on screen a moment ago and deferring it draws a hole where it was.
+int tex_churn_recent(const TexKey *k, uint32_t within_ms) {
+    uint64_t h = tc_hash(k);
+    tc_lock();
+    TcSlot s = tc_tab[h % TC_SLOTS];
+    tc_unlock();
+    return s.h == h && (uint32_t)plat_now_ms() - s.ms < within_ms;
+}
+
+// One zero stand-in of the ASTC frame budget (by_id), for the low-detail budget design (03/12/2026): could the texture
+// have been made without its two largest levels instead? Each texture counts once per frame (a direct-mapped table;
+// a collision counts one twice, never hides one).
+void tex_churn_deferred(const TexKey *k, const nvn_texdesc *d, uint64_t texels, int why, uint64_t frame) {
+    static struct { uint64_t h, frame; } seen[4096];   // tex_lock
+    uint64_t h = tc_hash(k);
+    unsigned i = (h >> 12) % 4096;
+    if (seen[i].h == h && seen[i].frame == frame) return;
+    if (seen[i].h != h || seen[i].frame + 1 != frame) __atomic_add_fetch(&tc.def_episodes, 1, __ATOMIC_RELAXED);
+    seen[i].h = h, seen[i].frame = frame;
+    tc_lock();
+    int old = tc_tab[h % TC_SLOTS].h == h;
+    tc_unlock();
+    uint64_t b = (h >> 24) % TC_MADE_BITS;
+    int made = (__atomic_load_n(&tc_made[b / 64], __ATOMIC_RELAXED) >> (b % 64)) & 1;
+    int cause = old ? VK_TD_OLD : made ? VK_TD_LOST : VK_TD_NEVER;
+    __atomic_add_fetch(&tc.def[cause][why], 1, __ATOMIC_RELAXED);
+    uint32_t lv = d->levels ? d->levels : 1, drop = lv - 1 < 2 ? lv - 1 : 2;
+    __atomic_add_fetch(&tc.def_lv[lv < 3 ? lv - 1 : 2], 1, __ATOMIC_RELAXED);
+    if (!drop) {
+        __atomic_add_fetch(&tc.def_tx_one, texels, __ATOMIC_RELAXED);
+        return;
+    }
+    __atomic_add_fetch(&tc.def_tx, texels, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&tc.def_tx_drop, texels >> (2 * drop), __ATOMIC_RELAXED);
 }
 
 void vk_tex_churn(VkTexChurn *out) {
