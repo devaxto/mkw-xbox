@@ -26,7 +26,12 @@ before publishing) and optionally `### Known issues`.
 
 ### Tested
 
-TESTED_PLACEHOLDER
+- The placeholder and both builder packages pass the release's no-game-content check and match `SHA256SUMS`; the placeholder's `param.json` says `01.004.000`, and the builders' runtime is recorded as built with the console profile and ThinLTO (`runtime_build: pgo+lto`).
+- The Linux builder package, unpacked into a clean folder, passes `prepare_ps5.py --check-only` on a 1.8.0 console dump with its own Python.
+- The Windows builder package, unpacked into a clean folder on Windows, passes `prepare_ps5.py --check-only` on a 1.0.0 dump through its own Python.
+- On a base PS5, from the same code before the release: Build on this PS5 from a 23.6 GB `.nup` dump, then the game played from the package (02/12, the merge of #61); the Grand Prix benchmark of #65's build, 59.4 and 59.3 fps, 1% low 45.1 and 43.8 fps (03/12).
+
+Not run: Build on this PS5 with the placeholder from this release's zip, a whole title build and send from the 0.4.0 builder packages, and an update through ProsperoStore itself.
 
 ### Known issues
 
