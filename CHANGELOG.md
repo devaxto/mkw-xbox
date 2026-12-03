@@ -5,6 +5,38 @@ Each version's section is that release's notes: `tools/build/notes.py` puts it i
 section has a summary paragraph, `### Changes` (each with its issue, #N), `### Tested` (what was run from the packages
 before publishing) and optionally `### Known issues`.
 
+## ps5-0.4.0
+
+**Mario Kart World: Pit Stop** (`PPSA99193`) 0.4.0 can build the game on the PS5 itself: no PC needed. Start the placeholder, press **Triangle**, pick your dump, and about 17 minutes later the game runs, played straight from your dump. Races now keep real-time speed when a frame runs long (dynamic frame rate), two-player split screen runs at full speed, the 1% low in the Grand Prix benchmark is up to ~44-45 fps, and several freezes and crashes are fixed. Building on a Windows or Linux PC works as before. Nothing of the game is in the release.
+
+### Changes
+
+- **Build on this PS5** (#61). The placeholder carries clang, lld and a shader compiler built for the PS5: press **Triangle** on the **Game files missing** screen, choose a dump folder or a `.nup` file on internal storage or a USB drive, and it lifts, compiles, links and signs `eboot.bin` and translates the 11,604 shaders on the console, about 17 minutes on a base PS5. The result is byte for byte the PC builder's. The game is played from the dump where it is (of a `.nup`, only the ~70 MB ExeFS is copied). Guides: `docs/ps5/installation.md` and `docs/ps5/updating.md`.
+- **Dynamic frame rate**, on by default on the PS5 (#39). A frame that misses 16.7 ms advances the game 2 or 3 steps, so races run at real-time speed instead of slow motion. Two-player split screen went from 0.75x to full speed (about 45 fps). The 30 fps split-screen cap is now an off-by-default hack.
+- **Smoother frames.** The runtime is built with a profile taken on the console and ThinLTO (#55, #65): 1% low +1.5 fps, worst frame -15 ms. New textures' write watch is armed off the replay thread, ASTC alpha checks are cached (#59), skipped re-uploads and pack back-off cut slow frames (#35, #45), and textures over the decode budget show low-detail instead of blank (#62). A regression in the lows found on 03/12 is fixed (#65): Grand Prix 59.3-59.4 fps, 1% low 43.8-45.1 fps.
+- **Fewer freezes and crashes.** A rare freeze of the whole game, from pinning every thread to one CPU cluster (#52); a spin-lock freeze in the memory fault path (#57); a crash on the two-player kart select screen (#54); countdown flashes and a cyan Yoshi texture from dropped texture write-backs (#34, #38); garbled fonts after memory unpacking (#30).
+- **Knockout Tours last much longer** (#41): free blocks of the texture heap are packed first and SPIR-V is released after use, taking a tour from about 15 to about 38 minutes before memory ran short. Recording copies and texture pins are swept in long sessions (#42).
+- **5.1 surround sound and DualSense HD rumble** (#49), and a faster video decoder.
+- **Frame generation prefers a 120 Hz display mode** when the TV offers one (#60). Frame generation stays off by default.
+- **PlayStation button icons, 100% vibration and the console's language** by default (#28).
+- **Mods can add their own pages** to the Pit Stop overlay (#63), and give their own C and C++ flags (#46).
+- The title finds the game in a subfolder of its own folder (#36), and the builder takes a `.nup` whose update holds the game without a base package (#33).
+- The PC builder fetches NVIDIA's tools at its check step and names an offline PC (#48).
+- Online play over the internet through a lobby (the game's local wireless mode, public rooms, invite codes, relay) is documented in the README.
+
+### Tested
+
+TESTED_PLACEHOLDER
+
+### Known issues
+
+- Split screen with 3 or 4 players is heavy (~43 ms a frame); with the dynamic frame rate the race keeps its speed at a lower frame rate, not measured there yet.
+- The PS5 does not let every title read the free space: Build on this PS5 may say **Free space could not be read** and still allows the build. Keep about 800 MB free.
+- A dump on a USB drive must stay connected whenever you play a game built from it on the PS5; moving the dump needs a new build.
+- Very long sessions can still run short of memory; several Knockout Tours in a row have not been tested.
+- Online play has been tested only on loopback, not between homes.
+- Still open: a few sparse texture tiles stay unloaded from boot; the first multiplayer race on a course can drop a player whose shaders are still compiling.
+
 ## ps5-0.3.0
 
 **Mario Kart World: Pit Stop** (`PPSA99193`) 0.3.0 fixes the crashes in long races and Knockout Tours, which ran out of memory. Sending the game to the PS5 is about three times faster, and a new setup wizard on Windows finds your PS5 and walks you through the build. A working install can now be updated without a new placeholder. As before, you build the title on your PC, on Windows or Linux, from your own *Mario Kart World* 1.8.0 or 1.0.0 dump. Nothing of the game is in the release.
