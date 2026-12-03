@@ -1009,6 +1009,7 @@ void vk_tex_failed_counts(int64_t *all, int64_t *gpu_targets) {
     *gpu_targets = __atomic_load_n(&n_failed_rt, __ATOMIC_RELAXED);
 }
 
+_Thread_local int tex_lod_drop;
 static _Thread_local uint64_t tl_vma_ns;   // create_tex_body: its first vma_image's time (the churn census)
 static Tex *create_tex_body(const tex_t *t, const TexKey *k, int defer_init);
 
@@ -1110,7 +1111,10 @@ static Tex *create_tex_body(const tex_t *t, const TexKey *k, int defer_init) {
     if (levels > most) levels = most;
     uint32_t samples = d->samples > 1 ? (uint32_t)d->samples : 1;
     if (samples > 1) levels = 1;
-    uint32_t drop = tex_drop(type, w, h, levels, samples);
+    uint32_t drop = tex_drop(type, w, h, levels, samples), lod = 0;
+    // MKW_ASTC_LOD_FIRST (vk_tex_slots.c by_id): over the frame's ASTC budget, the top levels left out for now
+    if (tex_lod_drop > 0 && !drop && type == VK_IMAGE_TYPE_2D && samples == 1 && levels > 1)
+        drop = lod = (uint32_t)tex_lod_drop < levels - 1 ? (uint32_t)tex_lod_drop : levels - 1;
     if (drop) w = umax(w >> drop, 1), h = umax(h >> drop, 1), levels -= drop;
     VkFormatFeatureFlags ff = features_of(f.vk);
     VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
@@ -1341,6 +1345,7 @@ static Tex *create_tex_body(const tex_t *t, const TexKey *k, int defer_init) {
     p->aspect = aspect_of(&f);
     p->width = w, p->height = h, p->depth = depth, p->levels = levels, p->layers = layers, p->samples = samples;
     p->drop = (uint8_t)drop;
+    e->lod_pending = lod != 0;
     p->view_type = type == VK_IMAGE_TYPE_1D ? (d->target == NVN_TEXTURE_TARGET_1D_ARRAY ? VK_IMAGE_VIEW_TYPE_1D_ARRAY : VK_IMAGE_VIEW_TYPE_1D)
                  : type == VK_IMAGE_TYPE_3D ? VK_IMAGE_VIEW_TYPE_3D
                  : d->target == NVN_TEXTURE_TARGET_CUBEMAP && (flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) ? VK_IMAGE_VIEW_TYPE_CUBE

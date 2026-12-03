@@ -258,6 +258,7 @@ static const CfgRow rows[] = {
     K("ASTC_ERRORS_LAG"),
     K("ASTC_FRAME_TEXELS"),
     K("ASTC_GPU_DESW"),
+    K("ASTC_LOD_FIRST"),
     K("ASTC_TIME"),
     K("AUDIO"),
     K("AUDIO_OFF"),
@@ -757,6 +758,12 @@ static const struct { const char *key, *value; } PS5[] = {
     // vkQueueSubmit2 25-49 ms (ko-sw17, ko-sw18). 12 M cut >33.3 ms frames from 256 to 4 in 12,670 frames (0 >50 ms,
     // 1% low 44.0 fps, 0.1% low 33.4 fps in ko-sw19); 8 M trims the remaining 3-5 ms peak off ASTC decode batches.
     {"ASTC_FRAME_TEXELS", "8"},
+    // Over that budget a texture is made without its two largest levels instead of drawn blank, and made full on a later
+    // frame (vk_tex_slots.c MKW_ASTC_LOD_FIRST). The blanks were the white and black scenery flashes the user saw
+    // (ko-watch1, 03/12/2026); ko-defer1 counted 57,675 blank texture-frames in two Knockout rallies, 99.8 % with three
+    // or more levels. ko-lod1 (watched, no flashes): 9,945 made low-detail, 8,890 made full within 1 s, blank frames
+    // 1,902 -> 62, 137 frames over 33.3 ms (ko-defer1 133, budget off 164).
+    {"ASTC_LOD_FIRST", "1"},
     // Texture checks peek their own pages instead of re-arming the 2 MiB write-watch snapshot (vk_mem_gen.c
     // vk_mem_changed_scoped). In-race A/B, two 1.0.0 races (24/11/2026): sceKernelMprotect arms 0.77 -> 0.24-0.28 ms a
     // frame, the game's write faults 13-14 -> 2.7-4.2, precheck spikes 11.0 -> 4.8 % and 6.9 -> 2.9 % of frames, busy

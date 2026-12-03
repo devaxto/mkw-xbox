@@ -41,7 +41,7 @@ static VkTexChurn tc;   // atomics
 #define TC_MADE_BITS (1u << 20)
 static uint64_t tc_made[TC_MADE_BITS / 64];
 _Thread_local int tex_churn_cause;
-const char *const vk_tc_names[VK_TC_N] = {"other", "gov", "oom", "rel", "overwritten", "pressure", "purge", "compact"};
+const char *const vk_tc_names[VK_TC_N] = {"other", "gov", "oom", "rel", "overwritten", "pressure", "purge", "compact", "lod"};
 
 static uint64_t tc_hash(const TexKey *k) {   // FNV-1a over the key (make_key zeroes its padding)
     const uint8_t *p = (const uint8_t *)k;
@@ -119,6 +119,10 @@ void tex_churn_deferred(const TexKey *k, const nvn_texdesc *d, uint64_t texels, 
     }
     __atomic_add_fetch(&tc.def_tx, texels, __ATOMIC_RELAXED);
     __atomic_add_fetch(&tc.def_tx_drop, texels >> (2 * drop), __ATOMIC_RELAXED);
+}
+
+void tex_churn_lod(int what) {
+    __atomic_add_fetch(what == 0 ? &tc.lod_made : what == 1 ? &tc.lod_refined : &tc.lod_gpu, 1, __ATOMIC_RELAXED);
 }
 
 void vk_tex_churn(VkTexChurn *out) {

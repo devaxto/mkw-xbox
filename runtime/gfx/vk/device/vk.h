@@ -596,7 +596,7 @@ void vk_mem_pressure(VkMemPressure *p);
 void vk_tex_astc_deferred(uint64_t *lookups, uint64_t *frames);
 // Texture churn census (vk_tex_evict.c, read with no lock): why recreatable (mirrored) entries were destroyed, how soon
 // the same texture (same key) was created again, and what creating entries cost. Since start.
-enum { VK_TC_OTHER, VK_TC_GOV, VK_TC_OOM, VK_TC_REL, VK_TC_OVERWRITTEN, VK_TC_PRESSURE, VK_TC_PURGE, VK_TC_COMPACT, VK_TC_N };
+enum { VK_TC_OTHER, VK_TC_GOV, VK_TC_OOM, VK_TC_REL, VK_TC_OVERWRITTEN, VK_TC_PRESSURE, VK_TC_PURGE, VK_TC_COMPACT, VK_TC_LOD, VK_TC_N };
 enum { VK_TC_AGES = 4 };   // created again within 1 s, 5 s, 30 s, later
 enum { VK_TD_NEVER, VK_TD_OLD, VK_TD_LOST, VK_TD_N };        // deferred key: never made; gone >30 s ago; made before, record overwritten
 enum { VK_TD_SMALL, VK_TD_LARGE, VK_TD_TEXELS, VK_TD_WHY };  // the cap it hit: small count, large count, texels
@@ -609,6 +609,9 @@ typedef struct {
     // which cap it hit, its levels (1, 2, more), L0 texels of those with levels, the same two levels lower, texels of
     // the single-level ones; episodes: a texture's runs of consecutive such frames
     uint64_t def[VK_TD_N][VK_TD_WHY], def_lv[3], def_tx, def_tx_drop, def_tx_one, def_episodes;
+    // MKW_ASTC_LOD_FIRST: made without their top levels instead of the stand-in; made full on a later frame (their
+    // low-detail entry destroyed); left low-detail because the GPU wrote them meanwhile (the storage is not the content)
+    uint64_t lod_made, lod_refined, lod_gpu;
 } VkTexChurn;
 void vk_tex_churn(VkTexChurn *out);
 // Block census (vk_tex_evict.c, takes tex_lock): the texture pools' VMA blocks, and for mir_pool how many 16 MiB blocks

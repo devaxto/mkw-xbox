@@ -72,6 +72,7 @@ typedef struct Tex {
                                   // sweeps skip it, since staging that runs short trims textures on this same thread
                                   // (the lock is recursive) and the caller goes on using the entry afterwards
     uint8_t rtp;                  // own memory in rt_pool (a GPU-only pool's render target; vk_tex_block_census)
+    uint8_t lod_pending;          // MKW_ASTC_LOD_FIRST: made without its top levels over the ASTC budget; made full later
     uint8_t mir;                  // own memory in mir_pool (PS5: an evictable mirrored ASTC texture; vk_tex_block_census)
     uint8_t rt_rec;               // MKW_RT_RECYCLE: a GPU-only pool's render target in own memory; rt_shape made it
     RtShape rt_shape;
@@ -316,6 +317,9 @@ extern _Thread_local int tex_churn_cause;
 void tex_churn_gone(const Tex *e);
 void tex_churn_made(const TexKey *k, int mirrored, uint64_t create_ns, uint64_t vma_ns);
 int tex_churn_recent(const TexKey *k, uint32_t within_ms);   // its entry destroyed less than within_ms ago
+void tex_churn_lod(int what);   // MKW_ASTC_LOD_FIRST: 0 made low-detail, 1 made full again, 2 left (GPU-written)
+// MKW_ASTC_LOD_FIRST: create_tex leaves this many more top levels out (at most all but one), set by by_id around it
+extern _Thread_local int tex_lod_drop;
 void tex_churn_deferred(const TexKey *k, const nvn_texdesc *d, uint64_t texels, int why, uint64_t frame);   // under tex_lock; why: VK_TD_*
 // vk_tex_image.c: the texture pools' VMA statistics, summed over memory types: [0] mir_pool, [1] rt_pool, [2] tex_pool
 void tex_pool_stats(VmaDetailedStatistics out[3]);

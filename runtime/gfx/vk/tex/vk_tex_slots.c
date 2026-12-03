@@ -203,6 +203,9 @@ static const VkTexImage *by_id(int id, view_t *view, int *has_view, int sampled)
 static int64_t astc_bud_max_tx = -1;
 static uint64_t astc_bud_frame, astc_bud_tx;
 static uint32_t astc_bud_cnt, astc_bud_scnt, astc_bud_def, astc_bud_byid_def;
+static uint32_t astc_bud_lod_n;   // MKW_ASTC_LOD_FIRST: low-detail textures made this frame, their texels
+static uint64_t astc_bud_lod_tx;
+#define ASTC_BUD_LOD_MAX 128u
 static volatile uint64_t astc_bud_byid_total, astc_bud_byid_frames;
 
 // Total by_id() lookups (and distinct frames) that bound the zero stand-in due to MKW_ASTC_FRAME_TEXELS.
@@ -238,6 +241,8 @@ static void astc_budget_sync_frame(void) {
         astc_bud_scnt = 0;
         astc_bud_def = 0;
         astc_bud_byid_def = 0;
+        astc_bud_lod_n = 0;
+        astc_bud_lod_tx = 0;
     }
 }
 
@@ -267,6 +272,55 @@ static int astc_budget_seen_exempt(const TexKey *k) {
     static int on = -1;
     if (on < 0) on = rt_knob("ASTC_BUD_SEEN", "1");
     return RT_KNOB_ON(on) && tex_churn_recent(k, 30000);
+}
+
+static int astc_budget_try(uint64_t tx, int is_small, uint32_t *cnt, uint32_t *scnt, uint64_t *used);
+
+// MKW_ASTC_LOD_FIRST (default 0, test; "ab"): a texture over the frame's budget is made without its two largest levels
+// (VkTexImage.drop, as MKW_TEX_MAX does) instead of drawing the zero stand-in, and made full on a later frame with
+// budget left (astc_lod_refine). ko-defer1 (03/12/2026, two Knockout rallies): the budget drew 57,675 texture-frames
+// blank in 17,255 runs of ~3 frames; 82 % of them textures never made before, 99.8 % with three or more levels, ~1 M
+// texels each, so two levels lower is 1/16 the decode: 3.7 G texel-frames instead of 59.5 G. The user saw white and
+// black scenery flashes with the budget on (ko-watch1) and none with it off (ko-nobud1). These textures have their own
+// cap, the same texel limit and ASTC_BUD_LOD_MAX a frame, past which the stand-in is drawn as before. Size queries and
+// texelFetch of a level left out read a smaller image for those frames; the stand-in they read without this is 1x1
+// (vk_exec_view.c). Returns the levels to leave out, 0 to defer.
+static int astc_lod_on(void) {
+    static int on = -1;
+    if (on < 0) on = rt_knob("ASTC_LOD_FIRST", "0");
+    return RT_KNOB_ON(on);
+}
+static int astc_lod_try(const tex_t *t, uint64_t tx) {
+    uint32_t lv = t->d.levels;
+    if (!astc_lod_on() || lv < 2) return 0;
+    int drop = lv - 1 < 2 ? (int)lv - 1 : 2;
+    uint64_t dtx = tx >> (2 * drop), lim = astc_budget_limit();
+    if (astc_bud_lod_n >= ASTC_BUD_LOD_MAX || astc_bud_lod_tx + dtx > lim) return 0;
+    astc_bud_lod_n++, astc_bud_lod_tx += dtx;
+    return drop;
+}
+
+// A low-detail entry made full: at its slot's first check of a submission (the replay's precheck, before the chunks
+// record), when the frame's budget has room for the full image. The entry goes as an eviction does (its image waits
+// for the submission if this one looked it up already, destroy_idle) and the slot resolves again, making the full one.
+// One the GPU wrote meanwhile stays: its storage is not its content. Returns 1 when e went.
+static int astc_lod_refine(Tex *e) {
+    if (e->pub.gpu_owned) {
+        e->lod_pending = 0;
+        tex_churn_lod(2);
+        return 0;
+    }
+    if (e->pin || e->alias_src || e->released) return 0;
+    int small = 0;
+    uint64_t tx = astc_budget_texels(&e->t, &small);
+    astc_budget_sync_frame();
+    if (tx && !astc_budget_try(tx, small, &astc_bud_cnt, &astc_bud_scnt, &astc_bud_tx)) return 0;
+    int prev = tex_churn_cause;
+    tex_churn_cause = VK_TC_LOD;
+    destroy_idle(e);
+    tex_churn_cause = prev;
+    tex_churn_lod(1);
+    return 1;
 }
 
 static int astc_budget_try(uint64_t tx, int is_small, uint32_t *cnt, uint32_t *scnt, uint64_t *used) {
@@ -306,8 +360,10 @@ static const VkTexImage *by_id(int id, view_t *view, int *has_view, int sampled)
     TexSlot *s = &tslots[id];
     if (vk_tex_reg_limit && (int32_t)((uint32_t)(sinfo[id] >> 16) - vk_tex_reg_limit) > 0) late_note(id, s);
     uint32_t g = agen[sinfo[id] & 0xffff];
+    int full = 0;   // a low-detail entry just went (astc_lod_refine): its full image is charged to the budget already
+again:
     if (!s->ce || s->cgen != g) {   // resolved again: an entry at its address was created, dropped or released, or the
-        if (sampled && astc_budget_limit()) {
+        if (sampled && !full && astc_budget_limit()) {
             int bsmall = 0;
             uint64_t btx = astc_budget_texels(&s->t, &bsmall);
             if (btx) {
@@ -315,7 +371,8 @@ static const VkTexImage *by_id(int id, view_t *view, int *has_view, int sampled)
                 make_key(&s->t, &bk);
                 if (!nvn_hm_get(&by_key, &bk) && !nvn_hm_get(&by_addr, &bk.addr) && !astc_budget_seen_exempt(&bk)) {
                     astc_budget_sync_frame();
-                    if (!astc_budget_try(btx, bsmall, &astc_bud_cnt, &astc_bud_scnt, &astc_bud_tx)) {
+                    if (!astc_budget_try(btx, bsmall, &astc_bud_cnt, &astc_bud_scnt, &astc_bud_tx) &&
+                        !(tex_lod_drop = astc_lod_try(&s->t, btx))) {
                         astc_bud_def++;
                         __atomic_add_fetch(&astc_bud_byid_total, 1, __ATOMIC_RELAXED);
                         if (!astc_bud_byid_def++) __atomic_add_fetch(&astc_bud_byid_frames, 1, __ATOMIC_RELAXED);
@@ -332,6 +389,10 @@ static const VkTexImage *by_id(int id, view_t *view, int *has_view, int sampled)
         int hv;                     // succeed later
         uint64_t r0 = (rt_trace & RT_TRACE_PERF) ? kern_now_ns() : 0, nb = r0 ? n_entries_made : 0;
         s->ce = slot_resolve(s, &v, &hv);   // entry_of may create an entry and bump g: g read before it
+        if (tex_lod_drop) {
+            if (s->ce && s->ce->lod_pending) tex_churn_lod(0);
+            tex_lod_drop = 0;
+        }
         if (r0) {
             uint64_t d = kern_now_ns() - r0;
             rs_n++, rs_ns += d;
@@ -342,6 +403,12 @@ static const VkTexImage *by_id(int id, view_t *view, int *has_view, int sampled)
         s->cepoch = 0;
     }
     Tex *e = s->ce;
+    if (e && e->lod_pending && sampled && !full && s->cepoch != submit_epoch && astc_lod_refine(e)) {
+        s->ce = NULL;
+        g = agen[sinfo[id] & 0xffff];
+        full = 1;
+        goto again;
+    }
     if (e) {   // seen before the check below, which may upload: staging that runs short trims what looks idle
         if (e->sparse && e->seen != submit_epoch) vk_sparse_touch(e->pub.image);
         e->seen = submit_epoch;
@@ -429,8 +496,8 @@ int vk_texture_precheck_par(const uint32_t *ids, int n, uint32_t ep) {
         TexSlot *s = &tslots[id];
         Tex *e = s->ce;
         if (!e || s->cgen != agen[sinfo[id] & 0xffff] || s->cepoch == ep || e->checked == ep || !e->uploaded ||
-            !e->pub.mirrored || e->pub.gpu_owned || e->up_pending)
-            continue;
+            !e->pub.mirrored || e->pub.gpu_owned || e->up_pending || e->lod_pending)
+            continue;   // (a low-detail entry: by_id's check makes it full when the budget has room)
         // MKW_ARM_DEFER's waiting entries: their hash check in parallel too (the serial make_fresh_snap did it one by
         // one); a written one is left to the serial check, which uploads it again
         int pending = e->arm_pending && e->rhash_nup == e->n_up && e->n_up && e->t.mem;

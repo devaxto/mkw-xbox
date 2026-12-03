@@ -130,6 +130,9 @@ static void churn_log(const char *label) {
     uint64_t d[VK_TD_N][VK_TD_WHY], t[VK_TD_N] = {0}, all = 0;
     for (int k = 0; k < VK_TD_N; k++)
         for (int w = 0; w < VK_TD_WHY; w++) d[k][w] = c.def[k][w] - churn0.def[k][w], t[k] += d[k][w], all += d[k][w];
+    uint64_t lm = c.lod_made - churn0.lod_made, lr = c.lod_refined - churn0.lod_refined, lg = c.lod_gpu - churn0.lod_gpu;
+    if (lm) rt_log("bench: astc low-detail %s: made %llu, made full later %llu, left low (GPU-written) %llu", label,
+                   (unsigned long long)lm, (unsigned long long)lr, (unsigned long long)lg);
     if (!all) return;
     static const char *const cn[VK_TD_N] = {"never made", "gone >30s", "made before, record lost"};
     o = snprintf(line, sizeof line, "bench: astc deferred %s: %llu texture-frames in %llu episodes", label,
