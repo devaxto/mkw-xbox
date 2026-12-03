@@ -2199,6 +2199,60 @@ static int pk_unit(Ps5MixedBlock *u, RangeKind kind, const PlatPackParams *pp, i
     return 0;
 }
 
+// Discard mode (MKW_PACK_TEXFREE_DISCARD) with MKW_DECOMMIT_RUN on: the dead units from chunk[i] on, up to 32 in a
+// row below end, released with one unmap (ps5_mem_decommit_run) instead of one per unit (pk_unit). Each unmap costs
+// ~42 us on the console (MKW_MAP_PROBE, 28/11/2026), and a texture heap free block is typically many units long.
+// Each unit passes pk_unit's discard checks under its lock (frozen in the same freeze for the cold time, every page
+// read-only, no GPU or early-read watch) and stays locked until the unmap, in address order as decommit_units does.
+// Returns how many units it released (0: fewer than 2 qualified, left to pk_unit).
+static uint64_t pk_disc_runs, pk_disc_run_units;
+static int pk_discard_run(Ps5MixedBlock *chunk, size_t i, uint64_t a, uint64_t end, RangeKind kind,
+                          const PlatPackParams *pp, int (*frozen_fn)(uint64_t), uint32_t (*since_fn)(uint64_t),
+                          uint32_t now_ms, uint64_t *freed) {
+    enum { RUN = 32 };
+    if (!__atomic_load_n(&dc_run_on, __ATOMIC_ACQUIRE)) return 0;
+    Ps5MixedBlock *u[RUN];
+    Ps5MemBlock *b[RUN];
+    int n = 0;
+    uint64_t want = pp->target_bytes > *freed ? pp->target_bytes - *freed : 0;
+    for (; n < RUN && i + (size_t)n < CHUNK_UNITS && a + PS5_MEM_UNIT <= end && (uint64_t)n * PS5_MEM_UNIT < want;
+         a += PS5_MEM_UNIT) {
+        Ps5MixedBlock *x = &chunk[i + (size_t)n];
+        if (!__atomic_load_n(&x->backing.committed, __ATOMIC_ACQUIRE) || __atomic_load_n(&x->pack, __ATOMIC_RELAXED))
+            break;
+        uint32_t fz = (uint32_t)frozen_fn(a), since = since_fn(a);
+        uint32_t up = __atomic_load_n(&x->pk_unpack_ms, __ATOMIC_RELAXED);
+        if (!fz || !since || (int32_t)(now_ms - since) < (int32_t)pp->cold_ms ||
+            (up && (int32_t)(now_ms - up) < (int32_t)pp->cold_ms))
+            break;
+        unit_lock(x);
+        if (x->backing.relocated || x->backing.address != a || x->pack || pk_check_locked(x, frozen_fn, fz) >= 0) {
+            unit_unlock(x);
+            break;
+        }
+        u[n] = x, b[n] = &x->backing, n++;
+    }
+    int result = n >= 2 ? ps5_mem_decommit_run(b, n) : PS5_MEM_BAD_REQUEST;
+    if (result == PS5_MEM_BAD_REQUEST || (result && b[0]->committed)) {   // nothing changed: unit by unit instead
+        for (int k = 0; k < n; k++) unit_unlock(u[k]);
+        return 0;
+    }
+    // As pk_unit's discard release: no blob, so the next access commits the unit again zero-filled.
+    for (int k = 0; k < n; k++) {
+        Ps5MixedBlock *x = u[k];
+        __atomic_store_n(&x->pk_bounces, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&x->pk_fail_freeze, 0, __ATOMIC_RELAXED);
+        __atomic_sub_fetch(&backed_units[kind], 1, __ATOMIC_RELAXED);
+        unit_unlock(x);
+    }
+    if (result) sdk_ok("pack release run", b[0]->address, (uint64_t)n * PS5_MEM_UNIT, result);
+    *freed += (uint64_t)n * PS5_MEM_UNIT;
+    __atomic_add_fetch(&pk_zeros, (uint64_t)n, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&pk_disc_runs, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&pk_disc_run_units, (uint64_t)n, __ATOMIC_RELAXED);
+    return n;
+}
+
 // The units of HEAP and ALIAS ranges at [lo, hi), in address order; 1 when the pass stops (target, time or store),
 // with pk_cursor where the next starts.
 static int pk_walk(uint64_t lo, uint64_t hi, const PlatPackParams *pp, int (*frozen_fn)(uint64_t),
@@ -2219,6 +2273,15 @@ static int pk_walk(uint64_t lo, uint64_t hi, const PlatPackParams *pp, int (*fro
                 uint64_t a = cbase + (uint64_t)i * PS5_MEM_UNIT;
                 if (a < lo) continue;
                 if (a >= hi || a >= r->end) break;
+                if (*freed < pp->target_bytes && pp->discard) {
+                    int took = pk_discard_run(chunk, i, a, hi < r->end ? hi : r->end, r->kind, pp, frozen_fn, since_fn,
+                                              now_ms, freed);
+                    if (took > 0) {
+                        i += (size_t)took - 1;
+                        n += (unsigned)took;
+                        continue;
+                    }
+                }
                 if (*freed >= pp->target_bytes || (!(++n & 63) && plat_now_ns() > deadline) ||
                     pk_unit(u, r->kind, pp, frozen_fn, since_fn, now_ms, freed)) {
                     pk_cursor = a + PS5_MEM_UNIT;
@@ -2302,14 +2365,15 @@ void plat_mem_pack_summary(char *out, size_t cap) {
     uint64_t pb = __atomic_load_n(&pk_packed_bytes, __ATOMIC_RELAXED);
     int o = snprintf(out, cap,
                      "%zu units, %.1f MiB in %.1f MiB (%.2f); since the last: %llu passes, %llu packed (%.1f -> %.1f MiB, "
-                     "%.0f us each), %llu zero released, %llu dropped for an overwrite, %llu unpacked (mean %.0f us, max %.0f us; write fault %llu, read "
+                     "%.0f us each), %llu zero released (%llu of them in %llu one-unmap runs), %llu dropped for an overwrite, %llu unpacked (mean %.0f us, max %.0f us; write fault %llu, read "
                      "fault %llu, runtime read %llu, import %llu, commit %llu); last pass: %llu frozen units, skipped gpu "
                      "%llu, early %llu, young %llu, ratio %llu (+%llu known), store %llu, other %llu; verify %llu checked, "
                      "%llu differed (first %#llx); %llu failed to decompress; unpacked by:",
                      units, (units * (double)PS5_MEM_UNIT) / 1048576.0, pb / 1048576.0,
                      units ? pb / (units * (double)PS5_MEM_UNIT) : 0.0, (unsigned long long)passes,
                      (unsigned long long)packs, raw / 1048576.0, comp / 1048576.0, packs ? pns / 1e3 / packs : 0.0,
-                     (unsigned long long)zeros, (unsigned long long)X(pk_overwritten), (unsigned long long)un,
+                     (unsigned long long)zeros, (unsigned long long)X(pk_disc_run_units),
+                     (unsigned long long)X(pk_disc_runs), (unsigned long long)X(pk_overwritten), (unsigned long long)un,
                      un ? uns / 1e3 / un : 0.0, umax / 1e3,
                      (unsigned long long)uc[PLAT_BACK_WRITE_FAULT], (unsigned long long)uc[PLAT_BACK_READ_FAULT],
                      (unsigned long long)uc[PLAT_BACK_RT_READ], (unsigned long long)uc[PLAT_BACK_IMPORT],
