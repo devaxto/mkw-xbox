@@ -95,7 +95,17 @@ static BOOL CALLBACK init_clock(PINIT_ONCE once, void *parameter, void **context
     LARGE_INTEGER frequency;
     QueryPerformanceFrequency(&frequency);
     counter_hz = (uint64_t)frequency.QuadPart;
-    clock_scale = plat_scale(1000000000, counter_hz);
+    clock_scale.q = 1000000000 / counter_hz;
+    // Divide the fractional part once, without the desktop toolchain's __udivti3.
+    uint64_t remainder = 1000000000 % counter_hz;
+    uint64_t fraction = 0;
+    for (unsigned bit = 0; bit < 64; ++bit) {
+        uint64_t gap = counter_hz - remainder;
+        int carry = remainder >= gap;
+        remainder = carry ? remainder - gap : remainder + remainder;
+        fraction = (fraction << 1) | (unsigned)carry;
+    }
+    clock_scale.f = fraction;
     return TRUE;
 }
 
