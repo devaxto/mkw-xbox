@@ -5,6 +5,33 @@ Each version's section is that release's notes: `tools/build/notes.py` puts it i
 section has a summary paragraph, `### Changes` (each with its issue, #N), `### Tested` (what was run from the packages
 before publishing) and optionally `### Known issues`.
 
+## ps5-0.4.3
+
+**Mario Kart World: Pit Stop** (`PPSA99193`) 0.4.3 fixes installing from the PC builders over FTP with ftpsrv.elf v0.22, which stopped with `550 File exists`, hung while listing the console's folder, or failed the size check on `libc.prx` and `eboot.bin`. The game itself is unchanged from 0.4.2. Nothing of the game is in the release.
+
+### Changes
+
+- **FTP install works with ftpsrv.elf v0.22** (#78, #79). That server has no `MLST`, lists the working folder whatever path `MLSD` names, and by default shows SELF/PRX files decrypted, with sizes that differ from what was sent. The builders now find files and folders with `CWD` and `SIZE` when `MLST` is missing, list each folder from inside it, accept `550` on a folder that already exists, and turn the server's SELF mode off for the connection. A second send again skips the files that did not change.
+
+### Tested
+
+- The placeholder and both builder packages pass the release's no-game-content check and match `SHA256SUMS`; the placeholder's `param.json` says `01.004.003`.
+- The Linux builder package, unpacked into a clean folder, passes `prepare_ps5.py --check-only` on a 1.8.0 dump with its own Python.
+- The FTP install against a stand-in server that answers as ftpsrv.elf v0.22 does in #78: an install over an existing folder, and a second send that skips every file.
+
+Not run: an FTP install against a real ftpsrv.elf, a whole build from either builder package, Build on this PS5 with the placeholder from this release's zip, and an update through ProsperoStore itself.
+
+### Known issues
+
+As in 0.4.2:
+
+- Split screen with 3 or 4 players is heavy (~43 ms a frame); with the dynamic frame rate the race keeps its speed at a lower frame rate, not measured there yet.
+- The PS5 does not let every title read the free space: Build on this PS5 may say **Free space could not be read** and still allows the build. Keep about 800 MB free.
+- A dump on a USB drive must stay connected whenever you play a game built from it on the PS5; moving the dump needs a new build.
+- Very long sessions can still run short of memory; several Knockout Tours in a row have not been tested.
+- Online play has been tested only on loopback, not between homes.
+- Still open: a few sparse texture tiles stay unloaded from boot; the first multiplayer race on a course can drop a player whose shaders are still compiling.
+
 ## ps5-0.4.2
 
 **Mario Kart World: Pit Stop** (`PPSA99193`) 0.4.2 fixes the Windows PC builder, which still stopped at the shader step in 0.4.1, this time with `FileNotFoundError: [WinError 2]`, and lets a Knockout Tour run past memory pressure that used to stop it. Nothing of the game is in the release.
