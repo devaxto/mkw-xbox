@@ -1,25 +1,31 @@
-// Positional reads for files accessible to the UWP app container.
+// File I/O within the UWP app container's access rules.
 #include <windows.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 
 #include "platform.h"
 
-static PlatFile *open_read(const char *path, DWORD flags) {
+static wchar_t *wide_path(const char *path) {
     if (!path || !*path) return NULL;
     int chars = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL, 0);
     if (!chars) return NULL;
     wchar_t *wide = malloc((size_t)chars * sizeof *wide);
     if (!wide) return NULL;
-    HANDLE handle = INVALID_HANDLE_VALUE;
-    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, chars)) {
-        CREATEFILE2_EXTENDED_PARAMETERS options = {
-            .dwSize = sizeof options,
-            .dwFileAttributes = FILE_ATTRIBUTE_NORMAL,
-            .dwFileFlags = FILE_FLAG_OVERLAPPED | flags,
-        };
-        handle = CreateFile2(wide, GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING, &options);
-    }
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, chars)) return wide;
+    free(wide);
+    return NULL;
+}
+
+static PlatFile *open_read(const char *path, DWORD flags) {
+    wchar_t *wide = wide_path(path);
+    if (!wide) return NULL;
+    CREATEFILE2_EXTENDED_PARAMETERS options = {
+        .dwSize = sizeof options,
+        .dwFileAttributes = FILE_ATTRIBUTE_NORMAL,
+        .dwFileFlags = FILE_FLAG_OVERLAPPED | flags,
+    };
+    HANDLE handle = CreateFile2(wide, GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING, &options);
     free(wide);
     return handle == INVALID_HANDLE_VALUE ? NULL : (PlatFile *)handle;
 }
@@ -112,4 +118,125 @@ const void *plat_file_map(PlatFile *file) {
     const void *view = MapViewOfFileFromApp(mapping, FILE_MAP_READ, 0, 0);
     CloseHandle(mapping);
     return view;  // The mapped view keeps the file mapping alive after either handle closes.
+}
+
+
+static int attributes(const char *path, WIN32_FILE_ATTRIBUTE_DATA *out) {
+    wchar_t *wide = wide_path(path);
+    if (!wide) return 0;
+    int ok = GetFileAttributesExW(wide, GetFileExInfoStandard, out);
+    free(wide);
+    return ok;
+}
+
+int plat_file_exists(const char *path) {
+    WIN32_FILE_ATTRIBUTE_DATA info;
+    return attributes(path, &info) && !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+int plat_dir_exists(const char *path) {
+    WIN32_FILE_ATTRIBUTE_DATA info;
+    return attributes(path, &info) && (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+int64_t plat_file_size(const char *path) {
+    WIN32_FILE_ATTRIBUTE_DATA info;
+    if (!attributes(path, &info) || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return -1;
+    return (int64_t)(((uint64_t)info.nFileSizeHigh << 32) | info.nFileSizeLow);
+}
+
+uint64_t plat_path_write_time(const char *path) {
+    WIN32_FILE_ATTRIBUTE_DATA info;
+    if (!attributes(path, &info)) return 0;
+    return ((uint64_t)info.ftLastWriteTime.dwHighDateTime << 32) | info.ftLastWriteTime.dwLowDateTime;
+}
+
+uint8_t *plat_file_read(const char *path, uint64_t *size) {
+    PlatFile *file = plat_file_open(path);
+    if (!file) return NULL;
+    LARGE_INTEGER bytes;
+    uint8_t *data = NULL;
+    if (GetFileSizeEx((HANDLE)file, &bytes) && bytes.QuadPart > 0 && bytes.QuadPart < (1ll << 30)) {
+        uint32_t n = (uint32_t)bytes.QuadPart;
+        data = malloc((size_t)n + 1);
+        if (data && plat_file_pread(file, data, n, 0) != n) {
+            free(data);
+            data = NULL;
+        }
+        if (data) {
+            data[n] = 0;
+            *size = n;
+        }
+    }
+    plat_file_close(file);
+    return data;
+}
+
+static int write_all(HANDLE file, const void *data, size_t n) {
+    const uint8_t *next = data;
+    const DWORD chunk_limit = 16u << 20;
+    while (n) {
+        DWORD amount = n > chunk_limit ? chunk_limit : (DWORD)n;
+        DWORD written = 0;
+        if (!WriteFile(file, next, amount, &written, NULL) || !written) return 0;
+        next += written;
+        n -= written;
+    }
+    return 1;
+}
+
+int plat_file_write(const char *path, const void *data, size_t n) {
+    if (n && !data) return 0;
+    wchar_t *wide = wide_path(path);
+    if (!wide) return 0;
+    HANDLE file = CreateFile2(wide, GENERIC_WRITE, 0, CREATE_ALWAYS, NULL);
+    free(wide);
+    if (file == INVALID_HANDLE_VALUE) return 0;
+    int ok = write_all(file, data, n);
+    CloseHandle(file);
+    return ok;
+}
+
+static int replace(const wchar_t *from, const wchar_t *to) {
+    return MoveFileExW(from, to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+}
+
+int plat_file_replace(const char *from, const char *to) {
+    wchar_t *source = wide_path(from), *destination = wide_path(to);
+    int ok = source && destination && replace(source, destination);
+    free(destination);
+    free(source);
+    return ok;
+}
+
+int plat_file_write_atomic(const char *path, const void *data, size_t n) {
+    if (n && !data) return 0;
+    wchar_t *wide = wide_path(path);
+    if (!wide) return 0;
+    size_t capacity = wcslen(wide) + 32;  // Two 32-bit decimal IDs, separators, suffix and NUL.
+    wchar_t *temporary = malloc(capacity * sizeof *temporary);
+    int ok = 0;
+    if (temporary) {
+        int length = swprintf(temporary, capacity, L"%ls.%lu.%lu.tmp", wide,
+                              GetCurrentProcessId(), GetCurrentThreadId());
+        if (length > 0 && (size_t)length < capacity) {
+            HANDLE file = CreateFile2(temporary, GENERIC_WRITE, 0, CREATE_NEW, NULL);
+            if (file != INVALID_HANDLE_VALUE) {
+                ok = write_all(file, data, n) && FlushFileBuffers(file);
+                CloseHandle(file);
+                ok = ok && replace(temporary, wide);
+                if (!ok) DeleteFileW(temporary);
+            }
+        }
+        free(temporary);
+    }
+    free(wide);
+    return ok;
+}
+
+void plat_file_delete(const char *path) {
+    wchar_t *wide = wide_path(path);
+    if (!wide) return;
+    DeleteFileW(wide);
+    free(wide);
 }

@@ -61,6 +61,10 @@ jobs:
           echo After: event reused per fiber
           uwp-file-test.exe --bench
           if errorlevel 1 exit /b 1
+          clang-cl /nologo /std:c11 /W4 /WX /MT /O2 xboxprobe/src/uwp_save_test.c uwp-fs.obj /Fe:uwp-save-test.exe /link windowsapp.lib
+          if errorlevel 1 exit /b 1
+          uwp-save-test.exe
+          if errorlevel 1 exit /b 1
           cl /nologo /std:c++17 /EHsc /W4 /WX /MT /O2 /c /DWINAPI_FAMILY=WINAPI_FAMILY_APP runtime/platform/uwp_audio.cpp /Fo:uwp-audio.obj
           if errorlevel 1 exit /b 1
           cl /nologo /std:c++17 /EHsc /W4 /WX /MT /O2 xboxprobe/src/uwp_audio_test.cpp uwp-audio.obj /Fe:uwp-audio-test.exe /link windowsapp.lib xaudio2.lib
