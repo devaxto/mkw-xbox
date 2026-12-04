@@ -1,0 +1,179 @@
+// UWP host threads, clocks, and synchronization for the platform.h ABI.
+#include <windows.h>
+#include <limits.h>
+#include <process.h>
+#include <stdlib.h>
+
+#include "platform.h"
+
+_Static_assert(sizeof(PlatMutex) == sizeof(SRWLOCK), "PlatMutex holds an SRW lock");
+_Static_assert(sizeof(PlatCond) == sizeof(CONDITION_VARIABLE), "PlatCond holds a condition variable");
+
+typedef struct {
+    PlatThreadFn fn;
+    void *arg;
+} ThreadStart;
+
+static unsigned __stdcall thread_main(void *opaque) {
+    ThreadStart start = *(ThreadStart *)opaque;
+    free(opaque);
+    start.fn(start.arg);
+    return 0;
+}
+
+PlatThread *plat_thread_new_ex(PlatThreadFn fn, void *arg, const char *name, size_t stack) {
+    if (!fn) return NULL;
+    ThreadStart *start = malloc(sizeof *start);
+    if (!start) return NULL;
+    *start = (ThreadStart){fn, arg};
+    size_t reserve = stack ? stack : PLAT_STACK_DEFAULT;
+    if (reserve > UINT_MAX) {
+        free(start);
+        return NULL;
+    }
+    HANDLE thread = (HANDLE)_beginthreadex(NULL, (unsigned)reserve, thread_main, start,
+                                         STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    if (!thread) {
+        free(start);
+        return NULL;
+    }
+    if (name) {
+        wchar_t wide[64];
+        if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1, wide, 64))
+            SetThreadDescription(thread, wide);
+    }
+    return (PlatThread *)thread;
+}
+
+PlatThread *plat_thread_new(PlatThreadFn fn, void *arg, const char *name) {
+    return plat_thread_new_ex(fn, arg, name, 0);
+}
+
+static DWORD timeout_ms(uint64_t ns) {
+    if (ns == UINT64_MAX) return INFINITE;
+    uint64_t ms = ns / 1000000 + (ns % 1000000 != 0);
+    return ms >= INFINITE ? INFINITE - 1 : (DWORD)ms;
+}
+
+int plat_thread_join_ns(PlatThread *thread, uint64_t ns) {
+    if (WaitForSingleObjectEx((HANDLE)thread, timeout_ms(ns), FALSE) != WAIT_OBJECT_0) return 0;
+    CloseHandle((HANDLE)thread);
+    return 1;
+}
+
+void plat_thread_join(PlatThread *thread) { (void)plat_thread_join_ns(thread, UINT64_MAX); }
+
+void plat_thread_detach(PlatThread *thread) { CloseHandle((HANDLE)thread); }
+
+int plat_thread_spawn(PlatThreadFn fn, void *arg, const char *name, size_t stack) {
+    PlatThread *thread = plat_thread_new_ex(fn, arg, name, stack);
+    if (!thread) return 0;
+    plat_thread_detach(thread);
+    return 1;
+}
+
+uint32_t plat_cpu_count(void) {
+    SYSTEM_INFO system;
+    GetSystemInfo(&system);
+    return system.dwNumberOfProcessors;
+}
+
+void plat_thread_priority(int prio) { SetThreadPriority(GetCurrentThread(), prio); }
+void plat_thread_set_priority(PlatThread *thread, int prio) { SetThreadPriority((HANDLE)thread, prio); }
+int plat_thread_priority_get(void) { return GetThreadPriority(GetCurrentThread()); }
+
+uint32_t plat_thread_id(void) { return GetCurrentThreadId(); }
+
+void plat_yield(void) { SwitchToThread(); }
+
+static INIT_ONCE clock_once = INIT_ONCE_STATIC_INIT;
+static uint64_t counter_hz;
+static PlatScale clock_scale;
+
+static BOOL CALLBACK init_clock(PINIT_ONCE once, void *parameter, void **context) {
+    (void)once; (void)parameter; (void)context;
+    LARGE_INTEGER frequency;
+    QueryPerformanceFrequency(&frequency);
+    counter_hz = (uint64_t)frequency.QuadPart;
+    clock_scale = plat_scale(1000000000, counter_hz);
+    return TRUE;
+}
+
+uint64_t plat_counter(void) {
+    LARGE_INTEGER counter;
+    QueryPerformanceCounter(&counter);
+    return (uint64_t)counter.QuadPart;
+}
+
+uint64_t plat_counter_hz(void) {
+    InitOnceExecuteOnce(&clock_once, init_clock, NULL, NULL);
+    return counter_hz;
+}
+
+uint64_t plat_now_ns(void) {
+    InitOnceExecuteOnce(&clock_once, init_clock, NULL, NULL);
+    return plat_scaled(clock_scale, plat_counter());
+}
+
+void plat_timer_1ms(void) { (void)plat_counter_hz(); }
+
+static INIT_ONCE timer_once = INIT_ONCE_STATIC_INIT;
+static DWORD timer_slot;
+
+static VOID CALLBACK close_timer(void *context) { CloseHandle((HANDLE)context); }
+
+static BOOL CALLBACK init_timer_slot(PINIT_ONCE once, void *parameter, void **context) {
+    (void)once; (void)parameter; (void)context;
+    timer_slot = FlsAlloc(close_timer);
+    return TRUE;
+}
+
+void plat_wait_ns(uint64_t ns) {
+    if (!ns) return;
+    BOOL cache = InitOnceExecuteOnce(&timer_once, init_timer_slot, NULL, NULL) && timer_slot != FLS_OUT_OF_INDEXES;
+    HANDLE timer = cache ? FlsGetValue(timer_slot) : NULL;
+    BOOL temporary = FALSE;
+    if (!timer) {
+        const DWORD access = TIMER_MODIFY_STATE | SYNCHRONIZE;
+        timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, access);
+        if (!timer) timer = CreateWaitableTimerExW(NULL, NULL, 0, access);
+        temporary = timer && (!cache || !FlsSetValue(timer_slot, timer));
+    }
+
+    uint64_t start = plat_now_ns();
+    uint64_t left = ns;
+    do {
+        LARGE_INTEGER due = {.QuadPart = -(LONGLONG)(left / 100 + (left % 100 != 0))};
+        if (!timer || !SetWaitableTimerEx(timer, &due, 0, NULL, NULL, NULL, 0)
+            || WaitForSingleObjectEx(timer, INFINITE, FALSE) != WAIT_OBJECT_0) {
+            // Cap the coarse fallback so UINT64_MAX stays finite here.
+            DWORD ms = timeout_ms(left);
+            Sleep(ms == INFINITE ? INFINITE - 1 : ms);
+        }
+        uint64_t elapsed = plat_now_ns() - start;
+        if (elapsed >= ns) break;
+        left = ns - elapsed;
+    } while (1);
+    if (temporary) CloseHandle(timer);
+}
+
+void plat_sleep_ns(uint64_t ns) { plat_wait_ns(ns); }
+void plat_sleep_ms(uint32_t ms) { plat_wait_ns((uint64_t)ms * 1000000); }
+
+void plat_mutex_init(PlatMutex *m) { InitializeSRWLock((PSRWLOCK)m); }
+void plat_mutex_lock(PlatMutex *m) { AcquireSRWLockExclusive((PSRWLOCK)m); }
+void plat_mutex_lock_from(PlatMutex *m, uintptr_t ra) { (void)ra; plat_mutex_lock(m); }
+int plat_mutex_trylock(PlatMutex *m) { return TryAcquireSRWLockExclusive((PSRWLOCK)m) != 0; }
+void plat_mutex_unlock(PlatMutex *m) { ReleaseSRWLockExclusive((PSRWLOCK)m); }
+void plat_mutex_lock_shared(PlatMutex *m) { AcquireSRWLockShared((PSRWLOCK)m); }
+int plat_mutex_trylock_shared(PlatMutex *m) { return TryAcquireSRWLockShared((PSRWLOCK)m) != 0; }
+void plat_mutex_unlock_shared(PlatMutex *m) { ReleaseSRWLockShared((PSRWLOCK)m); }
+
+void plat_cond_init(PlatCond *c) { InitializeConditionVariable((PCONDITION_VARIABLE)c); }
+int plat_cond_wait_ns(PlatCond *c, PlatMutex *m, uint64_t ns) {
+    return SleepConditionVariableSRW((PCONDITION_VARIABLE)c, (PSRWLOCK)m, timeout_ms(ns), 0)
+           || GetLastError() != ERROR_TIMEOUT;
+}
+void plat_cond_wait(PlatCond *c, PlatMutex *m) { (void)plat_cond_wait_ns(c, m, UINT64_MAX); }
+void plat_cond_signal(PlatCond *c) { WakeConditionVariable((PCONDITION_VARIABLE)c); }
+void plat_cond_broadcast(PlatCond *c) { WakeAllConditionVariable((PCONDITION_VARIABLE)c); }

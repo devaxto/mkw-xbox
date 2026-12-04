@@ -10,3 +10,4 @@
 - `triangle.hlsl` defines the synthetic vertex and pixel shaders compiled to embedded DXIL at build time.
 - `d3d12_pipeline.h` creates the root signature and graphics pipeline shared by the UWP host and Windows test.
 - `uwp_graphics_test.cpp` uses WARP to validate the embedded DXIL and graphics pipeline before packaging.
+- `uwp_sync_test.c` checks the monotonic clock, timed waits, locks, conditions and worker joins on Windows.
