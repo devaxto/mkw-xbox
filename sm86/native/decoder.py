@@ -1,12 +1,16 @@
 """Adapt the hand-written C decoder to the Python translator's small field interface.
 
 The host library is compiled once per source/compiler hash under build/, never from a specification or game input.
+The compiler is SM86_CC (a JSON list, as spec.py's --cc: Windows paths have spaces), else CC, else cc. The setups set
+SM86_CC to the package's zig cc and, on Windows, SM86_CRT to its prebuilt C runtime (setup/lib/crt/link.json): a
+player's PC has no cc, and the 0.4.0 and 0.4.1 Windows builders stopped at the shaders step on it (issue #73).
 Usage: from decoder import NativeDecoder; decoder = NativeDecoder(); decoded = decoder.decode(word).
 A native translator can instead compile decode.c and call sm86_decode directly, without Python or a host compiler.
 """
 
 import ctypes
 import hashlib
+import json
 import os
 import shlex
 import subprocess
@@ -57,25 +61,80 @@ class Decoded:
     values: tuple[ItemValue, ...]
 
 
+def compiler() -> list[str]:
+    """SM86_CC as a JSON list (or one command line), else CC, else cc."""
+    raw = os.environ.get("SM86_CC", "").strip()
+    if raw.startswith("["):
+        try:
+            cc = json.loads(raw)
+        except json.JSONDecodeError:
+            cc = None
+        if isinstance(cc, list) and cc and all(isinstance(a, str) for a in cc):
+            return cc
+        print(f"decoder: SM86_CC {raw!r} is not a JSON list of strings; using CC or cc", file=sys.stderr)
+        raw = ""
+    return shlex.split(raw or os.environ.get("CC", "cc"), posix=os.name != "nt")
+
+
+def crt() -> Path | None:
+    """SM86_CRT: the package's Windows C runtime (link.json), linked with zig lld-link as the setup links its DLLs."""
+    raw = os.environ.get("SM86_CRT")
+    if not raw or os.name != "nt":
+        return None
+    path = Path(raw)
+    if not path.is_file():
+        print(f"decoder: SM86_CRT {raw} is not a file; zig cc links the decoder itself", file=sys.stderr)
+        return None
+    return path
+
+
+def build(cc: list[str], flags: list[str], link_json: Path | None, work: Path, out: Path) -> None:
+    """decode.c into the shared library out, in work (whose leftovers, objects and import libraries, go with it)."""
+    if link_json is None:
+        subprocess.run([*cc, *flags, str(HERE / "decode.c"), "-o", str(out)], check=True)
+        return
+    sys.path.insert(0, str(ROOT / "tools/prepare"))
+    import fastcc  # noqa: PLC0415
+    from machine import lld_link  # noqa: PLC0415
+
+    obj = work / "decode.o"
+    fastcc.compile_c(cc, link_json.resolve().parents[2], work, ["-std=c11", "-O2"], HERE / "decode.c", obj)
+    # lld-link exports only what it is told; zig cc -shared on MinGW exported every symbol
+    link = lld_link(cc[0], link_json, out, [str(obj)], "-EXPORT:sm86_decode", f"-IMPLIB:{work / 'decode.lib'}")
+    subprocess.run(link, check=True)
+
+
 def library_path() -> Path:
     """Use a source-addressed filename and atomic publication across translator workers."""
-    cc = shlex.split(os.environ.get("CC", "cc"))
+    cc = compiler()
+    link_json = crt()
     flags = ["-std=c11", "-O2", "-fPIC", "-shared"]
-    h = hashlib.sha256(repr((cc, flags, sys.platform, ctypes.sizeof(ctypes.c_void_p))).encode())
+    key = (cc, flags, str(link_json or ""), sys.platform, ctypes.sizeof(ctypes.c_void_p))
+    h = hashlib.sha256(repr(key).encode())
     for name in ("decode.c", "decode.h"):
         h.update((HERE / name).read_bytes())
+    if link_json:
+        h.update(link_json.read_bytes())
     folder = ROOT / "build/sm86-native"
     target = folder / (h.hexdigest()[:20] + (".dll" if os.name == "nt" else ".so"))
     if target.exists():
         return target
     folder.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=folder, suffix=target.suffix)
-    os.close(fd)
-    try:
-        subprocess.run([*cc, *flags, str(HERE / "decode.c"), "-o", tmp], check=True)
-        os.replace(tmp, target)
-    finally:
-        Path(tmp).unlink(missing_ok=True)
+    with tempfile.TemporaryDirectory(dir=folder) as work:
+        tmp = Path(work) / target.name
+        try:
+            build(cc, flags, link_json, Path(work), tmp)
+        except FileNotFoundError as e:
+            raise RuntimeError(
+                f"no C compiler {cc[0]!r} to build the SM86 decoder: set SM86_CC (a JSON list) or CC, "
+                "or translate with SM86_DECODER=spec"
+            ) from e
+        try:
+            os.replace(tmp, target)
+        except PermissionError:
+            # Windows: another worker published the same library first and has it loaded
+            if not target.exists():
+                raise
     return target
 
 
