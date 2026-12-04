@@ -147,6 +147,21 @@ def tool_env(glslc: str) -> dict[str, str]:
     return env
 
 
+def translate_env(glslc: str, game: Path, cc: list[str]) -> dict[str, str]:
+    """tool_env for translate.py, with the compiler its SM86 decoder library is built with (sm86/native/decoder.py):
+    the package's zig cc and, on Windows, its prebuilt C runtime. Without them it ran cc, which a player's PC does not
+    have, and the 0.4.0 and 0.4.1 Windows builders stopped at the shaders step (issue #73, WinError 2)."""
+    env = tool_env(glslc)
+    if DARWIN and "-target" in cc:  # the setups' Mac cc targets Linux (spec.py's tools); the decoder loads on the Mac
+        i = cc.index("-target")
+        cc = cc[:i] + cc[i + 2 :]
+    env["SM86_CC"] = json.dumps(cc)
+    crt = crt_spec(game, cc)
+    if crt:
+        env["SM86_CRT"] = str(crt)
+    return env
+
+
 def hold_lock(game: Path) -> object:
     """<game>/setup.lock held until this process ends; a second setup of the folder waits for the first. Why: an update
     set up in the background (prepare.py --next) may still run, its start screen closed, when the next start resumes

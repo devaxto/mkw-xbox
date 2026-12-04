@@ -49,7 +49,7 @@ for _p in (ROOT / "tools/build", ROOT / "tools/prepare", ROOT / "tools/ps5", ROO
 
 import build  # noqa: E402
 from layout import output_lock, read_checked  # noqa: E402
-from machine import Failed, default_cc, default_glslc, mem_gb, own_children, shader_jobs, tool_env  # noqa: E402
+from machine import Failed, default_cc, default_glslc, mem_gb, own_children, shader_jobs, translate_env  # noqa: E402
 from nup_reader import NupError, NupReader, is_nup  # noqa: E402
 from nup_writer import write_nup  # noqa: E402
 from ps5_prepare_common import (  # noqa: E402
@@ -1173,14 +1173,15 @@ def main() -> int:
             emit("skip", "shaders")
         else:
             emit("step", "shaders")
+            # host_cc builds the spec when there is none, and translate.py's decoder library always (issue #73)
+            host_target = "windows" if os.name == "nt" else "linux"
+            zig = find_zig(bundle)
+            if sys.platform == "darwin" and zig:
+                host_cc = [str(zig), "cc", "-target", "x86_64-linux-gnu"]
+            else:
+                host_cc = default_cc(tools_root, host_target)
             spec = find_existing_spec(args.shader_cache, bundle, work)
             if spec is None:
-                host_target = "windows" if os.name == "nt" else "linux"
-                zig = find_zig(bundle)
-                if sys.platform == "darwin" and zig:
-                    host_cc = [str(zig), "cc", "-target", "x86_64-linux-gnu"]
-                else:
-                    host_cc = default_cc(tools_root, host_target)
                 spec = sm86_spec(work, work, host_cc)
             copied = seed_shader_cache(args.shader_cache, out_dir / "spirv")
             if copied:
@@ -1191,7 +1192,7 @@ def main() -> int:
             run([sys.executable, str(ROOT / "tools/shaders/translate.py"), "--shaders", str(sh_dir),
                  "--out", str(out_dir / "spirv"), "--glslc", glslc, "--no-validate", "--progress",
                  "--jobs", str(args.jobs or shader_jobs()), "--spec", str(spec)],
-                env=tool_env(glslc), progress_prefix="progress")
+                env=translate_env(glslc, tools_root, host_cc), progress_prefix="progress")
             for gfile in (out_dir / "spirv").glob("*.glsl"):
                 gfile.unlink()
             done_map["shaders"] = sh_key

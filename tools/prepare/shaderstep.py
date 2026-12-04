@@ -11,7 +11,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from beside import Beside
-from machine import Failed, crt_spec, run, tool_env
+from machine import Failed, crt_spec, run, tool_env, translate_env
 
 ROOT = Path(__file__).resolve().parents[2]  # the repository, or the package's setup/src
 SHIPPED = ROOT / "FILES"  # the package's sources, one relative path per line (tools/build/dist.py)
@@ -184,7 +184,7 @@ def shaders(
         try:
             run([sys.executable, str(ROOT / "tools/shaders/translate.py"), "--shaders", str(sh),
                  "--out", str(dest / "spirv"), "--glslc", glslc, "--no-validate", "--progress", "--jobs", str(n),
-                 "--spec", str(spec), *base], env=tool_env(glslc), progress_prefix="progress",
+                 "--spec", str(spec), *base], env=translate_env(glslc, game, cc), progress_prefix="progress",
                 on_progress=on_progress)  # fmt: skip
             break
         except Failed as e:
