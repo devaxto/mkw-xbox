@@ -13,6 +13,7 @@
 using winrt::Windows::Gaming::Input::Gamepad;
 using winrt::Windows::Gaming::Input::GamepadButtons;
 using winrt::Windows::Gaming::Input::GamepadReading;
+using winrt::Windows::Gaming::Input::GamepadVibration;
 
 namespace {
 struct Apartment {
@@ -25,10 +26,79 @@ bool has_apartment() {
     return SUCCEEDED(apartment.result) || apartment.result == RPC_E_CHANGED_MODE;
 }
 
-struct Slot { Gamepad pad{nullptr}; };
+// The timer may run while the input thread updates the same slot.
+SRWLOCK slots_lock = SRWLOCK_INIT;
+struct SlotLock {
+    SlotLock() { AcquireSRWLockExclusive(&slots_lock); }
+    ~SlotLock() { ReleaseSRWLockExclusive(&slots_lock); }
+};
+
+struct Slot {
+    Gamepad pad{nullptr};
+    PTP_TIMER vibration_timer = nullptr;  // Created lazily, one per slot.
+    ULONGLONG vibration_deadline = 0;
+    ULONGLONG timer_deadline = 0;
+    GamepadVibration applied{};
+
+    ~Slot() {
+        if (!vibration_timer) return;
+        {
+            SlotLock lock;
+            vibration_deadline = 0;
+            SetThreadpoolTimer(vibration_timer, nullptr, 0, 0);
+        }
+        WaitForThreadpoolTimerCallbacks(vibration_timer, TRUE);
+        CloseThreadpoolTimer(vibration_timer);
+    }
+};
 std::array<Slot, INPUT_MAX_PLAYERS> slots{};
 uint32_t primary_generation;
 ULONGLONG rescan_at;
+
+bool apply_vibration(Slot &slot, GamepadVibration const &value) {
+    auto const &old = slot.applied;
+    if (old.LeftMotor == value.LeftMotor && old.RightMotor == value.RightMotor
+        && old.LeftTrigger == value.LeftTrigger && old.RightTrigger == value.RightTrigger) return true;
+    try {
+        slot.pad.Vibration(value);
+        slot.applied = value;
+        return true;
+    } catch (winrt::hresult_error const &) {
+        return false;
+    }
+}
+
+void arm_vibration_timer(Slot &slot, ULONGLONG now) {
+    uint64_t ticks = 0ull - (slot.vibration_deadline - now) * 10000ull;
+    FILETIME due{static_cast<DWORD>(ticks), static_cast<DWORD>(ticks >> 32)};
+    SetThreadpoolTimer(slot.vibration_timer, &due, 0, 0);
+    slot.timer_deadline = slot.vibration_deadline;
+}
+
+bool stop_vibration(Slot &slot) {
+    if (slot.timer_deadline) SetThreadpoolTimer(slot.vibration_timer, nullptr, 0, 0);
+    slot.vibration_deadline = 0;
+    slot.timer_deadline = 0;
+    return apply_vibration(slot, {});
+}
+
+void detach(Slot &slot) {
+    if (!slot.pad) return;
+    (void)stop_vibration(slot);
+    slot.pad = nullptr;
+    slot.applied = {};
+}
+
+void CALLBACK expire_vibration(PTP_CALLBACK_INSTANCE, void *context, PTP_TIMER) {
+    if (!has_apartment()) return;
+    SlotLock lock;
+    auto &slot = *static_cast<Slot *>(context);
+    if (!slot.vibration_deadline) return;
+    ULONGLONG now = GetTickCount64();
+    // A replacement may have extended the pulse since this callback was queued.
+    if (now < slot.vibration_deadline) arm_vibration_timer(slot, now);
+    else (void)stop_vibration(slot);
+}
 
 int16_t axis(double value) {
     return std::isfinite(value) ? static_cast<int16_t>(std::lround(std::clamp(value, -1.0, 1.0) * 32767)) : 0;
@@ -58,12 +128,13 @@ UwpPadReading uwp_pad_decode(const GamepadReading &reading) {
 uint32_t uwp_pad_update(uint32_t *generation) {
     ULONGLONG now = GetTickCount64();
     if (now >= rescan_at && has_apartment()) {
+        SlotLock lock;
         auto primary = slots[0].pad;
         try {
             auto connected = Gamepad::Gamepads();
             for (auto &slot : slots) {
                 uint32_t index;
-                if (slot.pad && !connected.IndexOf(slot.pad, index)) slot.pad = nullptr;
+                if (slot.pad && !connected.IndexOf(slot.pad, index)) detach(slot);
             }
             for (auto const &pad : connected) {
                 auto assigned = std::find_if(slots.begin(), slots.end(), [&](Slot const &slot) { return slot.pad == pad; });
@@ -73,7 +144,7 @@ uint32_t uwp_pad_update(uint32_t *generation) {
                 free_slot->pad = pad;
             }
         } catch (winrt::hresult_error const &) {
-            slots.fill(Slot{});
+            for (auto &slot : slots) detach(slot);
         }
         if (primary != slots[0].pad) ++primary_generation;
         rescan_at = now + 250;
@@ -92,9 +163,33 @@ int uwp_pad_read(int player, UwpPadReading *out) {
         *out = uwp_pad_decode(slots[player].pad.GetCurrentReading());
         return 1;
     } catch (winrt::hresult_error const &) {
-        slots[player].pad = nullptr;
+        SlotLock lock;
+        detach(slots[player]);
         if (player == 0) ++primary_generation;
         rescan_at = 0;
         return 0;
     }
+}
+
+GamepadVibration uwp_pad_vibration(uint16_t low, uint16_t high, bool triggers) {
+    GamepadVibration value{};
+    value.LeftMotor = low / 65535.0;
+    value.RightMotor = high / 65535.0;
+    if (triggers) value.LeftTrigger = value.RightTrigger = value.RightMotor;
+    return value;
+}
+
+int uwp_pad_rumble(int player, uint16_t low, uint16_t high, uint32_t ms, int triggers) {
+    if (player < 0 || player >= INPUT_MAX_PLAYERS || !has_apartment()) return 0;
+    SlotLock lock;
+    auto &slot = slots[player];
+    if (!slot.pad) return 0;
+    if (!ms || (!low && !high)) return stop_vibration(slot);
+    if (!slot.vibration_timer) slot.vibration_timer = CreateThreadpoolTimer(expire_vibration, &slot, nullptr);
+    if (!slot.vibration_timer || !apply_vibration(slot, uwp_pad_vibration(low, high, triggers != 0))) return 0;
+    ULONGLONG now = GetTickCount64();
+    slot.vibration_deadline = now + ms;
+    // Keep an earlier wakeup when a stream of commands extends the pulse.
+    if (!slot.timer_deadline || slot.vibration_deadline < slot.timer_deadline) arm_vibration_timer(slot, now);
+    return 1;
 }

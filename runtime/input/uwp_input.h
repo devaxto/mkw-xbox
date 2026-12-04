@@ -17,9 +17,12 @@ typedef struct {
 // until disconnected; generation advances when the primary controller changes.
 uint32_t uwp_pad_update(uint32_t *primary_generation);
 int uwp_pad_read(int player, UwpPadReading *out);
+// A zero duration or two zero amplitudes cancels the pulse.
+int uwp_pad_rumble(int player, uint16_t low, uint16_t high, uint32_t ms, int triggers);
 
 #ifdef __cplusplus
 }
 #include <winrt/Windows.Gaming.Input.h>
 UwpPadReading uwp_pad_decode(const winrt::Windows::Gaming::Input::GamepadReading &reading);
+winrt::Windows::Gaming::Input::GamepadVibration uwp_pad_vibration(uint16_t low, uint16_t high, bool triggers);
 #endif

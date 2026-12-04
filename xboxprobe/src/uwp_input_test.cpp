@@ -29,6 +29,13 @@ int main() {
     if (mask >> INPUT_MAX_PLAYERS) return 1;
     if (uwp_pad_read(-1, &mapped) || mapped.lx || mapped.down[PAD_SOUTH]) return 1;
     if (uwp_pad_read(INPUT_MAX_PLAYERS, &mapped)) return 1;
-    std::puts("UWP input: button positions, trigger thresholds, signed axes, and empty reads passed");
+    auto vibration = uwp_pad_vibration(65535, 32768, false);
+    if (vibration.LeftMotor != 1.0 || vibration.RightMotor != 32768.0 / 65535.0
+        || vibration.LeftTrigger || vibration.RightTrigger) return 1;
+    vibration = uwp_pad_vibration(0, 65535, true);
+    if (vibration.LeftMotor || vibration.RightMotor != 1.0
+        || vibration.LeftTrigger != 1.0 || vibration.RightTrigger != 1.0) return 1;
+    if (uwp_pad_rumble(-1, 65535, 0, 20, 0) || uwp_pad_rumble(INPUT_MAX_PLAYERS, 65535, 0, 20, 0)) return 1;
+    std::puts("UWP input: button positions, triggers, axes, empty reads, and vibration mapping passed");
     return 0;
 }

@@ -6,4 +6,4 @@
 - `uwp_memory_test.c` exercises the runtime's UWP memory primitives on Windows with synthetic data pages.
 - `uwp_file_test.c` exercises positional reads, including concurrent reads across the 4 GiB boundary, with a synthetic sparse file on Windows. The optional `--bench` mode times cached one-byte positional reads.
 - `uwp_audio_test.cpp` links the UWP XAudio2 sink and tests configuration rejection and, with a working endpoint, buffer refill and shutdown.
-- `uwp_input_test.cpp` checks physical button mapping, trigger thresholds, stick axes and empty reads with synthetic WinRT snapshots.
+- `uwp_input_test.cpp` checks physical button mapping, trigger thresholds, stick axes empty reads and vibration amplitude mapping with synthetic WinRT snapshots.

@@ -954,8 +954,15 @@ int input_rumble_triggers_enabled(void) {
 
 int input_rumble(int player, uint16_t low, uint16_t high, uint32_t ms) {
 #ifdef MKW_UWP_NATIVE
-    (void)player; (void)low; (void)high; (void)ms;
-    return 0;
+    plat_mutex_lock(&lock);
+    if (!state) start();
+    int ok = 0;
+    if (state == 1) {
+        (void)pads_update();
+        ok = uwp_pad_rumble(player, low, high, ms, input_rumble_triggers_enabled());
+    }
+    plat_mutex_unlock(&lock);
+    return ok;
 #else
     int ok = 0;
     static int triggers = -1;
