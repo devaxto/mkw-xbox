@@ -19,6 +19,8 @@
 #include <winrt/Windows.UI.Core.h>
 #include <winrt/Windows.UI.Popups.h>
 
+#include "d3d12_pipeline.h"
+
 using namespace winrt;
 using namespace Windows::ApplicationModel::Core;
 using namespace Windows::Gaming::Input;
@@ -27,6 +29,7 @@ using namespace Windows::UI::Popups;
 
 namespace {
 constexpr UINT BufferCount = 2;
+constexpr UINT Width = 1280, Height = 720;
 using FrameTimes = std::array<double, 120>;
 constexpr DXGI_FORMAT Format = DXGI_FORMAT_R8G8B8A8_UNORM;
 
@@ -121,9 +124,15 @@ struct Renderer {
     com_ptr<ID3D12CommandQueue> queue;
     com_ptr<IDXGISwapChain3> swap;
     com_ptr<ID3D12DescriptorHeap> heap;
-    com_ptr<ID3D12Resource> buffers[BufferCount];
-    com_ptr<ID3D12CommandAllocator> allocator;
-    com_ptr<ID3D12GraphicsCommandList> commands;
+    struct Frame {
+        com_ptr<ID3D12Resource> buffer;
+        com_ptr<ID3D12CommandAllocator> allocator;
+        com_ptr<ID3D12GraphicsCommandList> commands;
+        UINT64 submitted = 0;
+    };
+    Frame frames[BufferCount];
+    com_ptr<ID3D12RootSignature> root;
+    com_ptr<ID3D12PipelineState> pipeline;
     com_ptr<ID3D12Fence> fence;
     handle ready{CreateEventExW(nullptr, nullptr, 0, EVENT_MODIFY_STATE | SYNCHRONIZE)};
     UINT64 fenceValue = 0;
@@ -156,8 +165,8 @@ struct Renderer {
             write_report("capabilities=unavailable\n", OPEN_ALWAYS);
         }
         DXGI_SWAP_CHAIN_DESC1 swapDesc{};
-        swapDesc.Width = 1280;
-        swapDesc.Height = 720;
+        swapDesc.Width = Width;
+        swapDesc.Height = Height;
         swapDesc.Format = Format;
         swapDesc.SampleDesc.Count = 1;
         swapDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
@@ -179,53 +188,81 @@ struct Renderer {
         heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
         check_hresult(device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(heap.put())));
         descriptorSize = device->GetDescriptorHandleIncrementSize(heapDesc.Type);
-        for (UINT index = 0; index < BufferCount; ++index) {
-            check_hresult(swap->GetBuffer(index, IID_PPV_ARGS(buffers[index].put())));
-            device->CreateRenderTargetView(buffers[index].get(), nullptr, target(index));
-        }
+        stage = "Create DXIL graphics pipeline";
+        check_hresult(create_triangle_pipeline(*device, Format, root, pipeline));
+        write_report("dxil_pipeline=ok\n", OPEN_ALWAYS);
 
-        stage = "CreateCommandAllocator / CreateCommandList / CreateFence";
-        check_hresult(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(allocator.put())));
-        check_hresult(device->CreateCommandList(
-            0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.get(), nullptr, IID_PPV_ARGS(commands.put())));
-        check_hresult(commands->Close());
+        stage = "Create per-buffer frame resources";
+        for (UINT index = 0; index < BufferCount; ++index) {
+            auto& frame = frames[index];
+            check_hresult(swap->GetBuffer(index, IID_PPV_ARGS(frame.buffer.put())));
+            device->CreateRenderTargetView(frame.buffer.get(), nullptr, target(index));
+            check_hresult(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(frame.allocator.put())));
+            check_hresult(device->CreateCommandList(
+                0, D3D12_COMMAND_LIST_TYPE_DIRECT, frame.allocator.get(), pipeline.get(), IID_PPV_ARGS(frame.commands.put())));
+            check_hresult(frame.commands->Close());
+        }
+        stage = "CreateFence";
         check_hresult(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.put())));
     }
 
+    void wait_for_gpu(UINT64 submitted) {
+        stage = "Wait for GPU fence";
+        UINT64 const completed = fence->GetCompletedValue();
+        if (completed == UINT64_MAX) throw_hresult(DXGI_ERROR_DEVICE_REMOVED);
+        if (completed >= submitted) return;
+
+        check_hresult(fence->SetEventOnCompletion(submitted, ready.get()));
+        DWORD const status = WaitForSingleObjectEx(ready.get(), 5000, FALSE);
+        if (status == WAIT_FAILED) throw_last_error();
+        if (status != WAIT_OBJECT_0) throw_hresult(HRESULT_FROM_WIN32(ERROR_TIMEOUT));
+        if (fence->GetCompletedValue() == UINT64_MAX) throw_hresult(DXGI_ERROR_DEVICE_REMOVED);
+    }
+
     void present(bool pressed) {
-        stage = "Reset / record frame";
-        check_hresult(allocator->Reset());
-        check_hresult(commands->Reset(allocator.get(), nullptr));
         UINT const index = swap->GetCurrentBackBufferIndex();
+        auto& frame = frames[index];
+        // Reuse an allocator only when this buffer's prior submission has completed.
+        wait_for_gpu(frame.submitted);
+        stage = "Reset / record frame";
+        auto* commands = frame.commands.get();
+        check_hresult(frame.allocator->Reset());
+        check_hresult(commands->Reset(frame.allocator.get(), pipeline.get()));
 
         D3D12_RESOURCE_BARRIER barrier{};
         barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        barrier.Transition = {buffers[index].get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+        barrier.Transition = {frame.buffer.get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
             D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET};
         commands->ResourceBarrier(1, &barrier);
         float const blue[] = {0.05f, 0.18f, 0.42f, 1.0f};
         float const green[] = {0.06f, 0.58f, 0.22f, 1.0f};
-        commands->ClearRenderTargetView(target(index), pressed ? green : blue, 0, nullptr);
+        auto const rtv = target(index);
+        commands->ClearRenderTargetView(rtv, pressed ? green : blue, 0, nullptr);
+        commands->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+        D3D12_VIEWPORT const viewport{0.0f, 0.0f, static_cast<float>(Width), static_cast<float>(Height), 0.0f, 1.0f};
+        D3D12_RECT const scissors{0, 0, Width, Height};
+        commands->RSSetViewports(1, &viewport);
+        commands->RSSetScissorRects(1, &scissors);
+        commands->SetGraphicsRootSignature(root.get());
+        commands->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        commands->DrawInstanced(3, 1, 0, 0);
+
         barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
         barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
         commands->ResourceBarrier(1, &barrier);
         check_hresult(commands->Close());
 
-        stage = "Present";
-        ID3D12CommandList* submitted[] = {commands.get()};
+        ID3D12CommandList* submitted[] = {commands};
         queue->ExecuteCommandLists(1, submitted);
-        check_hresult(swap->Present(1, 0));
-        stage = "Wait for GPU fence";
+        HRESULT const result = swap->Present(1, 0);
+        stage = "Signal GPU fence";
         check_hresult(queue->Signal(fence.get(), ++fenceValue));
-        check_hresult(fence->SetEventOnCompletion(fenceValue, ready.get()));
-        DWORD const status = WaitForSingleObjectEx(ready.get(), 5000, FALSE);
-        if (status == WAIT_FAILED) {
-            throw_last_error();
-        }
-        if (status != WAIT_OBJECT_0) {
-            throw_hresult(HRESULT_FROM_WIN32(ERROR_TIMEOUT));
-        }
+        frame.submitted = fenceValue;
+        stage = "Present";
+        check_hresult(result);
     }
+
+    void drain() { wait_for_gpu(fenceValue); }
 };
 
 bool a_pressed() {
@@ -289,6 +326,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
                     }
                 }
             }
+            renderer.drain();
         } catch (hresult_error const& error) {
             std::ostringstream failure;
             failure << "failed_stage=" << renderer.stage << '\n'
