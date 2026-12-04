@@ -185,8 +185,11 @@ def mem_total_gb() -> float:
 
 def runtime_sources(target: Target) -> list[Path]:
     """Every runtime .c/.cpp of the target. Linux: no Win32 file (*_win.*, platform/win32*.c). Windows: no
-    platform/linux*.c. PS5 platform files are built by the native PS5 tooling."""
-    srcs = [p for pattern in ("*.c", "*.cpp") for p in RUNTIME.rglob(pattern) if not p.stem.startswith("ps5_")]
+    platform/linux*.c. PS5 and UWP platform files are compiled by their respective build workflows."""
+    srcs = [
+        p for pattern in ("*.c", "*.cpp") for p in RUNTIME.rglob(pattern)
+        if not p.stem.startswith(("ps5_", "uwp_"))
+    ]
     if target is LINUX:
         return sorted(p for p in srcs if not p.stem.endswith("_win") and not p.stem.startswith("win32"))
     return sorted(p for p in srcs if not p.stem.startswith("linux"))

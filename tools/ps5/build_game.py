@@ -92,7 +92,7 @@ def source_files() -> list[Path]:
             continue
         if relative.parts[:2] == ("runtime", "platform") and source.stem not in PLATFORM_SOURCES:
             continue
-        if source.stem.endswith("_win"):
+        if source.stem.endswith("_win") or source.stem.startswith("uwp_"):
             continue
         if source.name in SDL_EXCLUDES:
             continue

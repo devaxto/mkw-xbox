@@ -9,7 +9,8 @@
 | `linux_fs.c` | Linux: files and file system (atomic write, rename without replace) |
 | `linux_mem.c` | Linux: virtual memory, write watching with userfaultfd (Linux 6.7+), fault handler; `plat_mem_poke` writes through the protection via `/proc/self/mem` |
 | `linux_sys.c` | Linux: process, local IPC (Unix sockets), desktop, libraries, machine load (CPU, temperature, GPU) and desktop shortcut |
-| `win32.c`, `win32_int.h` | Windows: threads, preemption (SuspendThread), fibers, clock, locks; the header is what the `win32_*.c` parts share |
+| `win32.c`, `win32_int.h` | Windows: threads, preemption (SuspendThread), clock, locks; the header is what the `win32_*.c` parts share |
+| `win32_fiber.c` | Shared Windows desktop and UWP fibers using native stack and floating-point context switches |
 | `win32_fs.c` | Windows: files and file system (UTF-16 paths) |
 | `win32_mem.c` | Windows: virtual memory and write watching (`MEM_WRITE_WATCH`) |
 | `uwp_mem.c` | UWP data-page reservations, commits, decommits, protection and page-state queries. The synthetic Windows test exercises this subset independently. Write-watch requests fail until the platform supports them. |

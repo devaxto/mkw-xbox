@@ -1,6 +1,6 @@
 // Windows implementation of platform.h: CreateThread, QueryPerformanceCounter, high-resolution waitable timers,
 // SRW locks and condition variables.
-// The parts: win32.c (threads, interruption, fibers, time, locks), win32_fs.c, win32_mem.c, win32_sys.c, win32_load.c.
+// The parts: win32.c (threads, interruption, time, locks), win32_fs.c, win32_mem.c, win32_sys.c, win32_load.c.
 #define _WIN32_WINNT 0x0A00   // Windows 10, which the game needs anyway (Vulkan 1.3): SetProcessInformation
 #include <intrin.h>
 #include <io.h>
@@ -218,50 +218,6 @@ int plat_intr_resume(PlatIntr *t, uint64_t to) {
     }
     ResumeThread(t->h);
     return ok;
-}
-
-// ---- fibers: Windows fibers with FIBER_FLAG_FLOAT_SWITCH (the MXCSR and x87 control word switch with them).
-struct PlatFiber {
-    void *h;
-    void (*fn)(void *arg);
-    void *arg;
-};
-
-static __thread PlatFiber self_fiber;
-
-PlatFiber *plat_fiber_self(void) {
-    self_fiber.h = ConvertThreadToFiberEx(NULL, FIBER_FLAG_FLOAT_SWITCH);
-    return self_fiber.h ? &self_fiber : NULL;
-}
-
-void plat_fiber_unself(void) {
-    ConvertFiberToThread();
-    self_fiber.h = NULL;
-}
-
-static void WINAPI fiber_start(void *p) {
-    PlatFiber *f = p;
-    f->fn(f->arg);
-}
-
-PlatFiber *plat_fiber_new(size_t stack, void (*fn)(void *arg), void *arg) {
-    PlatFiber *f = malloc(sizeof *f);
-    if (!f) return NULL;
-    f->fn = fn, f->arg = arg;
-    f->h = CreateFiberEx(0x10000, stack, FIBER_FLAG_FLOAT_SWITCH, fiber_start, f);
-    if (!f->h) {
-        free(f);
-        return NULL;
-    }
-    return f;
-}
-
-void plat_fiber_switch(PlatFiber *to) { SwitchToFiber(to->h); }
-
-void plat_fiber_free(PlatFiber *f) {
-    if (!f) return;
-    DeleteFiber(f->h);
-    free(f);
 }
 
 int plat_thread_spawn(PlatThreadFn fn, void *arg, const char *name, size_t stack) {

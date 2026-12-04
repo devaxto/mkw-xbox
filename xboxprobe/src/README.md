@@ -11,3 +11,4 @@
 - `d3d12_pipeline.h` creates the root signature and graphics pipeline shared by the UWP host and Windows test.
 - `uwp_graphics_test.cpp` uses WARP to validate the embedded DXIL and graphics pipeline before packaging.
 - `uwp_sync_test.c` checks the monotonic clock, timed waits, locks, conditions and worker joins on Windows.
+- `uwp_fiber_test.c` checks stack and floating-point state across a thread migration and verifies fiber-local cleanup.
