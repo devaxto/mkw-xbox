@@ -25,7 +25,8 @@ bool has_apartment() {
     return SUCCEEDED(apartment.result) || apartment.result == RPC_E_CHANGED_MODE;
 }
 
-std::array<Gamepad, INPUT_MAX_PLAYERS> slots{};
+struct Slot { Gamepad pad{nullptr}; };
+std::array<Slot, INPUT_MAX_PLAYERS> slots{};
 uint32_t primary_generation;
 ULONGLONG rescan_at;
 
@@ -57,40 +58,41 @@ UwpPadReading uwp_pad_decode(const GamepadReading &reading) {
 uint32_t uwp_pad_update(uint32_t *generation) {
     ULONGLONG now = GetTickCount64();
     if (now >= rescan_at && has_apartment()) {
-        auto primary = slots[0];
+        auto primary = slots[0].pad;
         try {
             auto connected = Gamepad::Gamepads();
-            for (auto &pad : slots) {
+            for (auto &slot : slots) {
                 uint32_t index;
-                if (pad && !connected.IndexOf(pad, index)) pad = nullptr;
+                if (slot.pad && !connected.IndexOf(slot.pad, index)) slot.pad = nullptr;
             }
             for (auto const &pad : connected) {
-                if (std::find(slots.begin(), slots.end(), pad) != slots.end()) continue;
-                auto free_slot = std::find(slots.begin(), slots.end(), nullptr);
+                auto assigned = std::find_if(slots.begin(), slots.end(), [&](Slot const &slot) { return slot.pad == pad; });
+                if (assigned != slots.end()) continue;
+                auto free_slot = std::find_if(slots.begin(), slots.end(), [](Slot const &slot) { return !slot.pad; });
                 if (free_slot == slots.end()) break;
-                *free_slot = pad;
+                free_slot->pad = pad;
             }
         } catch (winrt::hresult_error const &) {
-            slots.fill(nullptr);
+            slots.fill(Slot{});
         }
-        if (primary != slots[0]) ++primary_generation;
+        if (primary != slots[0].pad) ++primary_generation;
         rescan_at = now + 250;
     }
     *generation = primary_generation;
     uint32_t connected = 0;
     for (unsigned index = 0; index < slots.size(); ++index)
-        if (slots[index]) connected |= 1u << index;
+        if (slots[index].pad) connected |= 1u << index;
     return connected;
 }
 
 int uwp_pad_read(int player, UwpPadReading *out) {
     *out = {};
-    if (player < 0 || player >= INPUT_MAX_PLAYERS || !slots[player] || !has_apartment()) return 0;
+    if (player < 0 || player >= INPUT_MAX_PLAYERS || !slots[player].pad || !has_apartment()) return 0;
     try {
-        *out = uwp_pad_decode(slots[player].GetCurrentReading());
+        *out = uwp_pad_decode(slots[player].pad.GetCurrentReading());
         return 1;
     } catch (winrt::hresult_error const &) {
-        slots[player] = nullptr;
+        slots[player].pad = nullptr;
         if (player == 0) ++primary_generation;
         rescan_at = 0;
         return 0;
