@@ -4,4 +4,4 @@
 - `AppxManifest.xml` declares the x64 UWP application and package identity.
 - `build.ps1` compiles the host, packs it with MakeAppx and signs it with a test certificate.
 - `uwp_memory_test.c` exercises the runtime's UWP memory primitives on Windows with synthetic data pages.
-- `uwp_file_test.c` exercises positional reads, including concurrent reads across the 4 GiB boundary, with a synthetic sparse file on Windows.
+- `uwp_file_test.c` exercises positional reads, including concurrent reads across the 4 GiB boundary, with a synthetic sparse file on Windows. The optional `--bench` mode times cached one-byte positional reads.

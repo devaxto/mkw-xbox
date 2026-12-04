@@ -18,6 +18,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Exercise UWP runtime primitives on Windows
         shell: cmd
         run: |
@@ -27,17 +29,31 @@ jobs:
           if errorlevel 1 exit /b 1
           uwp-memory-test.exe
           if errorlevel 1 exit /b 1
-          clang-cl /nologo /std:c11 /W4 /WX /MT /c /DWINAPI_FAMILY=WINAPI_FAMILY_APP runtime/platform/uwp_fs.c /Fo:uwp-fs.obj
+          clang-cl /nologo /std:c11 /W4 /WX /MT /O2 /c /DWINAPI_FAMILY=WINAPI_FAMILY_APP runtime/platform/uwp_fs.c /Fo:uwp-fs.obj
           if errorlevel 1 exit /b 1
-          clang-cl /nologo /std:c11 /W4 /WX /MT xboxprobe/src/uwp_file_test.c uwp-fs.obj /Fe:uwp-file-test.exe /link windowsapp.lib
+          clang-cl /nologo /std:c11 /W4 /WX /MT /O2 xboxprobe/src/uwp_file_test.c uwp-fs.obj /Fe:uwp-file-test.exe /link windowsapp.lib
           if errorlevel 1 exit /b 1
-          uwp-file-test.exe
+          git show 266469bd2c8c2873fb21f8ed2ba4fd679250c069:runtime/platform/uwp_fs.c > uwp-fs-baseline.c
+          if errorlevel 1 exit /b 1
+          clang-cl /nologo /std:c11 /W4 /WX /MT /O2 /c /DWINAPI_FAMILY=WINAPI_FAMILY_APP /Iruntime/platform uwp-fs-baseline.c /Fo:uwp-fs-baseline.obj
+          if errorlevel 1 exit /b 1
+          clang-cl /nologo /std:c11 /W4 /WX /MT /O2 xboxprobe/src/uwp_file_test.c uwp-fs-baseline.obj /Fe:uwp-file-baseline.exe /link windowsapp.lib
+          if errorlevel 1 exit /b 1
+          echo Before: event allocated for every read
+          uwp-file-baseline.exe --bench
+          if errorlevel 1 exit /b 1
+          echo After: event reused per fiber
+          uwp-file-test.exe --bench
       - name: Build signed APPX
         shell: cmd
         run: |
           call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64
           if errorlevel 1 exit /b 1
           powershell -NoProfile -ExecutionPolicy Bypass -File xboxprobe/src/build.ps1
+          if errorlevel 1 exit /b 1
+          clang-cl /nologo /std:c11 /W4 /WX /MT /O2 /c /DWINAPI_FAMILY=WINAPI_FAMILY_APP runtime/platform/uwp_mem.c /Fo:uwp-mem.obj
+          if errorlevel 1 exit /b 1
+          lib /nologo /machine:x64 /out:build\xboxprobe\mkw-uwp-runtime-x64.lib uwp-mem.obj uwp-fs.obj
       - uses: actions/upload-artifact@v4
         with:
           name: XboxD3D12Probe-x64
@@ -45,3 +61,32 @@ jobs:
           path: |
             build/xboxprobe/XboxD3D12Probe-x64.appx
             build/xboxprobe/XboxD3D12Probe.cer
+            build/xboxprobe/mkw-uwp-runtime-x64.lib
+
+  release:
+    if: github.repository == 'devaxto/mkw-xbox' && github.ref == 'refs/heads/xbox/d3d12-probe'
+    needs: package
+    runs-on: ubuntu-latest
+    concurrency: xbox-uwp-v0.3.0
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: XboxD3D12Probe-x64
+          path: release
+      - name: Publish Xbox UWP preview
+        working-directory: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=xbox-uwp-v0.3.0
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            exit 0
+          fi
+          sha256sum XboxD3D12Probe-x64.appx XboxD3D12Probe.cer mkw-uwp-runtime-x64.lib > SHA256SUMS.txt
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+            --title "Xbox UWP preview 0.3.0" \
+            --notes "Developer preview. Includes the native D3D12 diagnostics APPX, matching test certificate, and a static library with the UWP file and memory primitives. The I/O backend reuses the completion event per fiber. Tested on the Windows runner with synthetic data. Console compatibility remains unverified. No game or game assets are included." \
+            XboxD3D12Probe-x64.appx XboxD3D12Probe.cer mkw-uwp-runtime-x64.lib SHA256SUMS.txt

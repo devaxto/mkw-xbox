@@ -1,6 +1,7 @@
 // Exercise concurrent UWP positional reads against a synthetic sparse file.
 #include <windows.h>
 #include <winioctl.h>
+#include <string.h>
 
 #include "../../runtime/platform/platform.h"
 
@@ -33,7 +34,21 @@ static void CALLBACK read_repeatedly(PTP_CALLBACK_INSTANCE instance, void *conte
     } \
 } while (0)
 
-int main(void) {
+static int bench(PlatFile *file) {
+    const unsigned reads = 100000;
+    unsigned char data;
+    LARGE_INTEGER start, end, frequency;
+    if (!QueryPerformanceFrequency(&frequency) || !QueryPerformanceCounter(&start)) return 0;
+    for (unsigned index = 0; index < reads; ++index) {
+        if (plat_file_pread(file, &data, 1, 0) != 1 || data != 'L') return 0;
+    }
+    if (!QueryPerformanceCounter(&end)) return 0;
+    double ns = (double)(end.QuadPart - start.QuadPart) * 1e9 / (double)frequency.QuadPart;
+    printf("Cached positional reads: %.0f ns/read over %u reads\n", ns / reads, reads);
+    return 1;
+}
+
+int main(int argc, char **argv) {
     int result = 1;
     PlatFile *file = NULL;
     PTP_WORK low_work = NULL, high_work = NULL;
@@ -60,6 +75,9 @@ int main(void) {
     CHECK(plat_file_pread(file, NULL, 0, 0) == 0);
     CHECK(plat_file_pread(file, data, 1, UINT64_MAX) == -1);
 
+    if (argc == 2 && !strcmp(argv[1], "--bench")) {
+        CHECK(bench(file));
+    }
     ReadContext low = {file, 0, 'L', 0}, high = {file, large_offset, 'H', 0};
     low_work = CreateThreadpoolWork(read_repeatedly, &low, NULL);
     high_work = CreateThreadpoolWork(read_repeatedly, &high, NULL);

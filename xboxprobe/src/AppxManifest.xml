@@ -3,7 +3,7 @@
          xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
          IgnorableNamespaces="uap">
   <Identity Name="PitStop.Xbox.GraphicsProbe" Publisher="CN=Pit Stop Xbox Graphics Probe"
-            Version="0.2.0.0" ProcessorArchitecture="x64" />
+            Version="0.3.0.0" ProcessorArchitecture="x64" />
   <Properties>
     <DisplayName>Xbox D3D12 Probe</DisplayName>
     <PublisherDisplayName>Pit Stop Graphics Probe</PublisherDisplayName>

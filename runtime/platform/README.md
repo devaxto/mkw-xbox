@@ -13,7 +13,7 @@
 | `win32_fs.c` | Windows: files and file system (UTF-16 paths) |
 | `win32_mem.c` | Windows: virtual memory and write watching (`MEM_WRITE_WATCH`) |
 | `uwp_mem.c` | UWP data-page reservations, commits, decommits, protection and page-state queries. The synthetic Windows test exercises this subset independently. Write-watch requests fail until the platform supports them. |
-| `uwp_fs.c` | UWP read-only file handles, UTF-8 paths and overlapped 64-bit positional reads within the app container access rules |
+| `uwp_fs.c` | UWP read-only file handles, UTF-8 paths and overlapped 64-bit positional reads within the app container access rules. Reuses one completion event per fiber and closes it at exit. |
 | `win32_sys.c` | Windows: process, local IPC (named pipes), desktop and libraries |
 | `win32_load.c` | Windows: machine load (CPU, PDH for temperature and GPU) and desktop shortcut |
 | `ps5_memory.c`, `ps5_memory.h` | PS5: CPU-only direct backing for one owned 64 KiB block, used by the native smoke probe |
