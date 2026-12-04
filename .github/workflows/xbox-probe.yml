@@ -88,7 +88,7 @@ jobs:
     if: github.repository == 'devaxto/mkw-xbox' && github.ref == 'refs/heads/xbox/d3d12-probe'
     needs: package
     runs-on: ubuntu-latest
-    concurrency: xbox-uwp-v0.3.0
+    concurrency: xbox-uwp-v0.4.0
     permissions:
       contents: write
     steps:
@@ -102,12 +102,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          tag=xbox-uwp-v0.3.0
+          tag=xbox-uwp-v0.4.0
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             exit 0
           fi
           sha256sum XboxD3D12Probe-x64.appx XboxD3D12Probe.cer mkw-uwp-runtime-x64.lib > SHA256SUMS.txt
           gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
-            --title "Xbox UWP preview 0.3.0" \
-            --notes "Developer preview. Includes the native D3D12 diagnostics APPX, matching test certificate, and a static library with the UWP file and memory primitives. The I/O backend reuses the completion event per fiber. Tested on the Windows runner with synthetic data. Console compatibility remains unverified. No game or game assets are included." \
+            --title "Xbox UWP preview 0.4.0" \
+            --notes "Developer preview with a signed D3D12 test APPX and public test certificate. The x64 runtime library includes UWP memory, positional I/O, XAudio2 output, gamepad input and vibration, and thread synchronization. The graphics test uses embedded DXIL and separate frame resources. Validation runs on Windows. The APPX contains synthetic content only." \
             XboxD3D12Probe-x64.appx XboxD3D12Probe.cer mkw-uwp-runtime-x64.lib SHA256SUMS.txt
