@@ -3,8 +3,6 @@
 
 #include <windows.h>
 #include <mmreg.h>
-#include <ks.h>
-#include <ksmedia.h>
 #include <xaudio2.h>
 
 #include <cmath>
@@ -13,6 +11,9 @@
 namespace {
 constexpr unsigned QueueDepth = 3;
 constexpr unsigned SurroundChannels = 6;
+// WAVEFORMATEXTENSIBLE channel order: FL FR for stereo, then FC LFE BL BR for 5.1.
+constexpr DWORD StereoMask = 0x03;
+constexpr DWORD SurroundMask = 0x3f;
 }
 
 struct UwpAudio final : IXAudio2VoiceCallback, IXAudio2EngineCallback {
@@ -111,7 +112,7 @@ UwpAudio *uwp_audio_open(int rate, int channels, UwpAudioPull pull, void *user) 
     format.Format.nAvgBytesPerSec = format.Format.nSamplesPerSec * format.Format.nBlockAlign;
     format.Format.cbSize = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX);
     format.Samples.wValidBitsPerSample = format.Format.wBitsPerSample;
-    format.dwChannelMask = channels == 6 ? KSAUDIO_SPEAKER_5POINT1 : KSAUDIO_SPEAKER_STEREO;
+    format.dwChannelMask = channels == 6 ? SurroundMask : StereoMask;
     format.SubFormat = {WAVE_FORMAT_IEEE_FLOAT, 0, 0x0010, {0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71}};
     if (FAILED(audio->engine->CreateSourceVoice(&audio->source, &format.Format, 0, 3.0f, audio))
         || FAILED(audio->source->Start())) {
