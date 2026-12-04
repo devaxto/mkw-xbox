@@ -15,7 +15,7 @@
 | `win32_mem.c` | Windows: virtual memory and write watching (`MEM_WRITE_WATCH`) |
 | `uwp_mem.c` | UWP data-page reservations, commits, decommits, protection and page-state queries. The synthetic Windows test exercises this subset independently. Write-watch requests fail until the platform supports them. |
 | `uwp_sync.c` | UWP host thread lifecycle, QPC and high-resolution waits, SRW locks and condition variables |
-| `uwp_fs.c` | UWP read-only file handles, UTF-8 paths and overlapped 64-bit positional reads within the app container access rules. Reuses one completion event per fiber and closes it at exit. |
+| `uwp_fs.c` | UWP read-only file handles, UTF-8 paths, mapped file views, file identity and overlapped 64-bit positional reads within the app container access rules. Reuses one completion event per fiber and closes it at exit. |
 | `uwp_audio.cpp`, `uwp_audio.h` | UWP XAudio2 2.9 output with a preallocated three-block queue, fed outside the XAudio2 callback thread |
 | `win32_sys.c` | Windows: process, local IPC (named pipes), desktop and libraries |
 | `win32_load.c` | Windows: machine load (CPU, PDH for temperature and GPU) and desktop shortcut |

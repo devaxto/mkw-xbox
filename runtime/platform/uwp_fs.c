@@ -1,6 +1,7 @@
 // Positional reads for files accessible to the UWP app container.
 #include <windows.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "platform.h"
 
@@ -83,4 +84,32 @@ int64_t plat_file_pread(PlatFile *f, void *buf, uint32_t n, uint64_t off) {
     if (temporary) CloseHandle(event);
     if (ok) return got;
     return error == ERROR_HANDLE_EOF ? 0 : error == ERROR_NOACCESS ? -2 : -1;
+}
+
+int plat_file_id(PlatFile *file, PlatFileId *out) {
+    if (!file || !out) return 0;
+    HANDLE handle = (HANDLE)file;
+    FILE_ID_INFO id;
+    FILE_STANDARD_INFO standard;
+    FILE_BASIC_INFO basic;
+    if (!GetFileInformationByHandleEx(handle, FileIdInfo, &id, sizeof id)
+        || !GetFileInformationByHandleEx(handle, FileStandardInfo, &standard, sizeof standard)
+        || !GetFileInformationByHandleEx(handle, FileBasicInfo, &basic, sizeof basic)) return 0;
+
+    // FileIdInfo can report 128 bits. Fold both halves into the existing 64-bit platform ABI.
+    uint64_t halves[2];
+    memcpy(halves, id.FileId.Identifier, sizeof halves);
+    *out = (PlatFileId){id.VolumeSerialNumber, halves[0] ^ ((halves[1] << 1) | (halves[1] >> 63)),
+                        (uint64_t)standard.EndOfFile.QuadPart, (uint64_t)basic.LastWriteTime.QuadPart,
+                        (uint64_t)basic.CreationTime.QuadPart};
+    return 1;
+}
+
+const void *plat_file_map(PlatFile *file) {
+    if (!file) return NULL;
+    HANDLE mapping = CreateFileMappingFromApp((HANDLE)file, NULL, PAGE_READONLY, 0, NULL);
+    if (!mapping) return NULL;
+    const void *view = MapViewOfFileFromApp(mapping, FILE_MAP_READ, 0, 0);
+    CloseHandle(mapping);
+    return view;  // The mapped view keeps the file mapping alive after either handle closes.
 }

@@ -51,6 +51,10 @@ static int bench(PlatFile *file) {
 int main(int argc, char **argv) {
     int result = 1;
     PlatFile *file = NULL;
+#ifndef UWP_FILE_BENCH_BASELINE
+    PlatFile *again = NULL;
+    const unsigned char *view = NULL;
+#endif
     PTP_WORK low_work = NULL, high_work = NULL;
     HANDLE fixture = CreateFile2(path, GENERIC_WRITE, 0, CREATE_NEW, NULL);
     BOOL const created = fixture != INVALID_HANDLE_VALUE;
@@ -87,12 +91,34 @@ int main(int argc, char **argv) {
     WaitForThreadpoolWorkCallbacks(low_work, FALSE);
     WaitForThreadpoolWorkCallbacks(high_work, FALSE);
     CHECK(low.passed && high.passed);
+#ifndef UWP_FILE_BENCH_BASELINE
+    PlatFileId id, second_id;
+    CHECK(plat_file_id(file, &id) && id.size == large_offset + 1);
+    again = plat_file_open(name_utf8);
+    CHECK(again && plat_file_id(again, &second_id));
+    CHECK(id.volume == second_id.volume && id.file_id == second_id.file_id && id.size == second_id.size);
+    plat_file_close(again);
+    again = NULL;
+    CHECK(!plat_file_id(NULL, &id) && !plat_file_map(NULL));
+    view = plat_file_map(file);
+    CHECK(view);
+    plat_file_close(file);
+    file = NULL;
+    MEMORY_BASIC_INFORMATION region;
+    CHECK(VirtualQuery(view, &region, sizeof region) && region.Protect == PAGE_READONLY);
+    CHECK(view[0] == 'L' && view[large_offset] == 'H');
+    puts("UWP file I/O: file identity and read-only mapping across the 4 GiB boundary passed");
+#endif
     puts("UWP file I/O: UTF-8 paths, 64-bit offsets, short reads, EOF, and parallel reads passed");
     result = 0;
 
 cleanup:
     if (low_work) CloseThreadpoolWork(low_work);
     if (high_work) CloseThreadpoolWork(high_work);
+#ifndef UWP_FILE_BENCH_BASELINE
+    if (view) UnmapViewOfFile(view);
+    plat_file_close(again);
+#endif
     plat_file_close(file);
     if (fixture != INVALID_HANDLE_VALUE) CloseHandle(fixture);
     if (created) DeleteFileW(path);
