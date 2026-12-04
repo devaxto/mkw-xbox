@@ -19,6 +19,8 @@
 
 #ifdef MKW_PS5_NATIVE
 #include "platform/ps5_audio.h"
+#elif defined(MKW_UWP_NATIVE)
+#include "platform/uwp_audio.h"
 #else
 #include <SDL3/SDL.h>
 #endif
@@ -47,7 +49,9 @@ typedef struct Mixer {
     float *buf; int nbuf, frame;
     int *offset;                                   // first mix buffer of each mix id
     SplitInfo *split; int nsplit; SplitDest *dest; int ndest;
-#ifndef MKW_PS5_NATIVE
+#ifdef MKW_UWP_NATIVE
+    UwpAudio *stream;
+#elif !defined(MKW_PS5_NATIVE)
     SDL_AudioStream *stream;
 #endif
     int device_ok, rate, ch;   // ch: output channels (audio_output_channels)
@@ -246,6 +250,42 @@ static void output_open(Mixer *m, int rate) {
 // sceAudioOut drains at the system's own 48 kHz clock, the renderer's clock (audren.c): no rate to match (#544's
 // SDL stream resampling has no PS5 counterpart).
 static void rate_match(Mixer *m) { (void)m; }
+#elif defined(MKW_UWP_NATIVE)
+static void uwp_pull(float *out, uint32_t frames, void *user) {
+    ring_pull(user, out, frames, frames);
+}
+
+int audio_output_channels(void) {
+    static _Atomic int ch;
+    int n = atomic_load(&ch);
+    if (n) return n;
+    n = !strcmp(cfg_value("MKW_AUDIO_CHANNELS"), "6") ? 6 : 2;
+    int was = 0;
+    if (atomic_compare_exchange_strong(&ch, &was, n))
+        rt_log("audio: UWP %s output", n == 6 ? "5.1" : "stereo");
+    return atomic_load(&ch);
+}
+
+static void output_open(Mixer *m, int rate) {
+    m->ch = audio_output_channels();
+    const char *mode = cfg_get("MKW_AUDIO");
+    if ((mode && !strcmp(mode, "none")) || cfg_get("MKW_AUDIO_OFF")) {
+        rt_log("audio: MKW_AUDIO=none: mixing without a device");
+        return;
+    }
+    m->stream = uwp_audio_open(rate, m->ch, uwp_pull, m);
+    if (!m->stream) {
+        rt_log("audio: UWP XAudio2 output unavailable: mixing without sound");
+        return;
+    }
+    m->device_ok = 1;
+    m->device_frames = UWP_AUDIO_BLOCK_FRAMES;
+    m->ratio = 1;
+    const char *skew = cfg_get("MKW_AUDIO_SKEW");
+    m->skew = skew && atof(skew) >= 0.5 && atof(skew) <= 2 ? atof(skew) : 1;
+    uwp_audio_set_ratio(m->stream, (float)m->skew);
+    rt_log("audio: UWP XAudio2 opened, %d Hz, %d channels", rate, m->ch);
+}
 #else
 static void SDLCALL sdl_pull(void *user, SDL_AudioStream *stream, int additional, int total) {
     (void)total;
@@ -329,6 +369,9 @@ static void output_open(Mixer *m, int rate) {
            prefill_ms > floor_ms ? prefill_ms : floor_ms, SDL_GetCurrentAudioDriver() ? SDL_GetCurrentAudioDriver() : "?");
 }
 
+#endif
+
+#ifndef MKW_PS5_NATIVE
 // Rate matching (#544): the renderer fills the ring at its rate by the wall clock (audren.c render_thread), the device
 // drains it at whatever rate it really runs, and the two differ: by a fraction of a per mille between any sound card's
 // crystal and the system clock, and by 8.1 % on a player's PipeWire (quantum 2048, rates 44100/48000) that took
@@ -370,7 +413,11 @@ static void rate_match(Mixer *m) {
     if (r > 1.15) r = 1.15;
     if (fabs(r - m->ratio) < 0.0002) return;
     m->ratio = r;
+#ifdef MKW_UWP_NATIVE
+    uwp_audio_set_ratio(m->stream, (float)(r * m->skew));
+#else
     SDL_SetAudioStreamFrequencyRatio(m->stream, (float)(r * m->skew));
+#endif
     if (!m->rm_logged && fabs(m->rate / device - 1) > 0.005) {
         m->rm_logged = 1;
         rt_log("audio: the device takes %.0f frames a second of the %d written: resampled by %.4fx to match",
@@ -504,6 +551,8 @@ void audio_mixer_close(AudioRenderer *r) {
     if (!m) return;
 #ifdef MKW_PS5_NATIVE
     if (m->device_ok) ps5_audio_close();
+#elif defined(MKW_UWP_NATIVE)
+    uwp_audio_close(m->stream);
 #else
     if (m->stream) {   // destroying the stream closes the device and waits for the callback to finish
         SDL_DestroyAudioStream(m->stream);
