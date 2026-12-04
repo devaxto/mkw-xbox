@@ -5,6 +5,35 @@ Each version's section is that release's notes: `tools/build/notes.py` puts it i
 section has a summary paragraph, `### Changes` (each with its issue, #N), `### Tested` (what was run from the packages
 before publishing) and optionally `### Known issues`.
 
+## ps5-0.4.2
+
+**Mario Kart World: Pit Stop** (`PPSA99193`) 0.4.2 fixes the Windows PC builder, which still stopped at the shader step in 0.4.1, this time with `FileNotFoundError: [WinError 2]`, and lets a Knockout Tour run past memory pressure that used to stop it. Nothing of the game is in the release.
+
+### Changes
+
+- **The Windows PC builder translates shaders again** (#73, #76). Since 0.4.0 the shader step builds a small instruction decoder with a C compiler, and it looked for one called `cc`, which a Windows PC does not have. It now uses the compiler in the builder's own package. Steps a failed build already finished are kept, so the next build goes straight to the shaders.
+- **Knockout Tours no longer stop when memory runs out** (#75). When no memory is left for a texture being moved, the game now waits for the texture manager to free some instead of stopping, and the PS5 profile compacts texture memory (`MKW_OOM_WAIT`, `MKW_GOV_COMPACT`). On the console a two-rally Knockout Tour finished, at 59.4 fps.
+
+### Tested
+
+- The placeholder and both builder packages pass the release's no-game-content check and match `SHA256SUMS`; the placeholder's `param.json` says `01.004.002`.
+- The Linux builder package, unpacked into a clean folder, passes `prepare_ps5.py --check-only` on a 1.8.0 dump with its own Python.
+- The Windows builder package, unpacked into a clean folder on Windows, passes `prepare_ps5.py --check-only` through its own Python, and its shader step's decoder builds with the package's compiler and translates shaders, where 0.4.1 stopped.
+- On a base PS5, before the release: Knockout Tours with #75 (seven runs, 02-04/12) finished both rallies.
+
+Not run: a whole build from either builder package, Build on this PS5 with the placeholder from this release's zip, and an update through ProsperoStore itself.
+
+### Known issues
+
+As in 0.4.1:
+
+- Split screen with 3 or 4 players is heavy (~43 ms a frame); with the dynamic frame rate the race keeps its speed at a lower frame rate, not measured there yet.
+- The PS5 does not let every title read the free space: Build on this PS5 may say **Free space could not be read** and still allows the build. Keep about 800 MB free.
+- A dump on a USB drive must stay connected whenever you play a game built from it on the PS5; moving the dump needs a new build.
+- Very long sessions can still run short of memory; several Knockout Tours in a row have not been tested.
+- Online play has been tested only on loopback, not between homes.
+- Still open: a few sparse texture tiles stay unloaded from boot; the first multiplayer race on a course can drop a player whose shaders are still compiling.
+
 ## ps5-0.4.1
 
 **Mario Kart World: Pit Stop** (`PPSA99193`) 0.4.1 fixes the two builders that 0.4.0 broke: **Build on this PS5** stopped at about 60 % with "Cannot allocate memory", and the Windows PC builder stopped at the shader step with "No module named 'native_lib'". The game itself is unchanged from 0.4.0. Nothing of the game is in the release.
