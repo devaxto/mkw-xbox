@@ -1,0 +1,82 @@
+// Exercise concurrent UWP positional reads against a synthetic sparse file.
+#include <windows.h>
+#include <winioctl.h>
+
+#include "../../runtime/platform/platform.h"
+
+static const uint64_t large_offset = (UINT64_C(1) << 32) + 37;
+static const wchar_t path[] = L"uwp-file-test-\u00e0.bin";
+static const char name_utf8[] = "uwp-file-test-\xc3\xa0.bin";
+
+typedef struct {
+    PlatFile *file;
+    uint64_t offset;
+    unsigned char expected;
+    int passed;
+} ReadContext;
+
+static void CALLBACK read_repeatedly(PTP_CALLBACK_INSTANCE instance, void *context, PTP_WORK work) {
+    (void)instance;
+    (void)work;
+    ReadContext *read = context;
+    for (unsigned i = 0; i < 128; ++i) {
+        unsigned char byte;
+        if (plat_file_pread(read->file, &byte, 1, read->offset) != 1 || byte != read->expected) return;
+    }
+    read->passed = 1;
+}
+
+#define CHECK(expr) do { \
+    if (!(expr)) { \
+        fprintf(stderr, "line %d: %s failed (Win32 error %lu)\n", __LINE__, #expr, GetLastError()); \
+        goto cleanup; \
+    } \
+} while (0)
+
+int main(void) {
+    int result = 1;
+    PlatFile *file = NULL;
+    PTP_WORK low_work = NULL, high_work = NULL;
+    HANDLE fixture = CreateFile2(path, GENERIC_WRITE, 0, CREATE_NEW, NULL);
+    BOOL const created = fixture != INVALID_HANDLE_VALUE;
+    CHECK(fixture != INVALID_HANDLE_VALUE);
+    DWORD got;
+    CHECK(DeviceIoControl(fixture, FSCTL_SET_SPARSE, NULL, 0, NULL, 0, &got, NULL));
+    CHECK(WriteFile(fixture, "L", 1, &got, NULL) && got == 1);
+    LARGE_INTEGER at = {.QuadPart = (LONGLONG)large_offset};
+    CHECK(SetFilePointerEx(fixture, at, NULL, FILE_BEGIN));
+    CHECK(WriteFile(fixture, "H", 1, &got, NULL) && got == 1);
+    CloseHandle(fixture);
+    fixture = INVALID_HANDLE_VALUE;
+
+    CHECK(plat_file_open("uwp-file-test-missing.bin") == NULL);
+    CHECK(plat_file_open("uwp-file-test-\xff.bin") == NULL);
+    file = plat_file_open(name_utf8);
+    CHECK(file);
+    unsigned char data[2];
+    CHECK(plat_file_pread(file, data, sizeof data, large_offset) == 1 && data[0] == 'H');
+    CHECK(plat_file_pread(file, data, sizeof data, large_offset + 1) == 0);
+    CHECK(plat_file_pread(file, data, sizeof data, large_offset + 4096) == 0);
+    CHECK(plat_file_pread(file, NULL, 0, 0) == 0);
+    CHECK(plat_file_pread(file, data, 1, UINT64_MAX) == -1);
+
+    ReadContext low = {file, 0, 'L', 0}, high = {file, large_offset, 'H', 0};
+    low_work = CreateThreadpoolWork(read_repeatedly, &low, NULL);
+    high_work = CreateThreadpoolWork(read_repeatedly, &high, NULL);
+    CHECK(low_work && high_work);
+    SubmitThreadpoolWork(low_work);
+    SubmitThreadpoolWork(high_work);
+    WaitForThreadpoolWorkCallbacks(low_work, FALSE);
+    WaitForThreadpoolWorkCallbacks(high_work, FALSE);
+    CHECK(low.passed && high.passed);
+    puts("UWP file I/O: UTF-8 paths, 64-bit offsets, short reads, EOF, and parallel reads passed");
+    result = 0;
+
+cleanup:
+    if (low_work) CloseThreadpoolWork(low_work);
+    if (high_work) CloseThreadpoolWork(high_work);
+    plat_file_close(file);
+    if (fixture != INVALID_HANDLE_VALUE) CloseHandle(fixture);
+    if (created) DeleteFileW(path);
+    return result;
+}
