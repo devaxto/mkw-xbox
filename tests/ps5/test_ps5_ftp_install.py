@@ -1,7 +1,7 @@
 """The PS5 builder's install over the console's FTP server when the Pit Stop receiver is not running
 (tools/ps5/send_ps5.py send_directory_ftp), against a fake FTP server over a local folder: a first install, a second
 send that skips what did not change, a file the receiver checked before (its manifest), stale exefs modules removed by
-name, and nothing else ever deleted."""
+name, nothing else ever deleted, and ftpsrv.elf v0.22's quirks (issue #78)."""
 
 from __future__ import annotations
 
@@ -24,7 +24,13 @@ class FakeFtp:
     """The ftplib calls send_directory_ftp makes, over console/ (the console's root), as ftpsrv answers them."""
 
     def __init__(self, console: Path, deleted: list[str]) -> None:
-        self.root, self.deleted = console, deleted
+        self.root, self.deleted, self.wd = console, deleted, "/"
+
+    def cwd(self, path: str) -> str:
+        if not self._p(path).is_dir():
+            raise ftplib.error_perm("550 No such file or directory")
+        self.wd = path
+        return "250 OK"
 
     def _p(self, path: str) -> Path:
         return self.root / path.lstrip("/")
@@ -47,8 +53,8 @@ class FakeFtp:
         self._p(path).mkdir()
         return path
 
-    def mlsd(self, path: str):
-        p = self._p(path)
+    def mlsd(self, path: str = ""):
+        p = self._p(path or self.wd)
         if not p.is_dir():
             raise ftplib.error_perm("550 No such file or directory")
         for e in sorted(p.iterdir()):
@@ -183,3 +189,69 @@ def test_ftp_install_size_mismatch_leaves_the_old_file(tmp_path: Path) -> None:
     assert (title / "eboot.bin").read_bytes() == b"the old one"
     assert not list(title.rglob("*.pitstop-ftp"))
 
+
+
+class Ftpsrv022(FakeFtp):
+    """ftpsrv.elf v0.22 as issue #78 shows it: no MLST (502), MLSD lists the working folder whatever its path, MKD of
+    a folder that exists is 550, and SIZE shows a decrypted size for .bin/.prx until SELF turns that mode off."""
+
+    def __init__(self, console: Path, deleted: list[str]) -> None:
+        super().__init__(console, deleted)
+        self.self_mode = True
+
+    def sendcmd(self, cmd: str) -> str:
+        if cmd.startswith("MLST"):
+            raise ftplib.error_perm("502 Command not recognized")
+        if cmd == "FEAT":
+            return "211-Features:\n MLSD\n KILL\n MTRW\n SELF\n211 End"
+        if cmd == "SELF":
+            self.self_mode = not self.self_mode
+            return f"226 SELF transfer mode {'enabled' if self.self_mode else 'disabled'}"
+        return super().sendcmd(cmd)
+
+    def mlsd(self, path: str = ""):
+        return super().mlsd("")
+
+    def mkd(self, path: str) -> str:
+        if self._p(path).exists():
+            raise ftplib.error_perm("550 File exists")
+        return super().mkd(path)
+
+    def size(self, path: str) -> int:
+        p = self._p(path)
+        if not p.is_file():
+            raise ftplib.error_perm("550 No such file or directory")
+        return p.stat().st_size + (4096 if self.self_mode and path.split(".pitstop-ftp")[0].endswith((".bin", ".prx")) else 0)
+
+
+def test_ftp_install_on_ftpsrv_022(tmp_path: Path) -> None:
+    """An install over a folder that exists (no MLST: found by CWD, MKD not tried), a listing that ends (MLSD from
+    inside each folder), sizes as stored (SELF mode off), and a second send that skips everything."""
+    console = tmp_path / "console"
+    title = console / "data/homebrew/PPSA99193"
+    (title / "exefs/exefs").mkdir(parents=True)   # a nested folder named like its parent: the old endless walk
+    (title / "exefs/old").write_bytes(b"x")
+
+    def opener(host: str, port: int) -> Ftpsrv022:
+        f = Ftpsrv022(console, [])
+        send_ps5.ftp_self_mode_off(f)
+        return f
+
+    record = tmp_path / "ftp-sent.tsv"
+    stage = _stage(tmp_path, "1.8.0")
+    send = lambda: send_ps5.send_directory_ftp("ps5", stage, ftp_ports=(2121,), ftp_opener=opener,  # noqa: E731
+                                               record_path=record)[:2]
+    assert send_ps5.ftp_title_folder(opener("ps5", 2121)) == ("/data/homebrew/PPSA99193", True)
+    assert set(send_ps5._ftp_listing(opener("ps5", 2121), "/data/homebrew/PPSA99193")) == {"exefs/old"}
+    assert send() == (7, 0)
+    assert (title / "eboot.bin").read_bytes() == (stage / "eboot.bin").read_bytes()
+    assert send() == (0, 7)
+
+
+def test_ftp_self_mode_off_only_when_on() -> None:
+    f = Ftpsrv022(Path("/nonexistent"), [])
+    send_ps5.ftp_self_mode_off(f)
+    assert not f.self_mode
+    f.self_mode = False   # already off (a server that starts so): left off, not toggled back on
+    send_ps5.ftp_self_mode_off(f)
+    assert not f.self_mode

@@ -265,11 +265,22 @@ def default_ftp_ports() -> tuple[int, ...]:
     return FTP_PORTS
 
 
+def ftp_self_mode_off(ftp: ftplib.FTP) -> None:
+    """ftpsrv.elf (FEAT lists SELF) starts each connection decrypting SELF/PRX files: SIZE, MLSD and RETR then show the
+    ELF inside, not the bytes stored (libc.prx 1335962 for 1284674 stored, eboot.bin 246706616 for 240358518), and the
+    size check after STOR fails (issue #78). Its SELF command toggles that for this connection only and answers
+    "226 SELF transfer mode disabled" or "... enabled"."""
+    with contextlib.suppress(*ftplib.all_errors):
+        if "SELF" in ftp.sendcmd("FEAT").split() and "enabled" in ftp.sendcmd("SELF"):
+            ftp.sendcmd("SELF")
+
+
 def open_ftp(host: str, port: int, timeout: float = 5.0) -> ftplib.FTP:
     f = ftplib.FTP()
     f.connect(host, port, timeout=timeout)
     f.login()
     f.voidcmd("TYPE I")
+    ftp_self_mode_off(f)
     f.timeout = 60.0   # the data connections of a 23 GB upload: the console's disk may pause
     f.sock.settimeout(60.0)
     return f
@@ -602,12 +613,54 @@ def ftp_server(host: str, ports: tuple[int, ...] = FTP_PORTS,
     return None
 
 
+# The replies of a server that lacks a command (ftpsrv.elf v0.22 answers MLST with 502, issue #78), not of a missing path
+_FTP_UNKNOWN = ("500", "501", "502", "504")
+
+
+def _ftp_mlst(ftp: ftplib.FTP, path: str) -> str | None:
+    """MLST's reply, None when the path is not there; raises error_perm when the server has no MLST."""
+    try:
+        return ftp.sendcmd(f"MLST {path}")
+    except ftplib.error_perm as e:
+        if str(e).startswith(_FTP_UNKNOWN):
+            raise
+        return None
+
+
 def _ftp_exists(ftp: ftplib.FTP, path: str) -> bool:
     try:
-        ftp.sendcmd(f"MLST {path}")
+        return _ftp_mlst(ftp, path) is not None
+    except ftplib.error_perm:
+        pass
+    # no MLST: CWD finds a folder (250, 550 when missing), SIZE a file. Every path this module sends is absolute, so the
+    # changed working folder does not matter.
+    try:
+        ftp.cwd(path)
         return True
     except ftplib.error_perm:
+        pass
+    try:
+        return ftp.size(path) is not None
+    except ftplib.error_perm:
         return False
+
+
+def _ftp_mlsd(ftp: ftplib.FTP, folder: str) -> list[tuple[str, dict[str, str]]]:
+    """MLSD of folder, from inside it: ftpsrv.elf v0.22 ignores MLSD's path and lists the working folder (issue #78)."""
+    ftp.cwd(folder or "/")
+    return list(ftp.mlsd())
+
+
+def _ftp_stamp(ftp: ftplib.FTP, path: str) -> str:
+    """The modify fact (UTC 'YYYYMMDDHHMMSS...') the server shows for path; '' when it does not say."""
+    with contextlib.suppress(*ftplib.all_errors):
+        try:
+            reply = _ftp_mlst(ftp, path) or ""
+        except ftplib.error_perm:   # no MLST: the row in its folder's listing, the one _ftp_listing compares with
+            parent, _, name = path.rpartition("/")
+            return next((f.get("modify", "") for n, f in _ftp_mlsd(ftp, parent) if n == name), "")
+        return next((f.split("=", 1)[1] for f in reply.split(";") if f.strip().startswith("modify=")), "")
+    return ""
 
 
 def ftp_title_folder(ftp: ftplib.FTP) -> tuple[str, bool]:
@@ -625,8 +678,10 @@ def _ftp_listing(ftp: ftplib.FTP, folder: str) -> dict[str, tuple[int, str]]:
     todo = [""]
     while todo:
         rel = todo.pop()
+        if rel.count("/") >= 16:   # a server that lists the wrong folder must not walk forever (issue #78)
+            continue
         try:
-            rows = list(ftp.mlsd(f"{folder}/{rel}".rstrip("/")))
+            rows = _ftp_mlsd(ftp, f"{folder}/{rel}".rstrip("/"))
         except ftplib.error_perm:
             continue
         for name, facts in rows:
@@ -757,7 +812,11 @@ def send_directory_ftp(
                 if d in made:
                     continue
                 if not _ftp_exists(ftp, d):
-                    ftp.mkd(d)
+                    try:
+                        ftp.mkd(d)
+                    except ftplib.error_perm:   # "550 File exists" from a server _ftp_exists misread
+                        if not _ftp_exists(ftp, d):
+                            raise
                     _site_chmod(ftp, d)
                 made.add(d)
 
@@ -798,11 +857,7 @@ def send_directory_ftp(
                     ftp.delete(tmp)
                 raise
             _site_chmod(ftp, final)
-            stamp = ""
-            with contextlib.suppress(*ftplib.all_errors):
-                reply = ftp.sendcmd(f"MLST {final}")
-                stamp = next((f.split("=", 1)[1] for f in reply.split(";") if f.strip().startswith("modify=")), "")
-            record[rel] = (sz, digest.hex(), stamp[:14])
+            record[rel] = (sz, digest.hex(), _ftp_stamp(ftp, final)[:14])
             _save_ftp_record(record_path, key, record)   # after each file: a broken send keeps what arrived
         wall = time.monotonic() - t0
         if sent_bytes:
