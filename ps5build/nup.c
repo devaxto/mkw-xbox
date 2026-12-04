@@ -186,6 +186,14 @@ int nupk_open(Nup *n, const char *path, char *err, size_t errn) {
             order[k] = (int)i;
         }
     }
+    // No base package, but an update that holds the whole game (a console dump's updates/917504, packed by nup as an
+    // update): take the oldest update as the base, as tools/ps5/nup_reader.py does since 23/11/2026. find_game's build
+    // id and RomFS file count still refuse a real update-only patch.
+    if (base < 0 && nupd > 0) {
+        base = order[0];
+        for (int k = 1; k < nupd; k++) order[k - 1] = order[k];
+        nupd--;
+    }
     if (base < 0) {
         free(toc);
         nupk_close(n);
