@@ -1,5 +1,6 @@
 // File I/O within the UWP app container's access rules.
 #include <windows.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
@@ -15,6 +16,49 @@ static wchar_t *wide_path(const char *path) {
     if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, chars)) return wide;
     free(wide);
     return NULL;
+}
+
+static wchar_t *absolute_path(const char *path) {
+    wchar_t *wide = wide_path(path);
+    if (!wide) return NULL;
+    DWORD capacity = GetFullPathNameW(wide, 0, NULL, NULL);
+    wchar_t *full = capacity ? malloc((size_t)capacity * sizeof *full) : NULL;
+    if (full) {
+        DWORD length = GetFullPathNameW(wide, capacity, full, NULL);
+        if (!length || length >= capacity) {
+            free(full);
+            full = NULL;
+        }
+    }
+    free(wide);
+    return full;
+}
+
+int plat_full_path(const char *path, char *out, size_t cap) {
+    if (!out || !cap) return 0;
+    wchar_t *full = absolute_path(path);
+    if (!full) return 0;
+    int count = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, full, -1, out,
+                                    cap > INT_MAX ? INT_MAX : (int)cap, NULL, NULL);
+    free(full);
+    return count != 0;
+}
+
+void plat_file_mkdir_p(const char *path) {
+    wchar_t *full = absolute_path(path);
+    if (!full) return;
+    // Access to an ancestor may fail inside the app container while LocalState is writable.
+    // Continue down the normalized path so those inaccessible prefixes do not block it.
+    for (wchar_t *part = full + 1; *part; ++part) {
+        if (*part == L'\\' || *part == L'/') {
+            wchar_t separator = *part;
+            *part = 0;
+            CreateDirectoryW(full, NULL);
+            *part = separator;
+        }
+    }
+    CreateDirectoryW(full, NULL);
+    free(full);
 }
 
 static PlatFile *open_read(const char *path, DWORD flags) {

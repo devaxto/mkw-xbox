@@ -6,8 +6,8 @@
 
 #include "../../runtime/platform/platform.h"
 
-static const char name[] = "uwp-save-test-\xc3\xa0.bin";
-static const wchar_t wide_name[] = L"uwp-save-test-\u00e0.bin";
+static const char name[] = "uwp-save-test/profile/\xc3\xa0.bin";
+static const wchar_t wide_name[] = L"uwp-save-test\\profile\\\u00e0.bin";
 static const uint8_t original[] = {0x13, 0, 0x34};
 static const uint8_t replacement[] = {0, 1, 2, 0xff};
 
@@ -24,11 +24,18 @@ static int matches(const uint8_t *expected, size_t count) {
 }
 
 int main(void) {
-    int result = 1, owns_fixture = 0;
+    int result = 1, owns_fixture = 0, owns_directory = 0;
     HANDLE blocker = INVALID_HANDLE_VALUE;
     CHECK(plat_dir_exists("."));
+    CHECK(CreateDirectoryW(L"uwp-save-test", NULL));
+    owns_directory = 1;
+    plat_file_mkdir_p("uwp-save-test/profile/data/..");
+    CHECK(plat_dir_exists("uwp-save-test/profile") && !plat_dir_exists("uwp-save-test/profile/data"));
+    char full[2048], tiny[1];
+    CHECK(plat_full_path(name, full, sizeof full) && strchr(full, ':'));
+    CHECK(!plat_full_path(name, tiny, sizeof tiny));
     CHECK(!plat_file_exists(name) && plat_file_size(name) == -1);
-    CHECK(plat_file_write_atomic(name, original, sizeof original));
+    CHECK(plat_file_write_atomic(full, original, sizeof original));
     owns_fixture = 1;
     CHECK(plat_file_exists(name) && !plat_dir_exists(name));
     CHECK(plat_file_size(name) == sizeof original && plat_path_write_time(name) != 0);
@@ -57,5 +64,9 @@ int main(void) {
 cleanup:
     if (blocker != INVALID_HANDLE_VALUE) CloseHandle(blocker);
     if (owns_fixture) plat_file_delete(name);
+    if (owns_directory) {
+        RemoveDirectoryW(L"uwp-save-test\\profile");
+        RemoveDirectoryW(L"uwp-save-test");
+    }
     return result;
 }
