@@ -12,3 +12,9 @@ On the console launch **Xbox D3D12 Probe**. Expect a blue frame at rest and gree
 ## JavaUWP reference
 
 [JavaUWP at 586cba9](https://github.com/veroxsity/JavaUWP/tree/586cba9) illustrates a native x64 UWP host, CoreWindow lifecycle handling and a signed APPX under Xbox Dev Mode. Its graphics shim uses D3D11 and Mesa for the OpenGL workload. This host uses Direct3D 12 directly to test the presentation primitives independently. The JavaUWP implementation was consulted as an architectural reference. The probe uses original source and icons.
+
+## Graphics report
+
+In Xbox Device Portal, open File Explorer and select the probe's `LocalState` to retrieve `graphics-report.txt`. It records the device family and its packed OS version, D3D feature level, shader model, resource binding and tiled-resource tiers, and the DXGI local memory budget and app memory limit in bytes. Shader model and feature level use the SDK's hexadecimal encoding. A failed query includes its HRESULT. A successful first frame adds `first_present=ok`. Startup failures add the stage and HRESULT. The report is recreated on every launch.
+
+Leave the probe visible for the first 120 frames. The timing summary contains mean, 95th percentile and maximum elapsed milliseconds for recording a clear, calling Present with vsync, and waiting on the queue fence. It measures the synthetic frame path from the CPU and includes waiting. Comparing game performance requires equivalent workloads and settings on both consoles.
