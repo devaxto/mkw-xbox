@@ -23,7 +23,7 @@ jobs:
         run: |
           call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64
           if errorlevel 1 exit /b 1
-          cl /nologo /std:c11 /W4 /WX /MT /DWINAPI_FAMILY=WINAPI_FAMILY_APP xboxprobe/src/uwp_memory_test.c runtime/platform/uwp_mem.c /Fe:uwp-memory-test.exe /link windowsapp.lib
+          clang-cl /nologo /std:c11 /W4 /WX /MT /DWINAPI_FAMILY=WINAPI_FAMILY_APP xboxprobe/src/uwp_memory_test.c runtime/platform/uwp_mem.c /Fe:uwp-memory-test.exe /link windowsapp.lib
           if errorlevel 1 exit /b 1
           uwp-memory-test.exe
       - name: Build signed APPX
