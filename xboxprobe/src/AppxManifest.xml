@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+         xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+         IgnorableNamespaces="uap">
+  <Identity Name="PitStop.Xbox.GraphicsProbe" Publisher="CN=Pit Stop Xbox Graphics Probe"
+            Version="0.1.0.0" ProcessorArchitecture="x64" />
+  <Properties>
+    <DisplayName>Xbox D3D12 Probe</DisplayName>
+    <PublisherDisplayName>Pit Stop Graphics Probe</PublisherDisplayName>
+    <Logo>Assets\StoreLogo.png</Logo>
+  </Properties>
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Universal" MinVersion="10.0.19041.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+  <Resources><Resource Language="en-US" /></Resources>
+  <Applications>
+    <Application Id="Probe" Executable="XboxD3D12Probe.exe" EntryPoint="XboxD3D12Probe.App">
+      <uap:VisualElements DisplayName="Xbox D3D12 Probe" Description="Xbox Dev Mode graphics and controller test"
+         BackgroundColor="#131F2C" Square150x150Logo="Assets\Tile.png" Square44x44Logo="Assets\Icon.png" />
+    </Application>
+  </Applications>
+</Package>

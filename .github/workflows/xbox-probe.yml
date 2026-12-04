@@ -1,0 +1,31 @@
+name: Xbox UWP graphics probe
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'xboxprobe/**'
+      - '.github/workflows/xbox-probe.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build signed APPX
+        shell: cmd
+        run: |
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64
+          if errorlevel 1 exit /b 1
+          powershell -NoProfile -ExecutionPolicy Bypass -File xboxprobe/src/build.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: XboxD3D12Probe-x64
+          if-no-files-found: error
+          path: |
+            build/xboxprobe/XboxD3D12Probe-x64.appx
+            build/xboxprobe/XboxD3D12Probe.cer
