@@ -9,9 +9,17 @@
 | `linux_fs.c` | Linux: files and file system (atomic write, rename without replace) |
 | `linux_mem.c` | Linux: virtual memory, write watching with userfaultfd (Linux 6.7+), fault handler; `plat_mem_poke` writes through the protection via `/proc/self/mem` |
 | `linux_sys.c` | Linux: process, local IPC (Unix sockets), desktop, libraries, machine load (CPU, temperature, GPU) and desktop shortcut |
-| `win32.c`, `win32_int.h` | Windows: threads, preemption (SuspendThread), fibers, clock, locks; the header is what the `win32_*.c` parts share |
+| `win32.c`, `win32_int.h` | Windows: threads, preemption (SuspendThread), clock, locks; the header is what the `win32_*.c` parts share |
+| `win32_fiber.c` | Shared Windows desktop and UWP fibers using native stack and floating-point context switches |
 | `win32_fs.c` | Windows: files and file system (UTF-16 paths) |
 | `win32_mem.c` | Windows: virtual memory and write watching (`MEM_WRITE_WATCH`) |
+| `win32_mem_scan.c` | Shared Windows desktop and UWP scan of committed readable page runs |
+| `uwp_mem.c` | UWP data-page reservations via `VirtualAllocFromApp`; write-watch through `prot_watch` (no `MEM_WRITE_WATCH` in the app container); VEH for faults |
+| `uwp_sync.c` | UWP host thread lifecycle, QPC and high-resolution waits, SRW locks and condition variables; CPU/affinity/sample stubs for the null-GPU bring-up |
+| `uwp_fs.c` | UWP file reads, metadata, directories and atomic writes, UTF-8 paths, mapped file views, file identity and overlapped 64-bit positional reads within the app container access rules. Reuses one completion event per fiber and closes it at exit. `plat_fs_list` / open / create use `FindFirstFileExFromAppW` and `CreateFile2` (needed so save-tx `remove_tree` can empty nested dirs). |
+| `uwp_fb.h`, `uwp_fb.c` | Soft framebuffer: null GPU deswizzles the guest present into a 1280×720 RGBA8 slot; the UWP host blits it through D3D12 |
+| `uwp_sys.c` | UWP process/env/time/load stubs that `win32_sys.c` cannot compile under `WINAPI_FAMILY_APP` |
+| `uwp_audio.cpp`, `uwp_audio.h` | UWP XAudio2 2.9 output with a preallocated three-block queue, fed outside the XAudio2 callback thread |
 | `win32_sys.c` | Windows: process, local IPC (named pipes), desktop and libraries |
 | `win32_load.c` | Windows: machine load (CPU, PDH for temperature and GPU) and desktop shortcut |
 | `ps5_memory.c`, `ps5_memory.h` | PS5: CPU-only direct backing for one owned 64 KiB block, used by the native smoke probe |

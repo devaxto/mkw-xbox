@@ -137,7 +137,11 @@ typedef struct {
     float acc[3], gyro[3], angle[3], dir[9];   // G, revolutions/s, revolutions, controller axes in the reference frame
     uint32_t attributes, reserved;             // bit 0 connected
 } MotionState;
+#ifdef __cplusplus
+static_assert(sizeof(MotionState) == 0x60, "SixAxisSensorState ABI");
+#else
 _Static_assert(sizeof(MotionState) == 0x60, "SixAxisSensorState ABI");
+#endif
 typedef struct MotionFusion MotionFusion;
 MotionFusion *motion_new(void);
 MotionFusion *motion_player(int player);   // player 0-7's gamepad's, fed by input.c's motion thread

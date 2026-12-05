@@ -1,0 +1,27 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+         xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+         xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+         IgnorableNamespaces="uap rescap">
+  <Identity Name="PitStop.Xbox.MkwHost" Publisher="CN=Pit Stop Xbox Graphics Probe"
+            Version="0.4.17.0" ProcessorArchitecture="x64" />
+  <Properties>
+    <DisplayName>MKW Xbox Host</DisplayName>
+    <PublisherDisplayName>Pit Stop Xbox Host</PublisherDisplayName>
+    <Logo>Assets\StoreLogo.png</Logo>
+  </Properties>
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Universal" MinVersion="10.0.19041.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+  <Resources><Resource Language="en-US" /></Resources>
+  <Applications>
+    <Application Id="Host" Executable="XboxMkwHost.exe" EntryPoint="XboxMkwHost.App">
+      <uap:VisualElements DisplayName="MKW Xbox Host" Description="UWP bring-up host for Mario Kart World on Xbox Dev Mode"
+         BackgroundColor="#0B1A12" Square150x150Logo="Assets\Tile.png" Square44x44Logo="Assets\Icon.png" />
+    </Application>
+  </Applications>
+  <Capabilities>
+    <!-- Read DevelopmentFiles\mkw\mkw.nup pushed by tools/xbox/push-game.ps1 (Dev Mode). -->
+    <rescap:Capability Name="broadFileSystemAccess" />
+  </Capabilities>
+</Package>

@@ -8,6 +8,7 @@
 | `input_script.*` | Button script (`MKW_INPUT_SCRIPT`; a `p<N> ` prefix presses for player N, also through `ctl press`; paused while an `MKW_SEQ_HOLD` phase lasts; a `<phase>+<ticks> BUTTON` line counts from the start of that phase, with `MKW_SEQ_WATCH=1`); the A button of `MKW_SKIP_MOVIES` (`core/hacks/skip.c`) and `MKW_CTL` presses |
 | `input_sdl.*`, `input_wsys.h` | SDL3 back end |
 | `ps5_input.c`, `ps5_input.h` | SDL-free adapter from raw DualSense axes and physical buttons to the runtime's binding tables and stick conventions. `MKW_PAD_LAYOUT=auto` is the Switch layout by position (circle A, cross B), as in OcarinaPS5; `xbox` gives cross A |
+| `uwp_input.cpp`, `uwp_input.h` | Polls Windows.Gaming.Input and preserves player slots across hotplug. The UWP input branch uses the existing remapping and stick dead zones. Sends timed vibration with optional trigger motors. |
 | `ps5_wsys.c` | PS5 keyboard and mouse stubs for `input_wsys.h` |
 | `motion_fusion.c` | Gyro and accelerometer |
 | `wheel.c` | Racing wheels SDL has no gamepad mapping for (#488, MOZA R3/R5): a mapping by position (wheel axis to the left stick, first buttons to A, B, X, Y, shoulders, Minus, Plus, first hat to the D-pad; pedals unmapped), and `gamecontrollerdb.txt` from the game folder; for the game and the launcher |

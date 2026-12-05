@@ -8,7 +8,7 @@
 // shadow stack back to the setjmp's caller when it is on (as glibc's longjmp does). Linux keeps glibc's.
 #pragma once
 
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(MKW_UWP_NATIVE)
 #include <stdint.h>
 // rbx rbp rdi rsi r12-r15 rsp rip (0-72), mxcsr+fpcw (80), ssp (88), xmm6-xmm15 (96-255)
 typedef struct PlatJmpBuf {
@@ -23,6 +23,7 @@ __attribute__((noreturn)) void plat_longjmp(PlatJmpBuf *b, int v);
 #else
 #include <setjmp.h>
 typedef jmp_buf PlatJmp;
+typedef jmp_buf PlatJmpBuf;
 #define plat_setjmp(b) setjmp(b)
 #define plat_longjmp(b, v) longjmp(b, v)
 #endif

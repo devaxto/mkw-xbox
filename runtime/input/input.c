@@ -10,11 +10,15 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
-#ifndef MKW_PS5_NATIVE
+#if !defined(MKW_PS5_NATIVE) && !defined(MKW_UWP_NATIVE)
 #include <SDL3/SDL.h>
 #else
 #include <stdbool.h>
+#ifdef MKW_UWP_NATIVE
+#include "uwp_input.h"
+#else
 #include "ps5_input.h"
+#endif
 #ifndef SDL_STANDARD_GRAVITY
 #define SDL_STANDARD_GRAVITY 9.80665f
 #endif
@@ -34,7 +38,7 @@
 #include "ui/menu/menu.h"
 #include "vk.h"
 #include "platform/platform.h"
-#ifdef __linux__
+#if defined(__linux__) && !defined(MKW_UWP_NATIVE)
 #include "linux_power.h"
 #endif
 
@@ -42,13 +46,15 @@ enum { STICK_MAX = 32767, STICK_DIR = 16384, TRIGGER_ON = 16384, RESCAN_MS = 100
 
 static PlatMutex lock = PLAT_MUTEX_INIT;
 static int state;                    // 0 not started, 1 running, -1 disabled or SDL failed
-#ifndef MKW_PS5_NATIVE
+#if !defined(MKW_PS5_NATIVE) && !defined(MKW_UWP_NATIVE)
 static SDL_Gamepad *pad;
 static uint64_t next_scan;
 static SDL_JoystickID sensor_pad[8]; // by player: the gamepad whose sensors the motion thread set up, 0 none
 static int sensor_ok[8];             // ... and it has both sensors, enabled
 #endif
+#ifndef MKW_UWP_NATIVE
 static int pad_rumble;               // the open gamepad has rumble motors
+#endif
 static volatile int32_t pad_labels[4];  // ... and the labels of its south, east, west, north buttons (PAD_LABEL_*), any thread
 static int pad_east_a;               // ... and labels its east face button A (Nintendo layout under MKW_PAD_LAYOUT=auto)
 static int pad_layout = -1;          // PAD_LAYOUT_* in effect for the open gamepad, -1 to pick again; live (cfg_version)
@@ -60,7 +66,7 @@ static int motion_thread;            // 0 not started, 1 running, -1 off (MKW_MO
 static uint32_t menu_pad_generation;  // under lock
 static volatile int32_t g_menu;        // open (1) or closed and waiting for a neutral pad (2)
 
-#ifndef MKW_PS5_NATIVE
+#if !defined(MKW_PS5_NATIVE) && !defined(MKW_UWP_NATIVE)
 // SDL buttons of the gamepad inputs (input_map.h PAD_*), by position; PAD_ZL and PAD_ZR are the triggers (axes).
 static const SDL_GamepadButton pad_sdl[PAD_COUNT] = {
     [PAD_SOUTH] = SDL_GAMEPAD_BUTTON_SOUTH, [PAD_EAST] = SDL_GAMEPAD_BUTTON_EAST, [PAD_WEST] = SDL_GAMEPAD_BUTTON_WEST,
@@ -70,7 +76,7 @@ static const SDL_GamepadButton pad_sdl[PAD_COUNT] = {
     [PAD_DPAD_LEFT] = SDL_GAMEPAD_BUTTON_DPAD_LEFT, [PAD_DPAD_UP] = SDL_GAMEPAD_BUTTON_DPAD_UP,
     [PAD_DPAD_RIGHT] = SDL_GAMEPAD_BUTTON_DPAD_RIGHT, [PAD_DPAD_DOWN] = SDL_GAMEPAD_BUTTON_DPAD_DOWN,
 };
-#else
+#elif defined(MKW_PS5_NATIVE)
 // Consumed from PS5_VulkanTemplate/ps5/src/platform.c without colliding with runtime/platform/platform.h.
 enum {
     PS5_PAD_CREATE = 0x000001, PS5_PAD_L3 = 0x000002, PS5_PAD_R3 = 0x000004, PS5_PAD_OPTIONS = 0x000008,
@@ -104,11 +110,13 @@ extern void pad_player_light_bar(int player, uint8_t r, uint8_t g, uint8_t b);
 
 // The light colour of controller number n (0-7): the PS5's own order for signed-in users (blue, red, green, pink), then
 // four more, dim enough not to glare in a dark room.
+#ifndef MKW_UWP_NATIVE
 static void player_colour(int n, uint8_t rgb[3]) {
     static const uint8_t c[8][3] = {{0, 0, 64}, {64, 0, 0}, {0, 64, 0}, {64, 0, 40},
                                     {64, 40, 0}, {0, 48, 64}, {40, 0, 64}, {48, 48, 48}};
     memcpy(rgb, c[n & 7], 3);
 }
+#endif
 static int8_t player_number[INPUT_MAX_PLAYERS] = {0, 1, 2, 3, 4, 5, 6, 7};   // lock: input_player_number
 
 static float mouse_sens = -1;              // MKW_MOUSE_SENS, 0 = mouse camera off; live (cfg_version)
@@ -175,6 +183,7 @@ static float dead_zone_get(void) {
     return dead_zone;
 }
 
+#ifndef MKW_UWP_NATIVE
 // The dead zone of a gamepad's stick (right: the right one). MKW_STICK_DEADZONE when the player set it; else, for an
 // Xbox controller, Microsoft's own values for its sticks (XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE 7849 and _RIGHT_ 8689 of
 // 32767: 24 % and 26.5 %), which do not come back to the centre as a Nintendo stick does. An Xbox Elite Series 2 on
@@ -191,7 +200,9 @@ static float dead_zone_for(SDL_Gamepad *g, int right) {
     return dead_zone_get();
 }
 
-// A stick's two axes (SDL's, y down) as the game's (y up): a round dead zone d around the centre, and the tilt past it
+#endif
+
+// A stick's two axes (host coordinates, y down) as the game's (y up): a round dead zone d around the centre, and the tilt past it
 // rescaled to the whole range, so a worn stick that rests off centre stays still without losing the small moves just
 // outside it (the old one was per axis, 2500 of 32767, and jumped from 0 to 2500).
 static void stick(int16_t x, int16_t y, float d, int32_t out[2]) {
@@ -207,6 +218,7 @@ static void stick(int16_t x, int16_t y, float d, int32_t out[2]) {
     out[1] = -(int32_t)lrintf(fy * s * STICK_MAX);
 }
 
+#ifndef MKW_UWP_NATIVE
 // Players 2-8 (input_poll_player): one gamepad each, given in connection order to the first player without one; player
 // 1's is `pad`. A player keeps the slot while the gamepad stays connected. Under lock.
 static SDL_Gamepad *extra[INPUT_MAX_PLAYERS];   // [0] unused
@@ -296,6 +308,7 @@ static void pad_adopt(void) {
            dead_zone_for(pad, 1) * 100, set && *set ? "MKW_STICK_DEADZONE" : "this controller's default; MKW_STICK_DEADZONE sets one");
 }
 #endif
+#endif
 
 // Under lock: the layout of the open gamepad, picked again when a setting or the gamepad changed; logs each change.
 static int pad_layout_get(void) {
@@ -333,7 +346,7 @@ static void binds_refresh(void) {
     input_map_configure();
 }
 
-#ifndef MKW_PS5_NATIVE
+#if !defined(MKW_PS5_NATIVE) && !defined(MKW_UWP_NATIVE)
 // MKW_VIRTUAL_PADS=N (1-8): N virtual SDL gamepads, opened like real ones after them, to try local multiplayer without
 // controllers. They have no input of their own: the script's "p<N>" lines press for their players.
 static void attach_virtual_pads(void) {
@@ -370,6 +383,13 @@ static void start(void) {
         if (!pad) rt_log("input: no gamepad (keyboard only until one is connected)");
     }
     if (state == -1) state = 2;   // keyboard only
+}
+#elif defined(MKW_UWP_NATIVE)
+static void start(void) {
+    binds_refresh();
+    const char *e = cfg_get("MKW_INPUT");
+    if (e && !strcmp(e, "none")) { state = -1; return; }
+    state = 1;
 }
 #else
 static void start(void) {
@@ -410,7 +430,7 @@ static void pick(int32_t *x, int32_t *y, int32_t kx, int32_t ky) {
     if (b > a) { *x = kx; *y = ky; }
 }
 
-#ifndef MKW_PS5_NATIVE
+#if !defined(MKW_PS5_NATIVE) && !defined(MKW_UWP_NATIVE)
 // Under lock, state 1: look for new or lost gamepads once a second, then read every open one.
 static void pads_update(void) {
     uint64_t now_ms = plat_now_ns() / 1000000u;
@@ -447,6 +467,49 @@ static int pad_read(uint8_t pd[PAD_COUNT], int32_t sl[2], int32_t sr[2], int *ba
     *touchpad = input_pad_label(PAD_SOUTH) == PAD_LABEL_CROSS && SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_TOUCHPAD);
     *back = pd[PAD_BACK] || *touchpad;
     return 1;
+}
+#elif defined(MKW_UWP_NATIVE)
+static uint32_t pads_update(void) {
+    uint32_t generation;
+    uint32_t mask = uwp_pad_update(&generation);
+    if (generation != menu_pad_generation) {
+        menu_pad_generation = generation;
+        int connected = (mask & 1u) != 0;
+        plat_xchg32(&pad_labels[0], connected ? PAD_LABEL_A : PAD_LABEL_NONE);
+        plat_xchg32(&pad_labels[1], connected ? PAD_LABEL_B : PAD_LABEL_NONE);
+        plat_xchg32(&pad_labels[2], connected ? PAD_LABEL_X : PAD_LABEL_NONE);
+        plat_xchg32(&pad_labels[3], connected ? PAD_LABEL_Y : PAD_LABEL_NONE);
+        plat_xchg32(&pad_dz_shown, connected ? 240 : -1);
+        pad_layout = -1;
+        if (connected) (void)pad_layout_get();
+        else plat_xchg32(&pad_layout_shown, -1);
+    }
+    return mask;
+}
+
+void input_hotplug(void) {
+    plat_mutex_lock(&lock);
+    if (state == 1) (void)pads_update();
+    plat_mutex_unlock(&lock);
+}
+
+static int uwp_player_read(int player, uint8_t pd[PAD_COUNT], int32_t sl[2], int32_t sr[2]) {
+    UwpPadReading reading;
+    if (!uwp_pad_read(player, &reading)) return 0;
+    const char *configured = cfg_get("MKW_STICK_DEADZONE");
+    int override = configured && *configured;
+    memcpy(pd, reading.down, PAD_COUNT);
+    stick(reading.lx, -reading.ly, override ? dead_zone_get() : 7849.0f / STICK_MAX, sl);
+    stick(reading.rx, -reading.ry, override ? dead_zone_get() : 8689.0f / STICK_MAX, sr);
+    return 1;
+}
+
+static int pad_read(uint8_t pd[PAD_COUNT], int32_t sl[2], int32_t sr[2], int *back, int *touchpad) {
+    (void)pads_update();
+    int ok = uwp_player_read(0, pd, sl, sr);
+    *back = pd[PAD_BACK];
+    *touchpad = 0;
+    return ok;
 }
 #else
 static Ps5PadSample ps5_sample_of(const struct pad_reading *raw) {
@@ -592,10 +655,10 @@ static int poll_merged(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx,
     // A plugin's filter first (MkwPluginApi.input_filter): what it takes reaches neither the Guide shortcut nor the game.
     // Pit Stop's chords (Start+Back, the Minus+Plus keys) were read above from the physical pad, before any filter.
     int32_t st[4] = {sl[0], sl[1], sr[0], sr[1]};
-#ifndef MKW_PS5_NATIVE
+#if !defined(MKW_PS5_NATIVE) && !defined(MKW_UWP_NATIVE)
     int guide = state == 1 && pad && SDL_GamepadConnected(pad) && SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_GUIDE);
 #else
-    int guide = 0;   // the PS button belongs to the system
+    int guide = 0;   // The system owns the Guide button.
 #endif
     plugins_input_filter(0, &b, st, &guide);
     sl[0] = st[0], sl[1] = st[1], sr[0] = st[2], sr[1] = st[3];
@@ -657,7 +720,7 @@ void input_poll(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx, int32_
 
 void input_poll_ui(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx, int32_t *ry) {
     poll_merged(buttons, lx, ly, rx, ry);
-#ifndef MKW_PS5_NATIVE
+#if !defined(MKW_PS5_NATIVE) && !defined(MKW_UWP_NATIVE)
     // MKW_PAD_P2=1: the first gamepad is player 2's (pads_update), and it drives the menus too
     const char *p2_cfg = cfg_get("MKW_PAD_P2");
     if (p2_cfg && atoi(p2_cfg) > 0 && extra[1] && SDL_GamepadConnected(extra[1])) {
@@ -675,9 +738,11 @@ uint32_t input_player_mask(void) {
     uint32_t m = 1;
     plat_mutex_lock(&lock);
     if (!state) start();
-#ifndef MKW_PS5_NATIVE
+#if !defined(MKW_PS5_NATIVE) && !defined(MKW_UWP_NATIVE)
     for (int p = 1; state == 1 && p < INPUT_MAX_PLAYERS; p++)
         if (extra[p] && SDL_GamepadConnected(extra[p])) m |= 1u << p;
+#elif defined(MKW_UWP_NATIVE)
+    if (state == 1) m |= pads_update();
 #else
     if (state == 1) {
         pads_update();
@@ -692,11 +757,13 @@ void input_player_number(int player, int number) {
     if (player < 0 || player >= INPUT_MAX_PLAYERS || number < 0 || number >= INPUT_MAX_PLAYERS) return;
     plat_mutex_lock(&lock);
     if (!state) start();
+#ifndef MKW_UWP_NATIVE
     int changed = player_number[player] != number;
+#endif
     player_number[player] = (int8_t)number;
-#ifndef MKW_PS5_NATIVE
+#if !defined(MKW_PS5_NATIVE) && !defined(MKW_UWP_NATIVE)
     if (changed && state == 1) pad_show_number(player ? extra[player] : pad, number);
-#else
+#elif defined(MKW_PS5_NATIVE)
     if (changed && state == 1 && player < PS5_PAD_PLAYERS && ps5_pads[player].valid) {
         uint8_t rgb[3];
         player_colour(number, rgb);
@@ -718,12 +785,14 @@ void input_poll_player(int player, uint64_t *buttons, int32_t *lx, int32_t *ly, 
         uint8_t pd[PAD_COUNT] = {0};
         binds_refresh();
         pads_update();
-#ifndef MKW_PS5_NATIVE
+#if !defined(MKW_PS5_NATIVE) && !defined(MKW_UWP_NATIVE)
         SDL_Gamepad *g = extra[player];
         if (g && SDL_GamepadConnected(g)) {
             gamepad_read(g, pd, sl, sr);
             b = input_map_pad_buttons(pd, input_pad_layout_pick(cfg_value("MKW_PAD_LAYOUT"), extra_east_a[player]));
         }
+#elif defined(MKW_UWP_NATIVE)
+        if (uwp_player_read(player, pd, sl, sr)) b = input_map_pad_buttons(pd, pad_layout_get());
 #else
         if (ps5_player_read(player, pd, sl, sr)) b = input_map_pad_buttons(pd, pad_layout_get());
 #endif
@@ -841,7 +910,7 @@ int input_gamepads_running(void) {
     return on;
 }
 
-#ifndef MKW_PS5_NATIVE
+#if !defined(MKW_PS5_NATIVE) && !defined(MKW_UWP_NATIVE)
 int input_pad_power_sdl(int player, char *name, size_t name_size, uint32_t *id, int *percent) {
     int st = -2;   // no gamepad
     plat_mutex_lock(&lock);
@@ -863,7 +932,7 @@ int input_pad_power_sdl(int player, char *name, size_t name_size, uint32_t *id, 
 }
 #endif
 
-#ifdef __linux__
+#if defined(__linux__) && !defined(MKW_UWP_NATIVE)
 // The player's order among Xbox-named gamepads (linux_power.c reads the Nth Xbox sysfs supply for it, so pads of
 // other makes in earlier slots must not shift the index). Under `lock`, like every SDL gamepad call.
 int input_pad_xbox_index(int player) {
@@ -884,12 +953,23 @@ int input_rumble_triggers_enabled(void) {
 }
 
 int input_rumble(int player, uint16_t low, uint16_t high, uint32_t ms) {
+#ifdef MKW_UWP_NATIVE
+    plat_mutex_lock(&lock);
+    if (!state) start();
+    int ok = 0;
+    if (state == 1) {
+        (void)pads_update();
+        ok = uwp_pad_rumble(player, low, high, ms, input_rumble_triggers_enabled());
+    }
+    plat_mutex_unlock(&lock);
+    return ok;
+#else
     int ok = 0;
     static int triggers = -1;
     static unsigned seen;
     if (triggers < 0 || seen != cfg_version()) seen = cfg_version(), triggers = input_rumble_triggers_enabled();
     plat_mutex_lock(&lock);
-#ifndef MKW_PS5_NATIVE
+#if !defined(MKW_PS5_NATIVE) && !defined(MKW_UWP_NATIVE)
     SDL_Gamepad *g = player <= 0 ? pad : player < INPUT_MAX_PLAYERS ? extra[player] : NULL;
     int rumble = player <= 0 ? pad_rumble : player < INPUT_MAX_PLAYERS && extra_rumble[player];
     if (state == 1 && g && rumble) {
@@ -906,6 +986,7 @@ int input_rumble(int player, uint16_t low, uint16_t high, uint32_t ms) {
 #endif
     plat_mutex_unlock(&lock);
     return ok;
+#endif
 }
 
 // SDL gamepad sensor axes (SDL_sensor.h, a gamepad held in front of you): x to the right, y up out of the face (lying
@@ -924,7 +1005,7 @@ void input_motion_axes(const float a[3], const float g[3], double acc[3], double
     gyro[2] = g[1];
 }
 
-#ifndef MKW_PS5_NATIVE
+#if !defined(MKW_PS5_NATIVE) && !defined(MKW_UWP_NATIVE)
 // Under lock: (re)enable the sensors of player p's gamepad g when it changed; 1 if it has both and they are on.
 static int sensors_ready(int p, SDL_Gamepad *g) {
     SDL_JoystickID id = SDL_GetGamepadID(g);

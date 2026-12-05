@@ -9,8 +9,10 @@
 //   setters do nothing and their getters report SDR, no ray-tracing memory and nothing registered.
 #include <stdio.h>
 #include <stdlib.h>
-#include <unistd.h>
 #include <string.h>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 #include "nvn_api.h"
 #include "cfg.h"
@@ -75,7 +77,13 @@ static int gen_watch_fault(uint64_t addr, uint64_t rip) {
         char line[128];
         int k = snprintf(line, sizeof line, "[host] gen watch: write at %#llx from host rip %#llx\n",
                          (unsigned long long)addr, (unsigned long long)rip);
-        if (k > 0) (void)!write(2, line, (size_t)k);
+        if (k > 0) {
+#ifdef _WIN32
+            (void)fwrite(line, 1, (size_t)k, stderr);
+#else
+            (void)!write(2, line, (size_t)k);
+#endif
+        }
     }
     return plat_mem_protect(addr & ~0xfffull, 0x1000, PLAT_PROT_RW);
 }
@@ -109,7 +117,13 @@ static int write_watch_fault(uint64_t addr, uint64_t rip) {
         int k = snprintf(line, sizeof line, "[host] write watch: frame %llu write at %#llx (+%#llx) from host rip %#llx\n",
                          (unsigned long long)gfx_counters.frames, (unsigned long long)addr,
                          (unsigned long long)(addr - ww_lo), (unsigned long long)rip);
-        if (k > 0) (void)!write(2, line, (size_t)k);
+        if (k > 0) {
+#ifdef _WIN32
+            (void)fwrite(line, 1, (size_t)k, stderr);
+#else
+            (void)!write(2, line, (size_t)k);
+#endif
+        }
     }
     return plat_mem_protect(addr & ~0xfffull, 0x1000, PLAT_PROT_RW);
 }
