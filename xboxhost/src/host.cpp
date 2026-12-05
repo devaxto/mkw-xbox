@@ -268,24 +268,46 @@ struct Renderer {
         barrier.Transition = {frame.buffer.get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
             D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET};
         commands->ResourceBarrier(1, &barrier);
-        // Green-tinted clear once ExeFS is mapped — visual "game is loading" vs probe blue.
+        // Waiting: dark green + triangle. Once the guest presents (past OE logo), drop the
+        // triangle and pulse the clear so a null-GPU run does not look stuck on a splash logo.
 #if defined(MKW_UWP_RUNTIME)
-                // Green while waiting; shift toward blue as guest presents arrive (null GPU → D3D12 hook).
-                float guest = g_guest_presents.load(std::memory_order_relaxed) > 0 ? 1.0f : 0.0f;
-                float const clear[] = {0.02f, 0.35f - 0.2f * guest, 0.12f + 0.45f * guest, 1.0f};
+        uint64_t const guest_n = g_guest_presents.load(std::memory_order_relaxed);
+        float clear[4];
+        if (guest_n == 0) {
+            clear[0] = 0.02f;
+            clear[1] = 0.35f;
+            clear[2] = 0.12f;
+            clear[3] = 1.0f;
+        } else {
+            // ~1 Hz hue steps from guest frame count (null GPU has no game pixels yet).
+            unsigned band = static_cast<unsigned>((guest_n / 60u) % 6u);
+            float const hues[6][3] = {
+                {0.85f, 0.12f, 0.18f}, {0.90f, 0.45f, 0.08f}, {0.15f, 0.55f, 0.20f},
+                {0.08f, 0.35f, 0.85f}, {0.35f, 0.15f, 0.75f}, {0.70f, 0.15f, 0.55f},
+            };
+            clear[0] = hues[band][0];
+            clear[1] = hues[band][1];
+            clear[2] = hues[band][2];
+            clear[3] = 1.0f;
+        }
 #else
-                float const clear[] = {0.02f, 0.35f, 0.12f, 1.0f};
+        float const clear[] = {0.02f, 0.35f, 0.12f, 1.0f};
 #endif
         auto const rtv = target(index);
         commands->ClearRenderTargetView(rtv, clear, 0, nullptr);
         commands->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
-        D3D12_VIEWPORT const viewport{0.0f, 0.0f, static_cast<float>(Width), static_cast<float>(Height), 0.0f, 1.0f};
-        D3D12_RECT const scissors{0, 0, Width, Height};
-        commands->RSSetViewports(1, &viewport);
-        commands->RSSetScissorRects(1, &scissors);
-        commands->SetGraphicsRootSignature(root.get());
-        commands->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        commands->DrawInstanced(3, 1, 0, 0);
+#if defined(MKW_UWP_RUNTIME)
+        if (guest_n == 0)
+#endif
+        {
+            D3D12_VIEWPORT const viewport{0.0f, 0.0f, static_cast<float>(Width), static_cast<float>(Height), 0.0f, 1.0f};
+            D3D12_RECT const scissors{0, 0, Width, Height};
+            commands->RSSetViewports(1, &viewport);
+            commands->RSSetScissorRects(1, &scissors);
+            commands->SetGraphicsRootSignature(root.get());
+            commands->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            commands->DrawInstanced(3, 1, 0, 0);
+        }
 
         barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
         barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;

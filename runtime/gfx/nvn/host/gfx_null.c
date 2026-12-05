@@ -136,8 +136,13 @@ void uwp_on_guest_present(uint64_t frame);  // xboxhost: drives the CoreWindow c
 #endif
 
 static void null_present(const tex_t *t, const int crop[4], uint64_t at_ns) {
-    (void)t, (void)crop, (void)at_ns;
+    (void)crop, (void)at_ns;
     uint64_t frame = __atomic_add_fetch(&gfx_counters.frames, 1, __ATOMIC_RELAXED);
+    if (t && frame <= 8) {
+        int cpu = t->mem && !nvn_gpu_only((uintptr_t)t->mem);
+        rt_log("null present #%llu: %ux%u fmt=%d flags=0x%x cpu=%d", (unsigned long long)frame, t->d.width, t->d.height,
+               t->d.format, t->d.flags, cpu);
+    }
     hang_frame(frame);
     perf_present(frame);
 #ifdef MKW_UWP_NATIVE

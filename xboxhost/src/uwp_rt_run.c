@@ -65,17 +65,17 @@ int uwp_rt_run(char const *exefs, char const *romfs, char const *profile) {
     player_active_dir(cfg.profile, player_profile, sizeof player_profile);
     cfg.profile = player_profile;
 
-    // Mash A every ~1 s of game ticks for ~10 min so title / confirms advance without seq_nodes.
+    // Mash A early and often so TitleWait / confirms advance without seq_nodes (null GPU).
     {
         char script_path[PLAT_PATH_MAX];
         snprintf(script_path, sizeof script_path, "%s\\press-a.txt", cfg.profile_base);
         FILE *sf = fopen(script_path, "wb");
         if (sf) {
-            fputs("# UWP null-GPU: mash A after first present (60 Hz ticks)\n", sf);
-            for (int t = 90; t < 60 * 60 * 10; t += 60) fprintf(sf, "%d A 12\n", t);
+            fputs("# UWP null-GPU: A mash from tick 30 (no seq_nodes on APPX)\n", sf);
+            for (int t = 30; t < 60 * 60 * 15; t += 45) fprintf(sf, "%d A 10\n", t);
             fclose(sf);
             plat_setenv("MKW_INPUT_SCRIPT", script_path);
-            rt_log("uwp_rt: MKW_INPUT_SCRIPT=%s (A every 60 ticks)", script_path);
+            rt_log("uwp_rt: MKW_INPUT_SCRIPT=%s (A every 45 ticks)", script_path);
         }
     }
 

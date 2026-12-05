@@ -35,7 +35,7 @@ Loose ExeFS: `D:\DevelopmentFiles\mkw\exefs\` via `tools/xbox/extract_exefs.py` 
 - [xboxprobe/](../../xboxprobe/README.md) — D3D12 present / controller / lifecycle probe
 - [xboxhost/](../../xboxhost/README.md) — Game-package host linking game + runtime
 
-## Host 0.4.8 (`-WithRuntime`, `MKW_GPU=null`)
+## Host 0.4.12 (`-WithRuntime`, `MKW_GPU=null`)
 
 Built APPX ≈ 73 MiB compressed / ≈ 193 MiB exe (395 game chunks + runtime). Runtime boots on a **background thread** so the CoreWindow present loop keeps pumping. A UWP **vsync thread** signals `nn::vi` events at ~60 Hz (without it every guest thread parked on SVC).
 
@@ -49,9 +49,10 @@ Measured on console:
 | `nnMain` | RomFS, NVN pools, HID, XAudio2/audren |
 | `--boot` NVN checkpoint | **passed** (0.4.3, `boot=1`) |
 | past Opus IPC | HOST_OVERRIDE silence stubs (`uwp_opus_stubs.c`) |
-| vsync | 0.4.8 binder — unblocks title loop |
-| guest presents | **~58 fps** on null GPU (`frametime: 3603 frames / 61.5 s`) |
-| host present | `first_present=ok`, `rt_alive=1` (green clear; bluer once guest presents) |
+| vsync | binder — unblocks title loop |
+| OE startup logo | finished (`oe: the game finished its startup logo`) |
+| guest presents | **~56 fps** on null GPU; absolute-tick A mash (`press-a.txt`) |
+| host present | splash triangle only until first guest present, then **full-screen color pulse** (null GPU has no game pixels) |
 
 Logs: `LocalState/mkw.log`, `LocalState/host-report.txt`.
 
@@ -61,11 +62,13 @@ Logs: `LocalState/mkw.log`, `LocalState/host-report.txt`.
 # Kill a previous instance first if Device Portal returns single-instance.
 .\tools\xbox\deploy.ps1 -Appx build\xboxhost\XboxMkwHost-x64.appx -Cert build\xboxhost\XboxMkwHost.cer `
   -Aumid 'PitStop.Xbox.MkwHost_ben61504xgtta!Host' `
-  -PackageFullName 'PitStop.Xbox.MkwHost_0.4.8.0_x64__ben61504xgtta' -SignIn -Launch
+  -PackageFullName 'PitStop.Xbox.MkwHost_0.4.12.0_x64__ben61504xgtta' -SignIn -Launch
 ```
+
+`0.4.12`: real `plat_fs_list` on UWP (fixes fatal OS error 145 wiping `save-tx/work` on relaunch). Host drops the splash triangle once the guest presents and pulses full-screen colour by frame (null GPU still has no game pixels).
 
 ## Next
 
-1. **D3D12 `GfxBackend`** — real replay/present into the host swapchain (SM86→DXIL).
-2. Menu/race on null GPU (input / `MKW_QUICK_RACE`) while D3D12 is wired.
+1. **D3D12 `GfxBackend`** — real replay/present into the host swapchain (SM86→DXIL). Until then the TV only shows the host pulse, not Mario Kart frames.
+2. Ship `seq_nodes-180.tsv` + `MKW_QUICK_RACE` for phase-timed menus.
 3. Real Opus (`ov_media` + libopus) if silence stubs block title movies.
