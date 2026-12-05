@@ -4,6 +4,7 @@
 // ticks, counter 0), buffer-to-buffer copies and uniform updates.
 // It is the CPU-side gate for the NVN front end. Also the back-end choice (gfx_backend) and the statistics (gfx_stats).
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "cap.h"
@@ -11,6 +12,15 @@
 #include "hangwatch.h"
 #include "host.h"
 #include "nvn_api.h"
+#include "nvn_tex.h"
+
+// tex_deswizzle.c — avoid pulling Vulkan via tex.h on the UWP null path.
+int nvn_deswizzle(const nvn_texdesc *d, unsigned level, unsigned layer, const void *src, void *dst, size_t pitch);
+int nvn_swizzle(const nvn_texdesc *d, unsigned level, unsigned layer, const void *src, size_t pitch, void *dst);
+
+#ifdef MKW_UWP_NATIVE
+#include "uwp_fb.h"
+#endif
 
 GfxStats gfx_counters;
 
@@ -102,6 +112,62 @@ static void null_replay(uint64_t handle) {
             if (d) memcpy(d, u->data, u->size);
             break;
         }
+        case OP_CLEAR_TEX: {
+            // Soft present on UWP: fill CPU-visible RGBA8 targets so the host can blit something.
+            const p_clear_tex *c = a;
+            const tex_t *t = c->tex;
+            if (!t || !t->mem || nvn_gpu_only((uintptr_t)t->mem)) break;
+            if (t->d.format != NVN_FORMAT_RGBA8 && t->d.format != NVN_FORMAT_RGBA8_SRGB) break;
+            if ((c->mask & 0xf) != 0xf) break;
+            uint32_t w = t->d.width, h = t->d.height;
+            if (!w || !h || w > 8192 || h > 8192) break;
+            size_t pitch = (size_t)w * 4, bytes = pitch * h;
+            static uint8_t *lin;
+            static size_t lin_cap;
+            if (lin_cap < bytes) {
+                uint8_t *n = realloc(lin, bytes);
+                if (!n) break;
+                lin = n;
+                lin_cap = bytes;
+            }
+            uint8_t px[4];
+            if (c->is_uint) {
+                for (int i = 0; i < 4; i++) px[i] = (uint8_t)(c->c.u[i] > 255u ? 255u : c->c.u[i]);
+            } else {
+                for (int i = 0; i < 4; i++) {
+                    float f = c->c.f[i];
+                    if (f < 0.f) f = 0.f;
+                    if (f > 1.f) f = 1.f;
+                    px[i] = (uint8_t)(f * 255.f + 0.5f);
+                }
+            }
+            for (size_t i = 0; i < bytes; i += 4) memcpy(lin + i, px, 4);
+            nvn_swizzle(&t->d, 0, 0, lin, pitch, t->mem);
+            break;
+        }
+        case OP_COPY_T2T: {
+            const p_copy_t2t *c = a;
+            const tex_t *src = c->src, *dst = c->dst;
+            if (!src || !dst || !src->mem || !dst->mem) break;
+            if (nvn_gpu_only((uintptr_t)src->mem) || nvn_gpu_only((uintptr_t)dst->mem)) break;
+            if (src->d.format != dst->d.format) break;
+            if (src->d.format != NVN_FORMAT_RGBA8 && src->d.format != NVN_FORMAT_RGBA8_SRGB) break;
+            if (src->d.width != dst->d.width || src->d.height != dst->d.height) break;
+            uint32_t w = src->d.width, h = src->d.height;
+            if (!w || !h || w > 8192 || h > 8192) break;
+            size_t pitch = (size_t)w * 4, bytes = pitch * h;
+            static uint8_t *copy_lin;
+            static size_t copy_cap;
+            if (copy_cap < bytes) {
+                uint8_t *n = realloc(copy_lin, bytes);
+                if (!n) break;
+                copy_lin = n;
+                copy_cap = bytes;
+            }
+            if (nvn_deswizzle(&src->d, 0, 0, src->mem, copy_lin, pitch)) break;
+            nvn_swizzle(&dst->d, 0, 0, copy_lin, pitch, dst->mem);
+            break;
+        }
         default: break;
         }
     }
@@ -133,6 +199,33 @@ static uint64_t null_fence_done(void) { return __atomic_load_n(&fence, __ATOMIC_
 
 #ifdef MKW_UWP_NATIVE
 void uwp_on_guest_present(uint64_t frame);  // xboxhost: drives the CoreWindow clear / D3D12 path
+
+static void null_publish_fb(const tex_t *t) {
+    if (!t || !t->mem || nvn_gpu_only((uintptr_t)t->mem)) return;
+    if (t->d.format != NVN_FORMAT_RGBA8 && t->d.format != NVN_FORMAT_RGBA8_SRGB) return;
+    uint32_t w = t->d.width, h = t->d.height;
+    if (!w || !h || w > 8192 || h > 8192) return;
+    size_t pitch = (size_t)w * 4, bytes = pitch * h;
+    static uint8_t *lin;
+    static size_t lin_cap;
+    if (lin_cap < bytes) {
+        uint8_t *n = realloc(lin, bytes);
+        if (!n) return;
+        lin = n;
+        lin_cap = bytes;
+    }
+    if (nvn_deswizzle(&t->d, 0, 0, t->mem, lin, pitch)) return;
+    static int logged_nonzero;
+    if (!logged_nonzero) {
+        uint64_t sum = 0;
+        for (size_t i = 0; i < bytes; i++) sum += lin[i];
+        if (sum) {
+            logged_nonzero = 1;
+            rt_log("uwp_fb: first non-black guest present %ux%u (sum %llu)", w, h, (unsigned long long)sum);
+        }
+    }
+    uwp_fb_publish(w, h, lin, (uint32_t)pitch);
+}
 #endif
 
 static void null_present(const tex_t *t, const int crop[4], uint64_t at_ns) {
@@ -143,6 +236,9 @@ static void null_present(const tex_t *t, const int crop[4], uint64_t at_ns) {
         rt_log("null present #%llu: %ux%u fmt=%d flags=0x%x cpu=%d", (unsigned long long)frame, t->d.width, t->d.height,
                t->d.format, t->d.flags, cpu);
     }
+#ifdef MKW_UWP_NATIVE
+    null_publish_fb(t);
+#endif
     hang_frame(frame);
     perf_present(frame);
 #ifdef MKW_UWP_NATIVE

@@ -52,6 +52,11 @@ try {
     $shader = "$PSScriptRoot/triangle.hlsl"
     Invoke-Tool $dxc @('-T', 'vs_6_0', '-E', 'vertex_main', '-O3', '-WX', '-Fh', "$staging/triangle_vs.h", '-Vn', 'TriangleVS', $shader)
     Invoke-Tool $dxc @('-T', 'ps_6_0', '-E', 'pixel_main', '-O3', '-WX', '-Fh', "$staging/triangle_ps.h", '-Vn', 'TrianglePS', $shader)
+    if ($WithRuntime) {
+        $blit = "$PSScriptRoot/blit.hlsl"
+        Invoke-Tool $dxc @('-T', 'vs_6_0', '-E', 'vertex_main', '-O3', '-WX', '-Fh', "$staging/blit_vs.h", '-Vn', 'BlitVS', $blit)
+        Invoke-Tool $dxc @('-T', 'ps_6_0', '-E', 'pixel_main', '-O3', '-WX', '-Fh', "$staging/blit_ps.h", '-Vn', 'BlitPS', $blit)
+    }
 
     $uwpFlags = @(
         '/nologo', '/c', '/std:c17', '/W3', '/O2', '/MT',
@@ -138,6 +143,7 @@ try {
         '/nologo', '/std:c++20', '/EHsc', '/W4', '/O2', '/MT'
         $hostDefines
         "/I$cppwinrt", "/I$staging", "/I$PSScriptRoot"
+        $(if ($WithRuntime) { "/I$repo/runtime/platform" })
         "/Fo$staging/host.obj", "/Fe$layout/XboxMkwHost.exe"
         "$PSScriptRoot/host.cpp"
         $linkObjs

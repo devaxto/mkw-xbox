@@ -35,7 +35,7 @@ Loose ExeFS: `D:\DevelopmentFiles\mkw\exefs\` via `tools/xbox/extract_exefs.py` 
 - [xboxprobe/](../../xboxprobe/README.md) — D3D12 present / controller / lifecycle probe
 - [xboxhost/](../../xboxhost/README.md) — Game-package host linking game + runtime
 
-## Host 0.4.13 (`-WithRuntime`, `MKW_GPU=null`)
+## Host 0.4.16 (`-WithRuntime`, `MKW_GPU=null`)
 
 Built APPX ≈ 73 MiB compressed / ≈ 193 MiB exe (395 game chunks + runtime). Runtime boots on a **background thread** so the CoreWindow present loop keeps pumping. A UWP **vsync thread** signals `nn::vi` events at ~60 Hz (without it every guest thread parked on SVC).
 
@@ -62,10 +62,10 @@ Logs: `LocalState/mkw.log`, `LocalState/host-report.txt`.
 # Kill a previous instance first if Device Portal returns single-instance.
 .\tools\xbox\deploy.ps1 -Appx build\xboxhost\XboxMkwHost-x64.appx -Cert build\xboxhost\XboxMkwHost.cer `
   -Aumid 'PitStop.Xbox.MkwHost_ben61504xgtta!Host' `
-  -PackageFullName 'PitStop.Xbox.MkwHost_0.4.13.0_x64__ben61504xgtta' -SignIn -Launch
+  -PackageFullName 'PitStop.Xbox.MkwHost_0.4.16.0_x64__ben61504xgtta' -SignIn -Launch
 ```
 
-`0.4.12`/`0.4.13`: real `plat_fs_list` + `plat_file_pwrite` on UWP (relaunch no longer fatals on save-tx 145 / save writes). Host drops the splash triangle once the guest presents and pulses full-screen colour. On console: OE logo finished, absolute A mash reaches cup intro (`KinokoOp.webm`); present targets are **3840×2160 RGBA8 CPU-visible** (still empty under null GPU — needs D3D12 replay for Mario Kart pixels).
+`0.4.16`: soft present live (`soft_present=ready`) — null GPU clears/copies CPU-visible RGBA8, deswizzles the window present into `uwp_fb` (1280×720), host blits with D3D12. Draws still empty under null (full D3D12 `GfxBackend` next), so the TV may stay black/clear-coloured until then.
 
 ## Next
 
