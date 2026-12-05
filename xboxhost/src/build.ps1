@@ -52,12 +52,6 @@ try {
     $shader = "$PSScriptRoot/triangle.hlsl"
     Invoke-Tool $dxc @('-T', 'vs_6_0', '-E', 'vertex_main', '-O3', '-WX', '-Fh', "$staging/triangle_vs.h", '-Vn', 'TriangleVS', $shader)
     Invoke-Tool $dxc @('-T', 'ps_6_0', '-E', 'pixel_main', '-O3', '-WX', '-Fh', "$staging/triangle_ps.h", '-Vn', 'TrianglePS', $shader)
-    if ($WithRuntime) {
-        $blit = "$PSScriptRoot/blit.hlsl"
-        Invoke-Tool $dxc @('-T', 'vs_6_0', '-E', 'vertex_main', '-O3', '-WX', '-Fh', "$staging/blit_vs.h", '-Vn', 'BlitVS', $blit)
-        Invoke-Tool $dxc @('-T', 'ps_6_0', '-E', 'pixel_main', '-O3', '-WX', '-Fh', "$staging/blit_ps.h", '-Vn', 'BlitPS', $blit)
-    }
-
     $uwpFlags = @(
         '/nologo', '/c', '/std:c17', '/W3', '/O2', '/MT',
         '/DUNICODE', '/D_UNICODE', '/DWINAPI_FAMILY=WINAPI_FAMILY_APP', '/DMKW_UWP_NATIVE=1',

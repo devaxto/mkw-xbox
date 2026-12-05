@@ -35,7 +35,7 @@ Loose ExeFS: `D:\DevelopmentFiles\mkw\exefs\` via `tools/xbox/extract_exefs.py` 
 - [xboxprobe/](../../xboxprobe/README.md) — D3D12 present / controller / lifecycle probe
 - [xboxhost/](../../xboxhost/README.md) — Game-package host linking game + runtime
 
-## Host 0.4.16 (`-WithRuntime`, `MKW_GPU=null`)
+## Host 0.4.17 (`-WithRuntime`, `MKW_GPU=null`)
 
 Built APPX ≈ 73 MiB compressed / ≈ 193 MiB exe (395 game chunks + runtime). Runtime boots on a **background thread** so the CoreWindow present loop keeps pumping. A UWP **vsync thread** signals `nn::vi` events at ~60 Hz (without it every guest thread parked on SVC).
 
@@ -62,10 +62,10 @@ Logs: `LocalState/mkw.log`, `LocalState/host-report.txt`.
 # Kill a previous instance first if Device Portal returns single-instance.
 .\tools\xbox\deploy.ps1 -Appx build\xboxhost\XboxMkwHost-x64.appx -Cert build\xboxhost\XboxMkwHost.cer `
   -Aumid 'PitStop.Xbox.MkwHost_ben61504xgtta!Host' `
-  -PackageFullName 'PitStop.Xbox.MkwHost_0.4.16.0_x64__ben61504xgtta' -SignIn -Launch
+  -PackageFullName 'PitStop.Xbox.MkwHost_0.4.17.0_x64__ben61504xgtta' -SignIn -Launch
 ```
 
-`0.4.16`: soft present live (`soft_present=ready`) — null GPU clears/copies CPU-visible RGBA8, deswizzles the window present into `uwp_fb` (1280×720), host blits with D3D12. Draws still empty under null (full D3D12 `GfxBackend` next), so the TV may stay black/clear-coloured until then.
+`0.4.17`: soft 4K deswizzle/clear disabled — it OOM'd the 5 GiB Game budget (`commit heap … out of memory`) after ~1200 frames (black screen then crash). Host pulses colour again while `MKW_GPU=null`. Real pixels need a D3D12 `GfxBackend`.
 
 ## Next
 

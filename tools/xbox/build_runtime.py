@@ -77,7 +77,8 @@ def keep_source(path: Path) -> bool:
     parts = rel.parts
     if parts[:3] in DIR_EXCLUDE or parts[:2] in {("runtime", "probes")}:
         return False
-    if path.name in SDL_EXCLUDE:
+    # uwp_fb: soft-present OOM'd on console (4K deswizzle); keep sources, skip link until D3D12 backend.
+    if path.name in SDL_EXCLUDE or path.name == "uwp_fb.c":
         return False
     if path.stem.startswith(("ps5_", "linux")) or path.stem.endswith("_win"):
         return False

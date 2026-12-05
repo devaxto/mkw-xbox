@@ -20,9 +20,6 @@
 #include <winrt/Windows.UI.Core.h>
 
 #include "d3d12_pipeline.h"
-#if defined(MKW_UWP_RUNTIME)
-#include "uwp_fb.h"
-#endif
 
 using namespace winrt;
 using namespace Windows::ApplicationModel::Core;
@@ -185,15 +182,6 @@ struct Renderer {
     com_ptr<ID3D12DescriptorHeap> heap;
     com_ptr<ID3D12RootSignature> root;
     com_ptr<ID3D12PipelineState> pipeline;
-#if defined(MKW_UWP_RUNTIME)
-    com_ptr<ID3D12RootSignature> blitRoot;
-    com_ptr<ID3D12PipelineState> blitPipeline;
-    com_ptr<ID3D12DescriptorHeap> srvHeap;
-    com_ptr<ID3D12Resource> guestTex;
-    com_ptr<ID3D12Resource> guestUpload;
-    uint64_t guestFbSeq = 0;
-    bool guestFbReady = false;
-#endif
     com_ptr<ID3D12Fence> fence;
     handle ready{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
     UINT descriptorSize = 0;
@@ -242,10 +230,6 @@ struct Renderer {
         descriptorSize = device->GetDescriptorHandleIncrementSize(heapDesc.Type);
         stage = "Create DXIL graphics pipeline";
         check_hresult(create_triangle_pipeline(*device, Format, root, pipeline));
-#if defined(MKW_UWP_RUNTIME)
-        // Soft-present resources are created lazily on the first published guest frame so the
-        // splash triangle path stays identical to 0.4.13 until then.
-#endif
 
         for (UINT index = 0; index < BufferCount; ++index) {
             auto& frame = frames[index];
@@ -270,103 +254,6 @@ struct Renderer {
         if (status != WAIT_OBJECT_0) throw_hresult(HRESULT_FROM_WIN32(ERROR_TIMEOUT));
     }
 
-#if defined(MKW_UWP_RUNTIME)
-    void ensure_blit_resources() {
-        if (guestTex) return;
-        stage = "Create soft-present blit pipeline";
-        check_hresult(create_blit_pipeline(*device, Format, blitRoot, blitPipeline));
-        D3D12_DESCRIPTOR_HEAP_DESC srvDesc{};
-        srvDesc.NumDescriptors = 1;
-        srvDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        srvDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-        check_hresult(device->CreateDescriptorHeap(&srvDesc, IID_PPV_ARGS(srvHeap.put())));
-
-        D3D12_HEAP_PROPERTIES defaultHeap{D3D12_HEAP_TYPE_DEFAULT};
-        D3D12_RESOURCE_DESC texDesc{};
-        texDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-        texDesc.Width = UWP_FB_W;
-        texDesc.Height = UWP_FB_H;
-        texDesc.DepthOrArraySize = 1;
-        texDesc.MipLevels = 1;
-        texDesc.Format = Format;
-        texDesc.SampleDesc.Count = 1;
-        texDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-        check_hresult(device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &texDesc,
-            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(guestTex.put())));
-
-        UINT64 uploadBytes = 0;
-        device->GetCopyableFootprints(&texDesc, 0, 1, 0, nullptr, nullptr, nullptr, &uploadBytes);
-        D3D12_HEAP_PROPERTIES uploadHeap{D3D12_HEAP_TYPE_UPLOAD};
-        D3D12_RESOURCE_DESC uploadDesc{};
-        uploadDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        uploadDesc.Width = uploadBytes;
-        uploadDesc.Height = 1;
-        uploadDesc.DepthOrArraySize = 1;
-        uploadDesc.MipLevels = 1;
-        uploadDesc.SampleDesc.Count = 1;
-        uploadDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        check_hresult(device->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &uploadDesc,
-            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(guestUpload.put())));
-
-        D3D12_SHADER_RESOURCE_VIEW_DESC view{};
-        view.Format = Format;
-        view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-        view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        view.Texture2D.MipLevels = 1;
-        device->CreateShaderResourceView(guestTex.get(), &view, srvHeap->GetCPUDescriptorHandleForHeapStart());
-        write_report("soft_present=ready\n", OPEN_ALWAYS);
-    }
-
-    bool upload_guest_fb(ID3D12GraphicsCommandList* commands) {
-        // Static: a 3.6 MiB stack temporary overflowed and hung Present on Xbox.
-        static uint8_t pixels[UWP_FB_W * UWP_FB_H * 4];
-        uint64_t seq = guestFbSeq;
-        if (!uwp_fb_take(pixels, UWP_FB_W * 4, &seq)) return guestFbReady;
-        ensure_blit_resources();
-        // Upload buffer is shared across frames — idle the GPU before rewriting it.
-        wait_for_gpu(fenceValue);
-        guestFbSeq = seq;
-
-        D3D12_RESOURCE_DESC texDesc = guestTex->GetDesc();
-        D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
-        UINT numRows = 0;
-        UINT64 rowBytes = 0, total = 0;
-        device->GetCopyableFootprints(&texDesc, 0, 1, 0, &footprint, &numRows, &rowBytes, &total);
-        void* mapped = nullptr;
-        check_hresult(guestUpload->Map(0, nullptr, &mapped));
-        auto* dst = static_cast<uint8_t*>(mapped);
-        for (UINT y = 0; y < numRows; y++) {
-            memcpy(dst + footprint.Offset + (size_t)y * footprint.Footprint.RowPitch,
-                pixels + (size_t)y * UWP_FB_W * 4, UWP_FB_W * 4);
-        }
-        guestUpload->Unmap(0, nullptr);
-
-        D3D12_RESOURCE_BARRIER toCopy{};
-        toCopy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        toCopy.Transition = {guestTex.get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-            guestFbReady ? D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_COPY_DEST,
-            D3D12_RESOURCE_STATE_COPY_DEST};
-        if (guestFbReady) commands->ResourceBarrier(1, &toCopy);
-
-        D3D12_TEXTURE_COPY_LOCATION dstLoc{};
-        dstLoc.pResource = guestTex.get();
-        dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        dstLoc.SubresourceIndex = 0;
-        D3D12_TEXTURE_COPY_LOCATION srcLoc{};
-        srcLoc.pResource = guestUpload.get();
-        srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-        srcLoc.PlacedFootprint = footprint;
-        commands->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
-
-        D3D12_RESOURCE_BARRIER toSrv = toCopy;
-        toSrv.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-        toSrv.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-        commands->ResourceBarrier(1, &toSrv);
-        guestFbReady = true;
-        return true;
-    }
-#endif
-
     void present() {
         UINT const index = swap->GetCurrentBackBufferIndex();
         auto& frame = frames[index];
@@ -376,22 +263,16 @@ struct Renderer {
         check_hresult(frame.allocator->Reset());
         check_hresult(commands->Reset(frame.allocator.get(), pipeline.get()));
 
-#if defined(MKW_UWP_RUNTIME)
-        bool const have_fb = upload_guest_fb(commands);
-#endif
-
         D3D12_RESOURCE_BARRIER barrier{};
         barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         barrier.Transition = {frame.buffer.get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
             D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET};
         commands->ResourceBarrier(1, &barrier);
+        // Soft 4K deswizzle OOM'd the 5 GiB Game budget; pulse colour while MKW_GPU=null.
 #if defined(MKW_UWP_RUNTIME)
         uint64_t const guest_n = g_guest_presents.load(std::memory_order_relaxed);
         float clear[4];
-        if (have_fb) {
-            clear[0] = clear[1] = clear[2] = 0.f;
-            clear[3] = 1.f;
-        } else if (guest_n == 0) {
+        if (guest_n == 0) {
             clear[0] = 0.02f;
             clear[1] = 0.35f;
             clear[2] = 0.12f;
@@ -413,23 +294,14 @@ struct Renderer {
         auto const rtv = target(index);
         commands->ClearRenderTargetView(rtv, clear, 0, nullptr);
         commands->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
-        D3D12_VIEWPORT const viewport{0.0f, 0.0f, static_cast<float>(Width), static_cast<float>(Height), 0.0f, 1.0f};
-        D3D12_RECT const scissors{0, 0, Width, Height};
-        commands->RSSetViewports(1, &viewport);
-        commands->RSSetScissorRects(1, &scissors);
 #if defined(MKW_UWP_RUNTIME)
-        if (have_fb) {
-            commands->SetPipelineState(blitPipeline.get());
-            commands->SetGraphicsRootSignature(blitRoot.get());
-            ID3D12DescriptorHeap* heaps[] = {srvHeap.get()};
-            commands->SetDescriptorHeaps(1, heaps);
-            commands->SetGraphicsRootDescriptorTable(0, srvHeap->GetGPUDescriptorHandleForHeapStart());
-            commands->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            commands->DrawInstanced(3, 1, 0, 0);
-        } else if (guest_n == 0)
+        if (guest_n == 0)
 #endif
         {
-            commands->SetPipelineState(pipeline.get());
+            D3D12_VIEWPORT const viewport{0.0f, 0.0f, static_cast<float>(Width), static_cast<float>(Height), 0.0f, 1.0f};
+            D3D12_RECT const scissors{0, 0, Width, Height};
+            commands->RSSetViewports(1, &viewport);
+            commands->RSSetScissorRects(1, &scissors);
             commands->SetGraphicsRootSignature(root.get());
             commands->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             commands->DrawInstanced(3, 1, 0, 0);
