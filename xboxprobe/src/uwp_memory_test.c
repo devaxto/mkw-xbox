@@ -15,7 +15,7 @@ int main(void) {
     GetSystemInfo(&system);
     size_t page = system.dwPageSize;
     size_t span = system.dwAllocationGranularity;
-    CHECK(page > 0 && span / page >= 2);
+    CHECK(page > 0 && span / page >= 4);
 
     void *candidate = VirtualAllocFromApp(NULL, span, MEM_RESERVE, PAGE_NOACCESS);
     CHECK(candidate != NULL);
@@ -39,9 +39,18 @@ int main(void) {
     CHECK(plat_mem_protect(base, page, PLAT_PROT_READ));
     CHECK(plat_mem_state(base, base + span, &end) == PLAT_PROT_READ && end == base + page);
     CHECK(data[0] == 0x3c);
+    CHECK(plat_mem_commit(base + page * 3, page));
+    uint64_t runs[2][2];
+    CHECK(plat_mem_populated(base + 3, span - 3, runs, 1) == 1);
+    CHECK(runs[0][0] == base + 3 && runs[0][1] == base + page * 2);
+    CHECK(plat_mem_populated(base, span, runs, 2) == 2);
+    CHECK(runs[0][0] == base && runs[0][1] == base + page * 2);
+    CHECK(runs[1][0] == base + page * 3 && runs[1][1] == base + page * 4);
+    CHECK(plat_mem_populated(UINT64_MAX - 1, 4, runs, 2) == UINT64_MAX);
     CHECK(plat_mem_state(base + page, base + page + 1, &end) == PLAT_PROT_RW && end == base + page + 1);
     CHECK(plat_mem_protect(base, page, PLAT_PROT_NONE));
     CHECK(plat_mem_state(base, base + span, &end) == PLAT_PROT_NONE && end == base + page);
+    CHECK(plat_mem_populated(base, span, runs, 2) == 2 && runs[0][0] == base + page);
     CHECK(plat_mem_decommit(base, page));
     CHECK(plat_mem_state(base, base + span, &end) == PLAT_MEM_RESERVED && end == base + page);
     CHECK(plat_mem_commit(base, page));
@@ -51,6 +60,6 @@ int main(void) {
     void *scratch = plat_mem_alloc(page);
     CHECK(scratch && *(unsigned char *)scratch == 0);
     CHECK(VirtualFree(scratch, 0, MEM_RELEASE));
-    puts("UWP memory: exact reservation, page states, protection, and zero-fill passed");
+    puts("UWP memory: exact reservation, page states, protection, region scans, and zero-fill passed");
     return 0;
 }

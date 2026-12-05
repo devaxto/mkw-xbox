@@ -94,18 +94,20 @@ static BOOL CALLBACK init_clock(PINIT_ONCE once, void *parameter, void **context
     (void)once; (void)parameter; (void)context;
     LARGE_INTEGER frequency;
     QueryPerformanceFrequency(&frequency);
-    counter_hz = (uint64_t)frequency.QuadPart;
-    clock_scale.q = 1000000000 / counter_hz;
+    uint64_t hz = (uint64_t)frequency.QuadPart;
+    clock_scale.q = 1000000000 / hz;
     // Divide the fractional part once, without the desktop toolchain's __udivti3.
-    uint64_t remainder = 1000000000 % counter_hz;
+    uint64_t remainder = 1000000000 % hz;
     uint64_t fraction = 0;
     for (unsigned bit = 0; bit < 64; ++bit) {
-        uint64_t gap = counter_hz - remainder;
+        uint64_t gap = hz - remainder;
         int carry = remainder >= gap;
         remainder = carry ? remainder - gap : remainder + remainder;
         fraction = (fraction << 1) | (unsigned)carry;
     }
     clock_scale.f = fraction;
+    // Publish the scale before clock readers can skip the one-time Windows call.
+    __atomic_store_n(&counter_hz, hz, __ATOMIC_RELEASE);
     return TRUE;
 }
 
@@ -116,12 +118,14 @@ uint64_t plat_counter(void) {
 }
 
 uint64_t plat_counter_hz(void) {
+    uint64_t hz = __atomic_load_n(&counter_hz, __ATOMIC_ACQUIRE);
+    if (hz) return hz;
     InitOnceExecuteOnce(&clock_once, init_clock, NULL, NULL);
-    return counter_hz;
+    return __atomic_load_n(&counter_hz, __ATOMIC_ACQUIRE);
 }
 
 uint64_t plat_now_ns(void) {
-    InitOnceExecuteOnce(&clock_once, init_clock, NULL, NULL);
+    (void)plat_counter_hz();
     return plat_scaled(clock_scale, plat_counter());
 }
 
