@@ -42,6 +42,9 @@ int uwp_rt_run(char const *exefs, char const *romfs, char const *profile) {
     plat_setenv("MKW_BOOT_SCREEN", "0");
     plat_setenv("MKW_NO_LAUNCHER", "1");
     plat_setenv("MKW_SKIP_MOVIES", "1");
+    // Diagnose the pre-present stall seen on console (guest_presents stayed 0).
+    plat_setenv("MKW_HANG_WATCH", "15");
+    plat_setenv("MKW_ACQUIRE_GPU", "0");
 
     snprintf(g_report, sizeof g_report, "uwp_rt=init exefs=%s\n", exefs);
     mem_init();
