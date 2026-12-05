@@ -6,10 +6,12 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <memory>
 #include <numeric>
 #include <sstream>
 #include <string_view>
 
+#include <winrt/Windows.ApplicationModel.h>
 #include <winrt/Windows.ApplicationModel.Core.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Gaming.Input.h>
@@ -263,6 +265,24 @@ struct Renderer {
     }
 
     void drain() { wait_for_gpu(fenceValue); }
+
+    void pause() noexcept {
+        // A suspend callback has a deadline. Checking the fence here avoids
+        // leaving a pending event registration across a suspend timeout.
+        ULONGLONG const deadline = GetTickCount64() + 100;
+        while (fence->GetCompletedValue() < fenceValue) {
+            if (GetTickCount64() >= deadline) {
+                write_report("suspend_gpu=busy\n", OPEN_ALWAYS);
+                return;
+            }
+            Sleep(1);
+        }
+        if (fence->GetCompletedValue() == UINT64_MAX) {
+            write_report("suspend_gpu=device_removed\n", OPEN_ALWAYS);
+            return;
+        }
+        write_report("suspend_gpu=idle\n", OPEN_ALWAYS);
+    }
 };
 
 bool a_pressed() {
@@ -276,15 +296,68 @@ bool a_pressed() {
 
 struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
     CoreWindow window{nullptr};
+    std::unique_ptr<Renderer> renderer;
     CoreWindow::Closed_revoker closedEvent;
     CoreWindow::VisibilityChanged_revoker visibilityEvent;
+    CoreApplication::Suspending_revoker suspendingEvent;
+    CoreApplication::Resuming_revoker resumingEvent;
     bool closed = false;
     bool visible = true;
+    bool suspended = false;
+    bool checkDeviceOnResume = false;
+    bool recoveredDevice = false;
 
     IFrameworkView CreateView() { return *this; }
+
     void Initialize(CoreApplicationView const&) {}
+
+    void on_suspending() {
+        suspended = true;
+        write_report("lifecycle=suspending\n", OPEN_ALWAYS);
+        if (renderer && renderer->fence) renderer->pause();
+    }
+
+    void on_resuming() {
+        suspended = false;
+        checkDeviceOnResume = true;
+        write_report("lifecycle=resuming\n", OPEN_ALWAYS);
+    }
+
     void Load(hstring const&) {}
-    void Uninitialize() {}
+
+    void Uninitialize() {
+        resumingEvent.revoke();
+        suspendingEvent.revoke();
+        renderer.reset();
+    }
+
+    void render_frame() {
+        if (!renderer) {
+            renderer = std::make_unique<Renderer>();
+            renderer->open(window);
+        }
+        try {
+            if (checkDeviceOnResume) {
+                checkDeviceOnResume = false;
+                renderer->stage = "Validate D3D12 device after resume";
+                if (FAILED(renderer->device->GetDeviceRemovedReason())) {
+                    throw_hresult(DXGI_ERROR_DEVICE_REMOVED);
+                }
+            }
+            renderer->stage = "Read controller";
+            renderer->present(a_pressed());
+        } catch (hresult_error const& error) {
+            if (recoveredDevice || !recoverable_device_error(error.code().value)) throw;
+            recoveredDevice = true;
+            write_report("device_recovery=started\n", OPEN_ALWAYS);
+            renderer.reset();   // Release the old swap chain before using the same CoreWindow again.
+            renderer = std::make_unique<Renderer>();
+            renderer->open(window);
+            renderer->stage = "Present after device recovery";
+            renderer->present(a_pressed());
+            write_report("device_recovery=ok\n", OPEN_ALWAYS);
+        }
+    }
 
     void SetWindow(CoreWindow const& value) {
         window = value;
@@ -292,47 +365,75 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         visibilityEvent = window.VisibilityChanged(auto_revoke, [this](auto const&, VisibilityChangedEventArgs const& args) {
             visible = args.Visible();
         });
+        auto const dispatcher = window.Dispatcher();
+        auto const weak = get_weak();
+        suspendingEvent = CoreApplication::Suspending(auto_revoke,
+            [dispatcher, weak](auto const&, Windows::ApplicationModel::SuspendingEventArgs const& args) {
+                if (dispatcher.HasThreadAccess()) {
+                    if (auto self = weak.get()) self->on_suspending();
+                    return;
+                }
+                auto const deferral = args.SuspendingOperation().GetDeferral();
+                try {
+                    dispatcher.RunAsync(CoreDispatcherPriority::High, [weak, deferral] {
+                        if (auto self = weak.get()) self->on_suspending();
+                        deferral.Complete();
+                    });
+                } catch (hresult_error const&) {
+                    deferral.Complete();
+                }
+            });
+        resumingEvent = CoreApplication::Resuming(auto_revoke, [dispatcher, weak](auto const&, auto const&) {
+            if (dispatcher.HasThreadAccess()) {
+                if (auto self = weak.get()) self->on_resuming();
+                return;
+            }
+            dispatcher.RunAsync(CoreDispatcherPriority::High, [weak] {
+                if (auto self = weak.get()) self->on_resuming();
+            });
+        });
         window.Activate();
         visible = window.Visible();
     }
 
     void Run() {
         write_report("probe_start\n", CREATE_ALWAYS);
-        Renderer renderer;
         FrameTimes frameTimes{};
         std::size_t sampleCount = 0;
         auto const dispatcher = window.Dispatcher();
         try {
-            renderer.open(window);
             while (!closed) {
-                dispatcher.ProcessEvents(visible ? CoreProcessEventsOption::ProcessAllIfPresent
-                                                  : CoreProcessEventsOption::ProcessOneAndAllPending);
-                if (visible && !closed) {
-                    renderer.stage = "Read controller";
-                    bool const pressed = a_pressed();
+                dispatcher.ProcessEvents(visible && !suspended ? CoreProcessEventsOption::ProcessAllIfPresent
+                                                               : CoreProcessEventsOption::ProcessOneAndAllPending);
+                if (visible && !suspended && !closed) {
                     if (sampleCount == frameTimes.size()) {
-                        renderer.present(pressed);
+                        render_frame();
                     } else {
+                        // Start-up and device re-creation are separate from steady-state frame timings.
+                        bool const hadRenderer = renderer != nullptr;
+                        bool const hadRecovered = recoveredDevice;
                         auto const start = std::chrono::steady_clock::now();
-                        renderer.present(pressed);
+                        render_frame();
+                        if (!hadRenderer || hadRecovered != recoveredDevice) {
+                            if (!hadRenderer) write_report("first_present=ok\n", OPEN_ALWAYS);
+                            continue;
+                        }
                         auto const elapsed = std::chrono::steady_clock::now() - start;
                         frameTimes[sampleCount] = std::chrono::duration<double, std::milli>(elapsed).count();
-                        if (++sampleCount == 1) {
-                            write_report("first_present=ok\n", OPEN_ALWAYS);
-                        }
-                        if (sampleCount == frameTimes.size()) {
+                        if (++sampleCount == frameTimes.size()) {
                             write_frame_times(frameTimes);
                         }
                     }
                 }
             }
-            renderer.drain();
+            if (renderer && renderer->fence) renderer->drain();
         } catch (hresult_error const& error) {
+            char const* stage = renderer ? renderer->stage : "Process window events";
             std::ostringstream failure;
-            failure << "failed_stage=" << renderer.stage << '\n'
+            failure << "failed_stage=" << stage << '\n'
                     << "hresult=0x" << std::hex << static_cast<uint32_t>(error.code().value) << '\n';
             write_report(failure.str(), OPEN_ALWAYS);
-            auto const message = to_hstring(renderer.stage) + L"\n" + error.message();
+            auto const message = to_hstring(stage) + L"\n" + error.message();
             auto dialog = MessageDialog(message, L"Xbox D3D12 Probe");
             auto operation = dialog.ShowAsync();
             while (!closed && operation.Status() == Windows::Foundation::AsyncStatus::Started) {

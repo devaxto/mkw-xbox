@@ -1,10 +1,15 @@
 #pragma once
 
 #include <d3d12.h>
+#include <dxgi.h>
 #include <winrt/base.h>
 
 #include "triangle_vs.h"
 #include "triangle_ps.h"
+
+inline bool recoverable_device_error(HRESULT result) {
+    return result == DXGI_ERROR_DEVICE_REMOVED || result == DXGI_ERROR_DEVICE_RESET;
+}
 
 inline HRESULT create_triangle_pipeline(ID3D12Device& device, DXGI_FORMAT format,
                                         winrt::com_ptr<ID3D12RootSignature>& root,
