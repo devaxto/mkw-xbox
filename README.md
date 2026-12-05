@@ -368,6 +368,7 @@ build/mkw
 | [ps5link/](ps5link/README.md) | `ps5link`, the PS5 module writer and fake-SELF signer in C (byte-identical to PS5_Vulkan's GPL tool) |
 | [runtime/](runtime/README.md) | What plays the console: kernel, memory, SDK replacements, NVN2 over Vulkan, audio, input, Pit Stop and launcher |
 | [xboxprobe/](xboxprobe/README.md) | Native UWP Direct3D 12 and controller probe for Xbox Dev Mode |
+| [xboxhost/](xboxhost/README.md) | UWP Game-package bring-up host (memory budget, then the title) |
 | [sm86/](sm86/README.md) | The shader translator: SM86 SASS → GLSL → SPIR-V |
 | [tools/](tools/README.md) | Analysis, setup, build, PS5 packaging, game runs and diagnostics |
 | [tests/](tests/README.md) | Tests without the game or a GPU, in the CI on Linux and Windows |

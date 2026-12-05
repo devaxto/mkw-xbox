@@ -16,7 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(__linux__) || defined(__PROSPERO__)
+#if defined(__linux__) || defined(__PROSPERO__) || defined(MKW_UWP_NATIVE)
 
 enum {
     PW_GUEST_PAGE = 4096,

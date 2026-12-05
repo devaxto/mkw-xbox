@@ -1,6 +1,6 @@
 # Host and build
 
-- `probe.cpp` starts the UWP CoreWindow, presents frames, polls Windows.Gaming.Input and handles suspend, resume and device recovery.
+- `probe.cpp` starts the UWP CoreWindow, presents frames, polls Windows.Gaming.Input and handles suspend, resume and device recovery. The graphics report also records app memory usage and usage level beside the limit.
 - `AppxManifest.xml` declares the x64 UWP application and package identity.
 - `build.ps1` compiles the host, packs it with MakeAppx and signs it with a test certificate.
 - `uwp_memory_test.c` exercises the runtime's UWP memory primitives on Windows with synthetic data pages and checks coalesced readable regions.

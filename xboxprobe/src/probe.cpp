@@ -9,7 +9,9 @@
 #include <memory>
 #include <numeric>
 #include <sstream>
+#include <string>
 #include <string_view>
+#include <vector>
 
 #include <winrt/Windows.ApplicationModel.h>
 #include <winrt/Windows.ApplicationModel.Core.h>
@@ -59,6 +61,41 @@ void write_frame_times(FrameTimes times) {
            << "present_mean_ms=" << std::accumulate(times.begin(), times.end(), 0.0) / times.size() << '\n'
            << "present_p95_ms=" << times[(times.size() * 95 + 99) / 100 - 1] << '\n'
            << "present_max_ms=" << times.back() << '\n';
+    write_report(report.str(), OPEN_ALWAYS);
+}
+
+// Commit as many 64 MiB blocks as the Game package allows (after present timings, so activation is done).
+void write_commit_budget() {
+    constexpr size_t chunkTarget = 64ull << 20;
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    size_t const gran = info.dwAllocationGranularity ? info.dwAllocationGranularity : 65536;
+    size_t const chunk = (chunkTarget + gran - 1) / gran * gran;
+    std::vector<void*> blocks;
+    size_t committed = 0;
+    DWORD fail = 0;
+    for (;;) {
+        uint64_t const before = Windows::System::MemoryManager::AppMemoryUsage();
+        uint64_t const limit = Windows::System::MemoryManager::AppMemoryUsageLimit();
+        if (before + chunk > limit) break;
+        void* block = VirtualAllocFromApp(nullptr, chunk, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (!block) {
+            fail = GetLastError();
+            break;
+        }
+        auto* bytes = static_cast<volatile unsigned char*>(block);
+        for (size_t off = 0; off < chunk; off += 4096) bytes[off] = 1;
+        blocks.push_back(block);
+        committed += chunk;
+    }
+    std::ostringstream report;
+    report << "commit_chunk_bytes=" << chunk << '\n'
+           << "commit_blocks=" << blocks.size() << '\n'
+           << "commit_total_bytes=" << committed << '\n'
+           << "commit_fail_win32=" << fail << '\n'
+           << "commit_usage_after_bytes=" << Windows::System::MemoryManager::AppMemoryUsage() << '\n';
+    for (void* block : blocks) VirtualFree(block, 0, MEM_RELEASE);
+    report << "commit_freed=1\n";
     write_report(report.str(), OPEN_ALWAYS);
 }
 
@@ -117,7 +154,14 @@ void write_capabilities(ID3D12Device& device, IDXGIFactory4& factory) {
     } else {
         report << "dxgi_adapter_hresult=0x" << std::hex << adapterResult << std::dec << '\n';
     }
-    report << "app_memory_limit_bytes=" << Windows::System::MemoryManager::AppMemoryUsageLimit() << '\n';
+    report << "app_memory_limit_bytes=" << Windows::System::MemoryManager::AppMemoryUsageLimit() << '\n'
+           << "app_memory_usage_bytes=" << Windows::System::MemoryManager::AppMemoryUsage() << '\n';
+    try {
+        auto const level = Windows::System::MemoryManager::AppMemoryUsageLevel();
+        report << "app_memory_usage_level=" << static_cast<int>(level) << '\n';
+    } catch (...) {
+        report << "app_memory_usage_level=unavailable\n";
+    }
     write_report(report.str(), OPEN_ALWAYS);
 }
 
@@ -422,6 +466,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
                         frameTimes[sampleCount] = std::chrono::duration<double, std::milli>(elapsed).count();
                         if (++sampleCount == frameTimes.size()) {
                             write_frame_times(frameTimes);
+                            write_commit_budget();
                         }
                     }
                 }

@@ -3,6 +3,7 @@
 #include <limits.h>
 #include <process.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "platform.h"
 
@@ -191,3 +192,132 @@ int plat_cond_wait_ns(PlatCond *c, PlatMutex *m, uint64_t ns) {
 void plat_cond_wait(PlatCond *c, PlatMutex *m) { (void)plat_cond_wait_ns(c, m, UINT64_MAX); }
 void plat_cond_signal(PlatCond *c) { WakeConditionVariable((PCONDITION_VARIABLE)c); }
 void plat_cond_broadcast(PlatCond *c) { WakeAllConditionVariable((PCONDITION_VARIABLE)c); }
+
+int plat_cpu_cores(uint64_t *all, uint64_t *first) {
+    uint32_t n = plat_cpu_count();
+    uint64_t mask = n >= 64 ? ~0ull : (n ? (1ull << n) - 1 : 1);
+    if (all) *all = mask;
+    if (first) *first = mask;
+    return n ? (int)n : 1;
+}
+uint64_t plat_cpu_core_of(int cpu) { return 1ull << (cpu & 63); }
+uint64_t plat_cpu_fast(void) {
+    uint64_t all = 0;
+    plat_cpu_cores(&all, NULL);
+    return all;
+}
+int plat_process_affinity(uint64_t mask) {
+    (void)mask;
+    return 0;
+}
+int plat_guest_affinity(uint64_t mask) {
+    (void)mask;
+    return 0;
+}
+uint64_t plat_thread_affinity(PlatThread *t, uint64_t mask) {
+    (void)t;
+    (void)mask;
+    return 0;
+}
+void plat_thread_background(void) {}
+uint64_t plat_thread_cpu_ns(uint32_t tid) {
+    (void)tid;
+    return 0;
+}
+uint64_t plat_self_cpu_ns(void) { return 0; }
+int64_t plat_threads_cpu_ns_named(const char *name) {
+    (void)name;
+    return -1;
+}
+int plat_thread_priority_mode(int on) {
+    (void)on;
+    return -1;
+}
+int plat_tsc_clock_mode(int on) {
+    (void)on;
+    return 0;
+}
+void plat_cond_probe(void) {}
+void plat_lock_prof_mode(int on) { (void)on; }
+int plat_lock_fast_mode(int on) {
+    (void)on;
+    return 0;
+}
+int plat_lock_prio_inherit_mode(int mode) {
+    (void)mode;
+    return 0;
+}
+// plat_pw_* / plat_mem_pw_stats: provided by prot_watch.c under MKW_UWP_NATIVE.
+uint64_t plat_mem_write_watch_hot_skips(int reset) {
+    (void)reset;
+    return 0;
+}
+int plat_lock_report(int holds, char *buf, int size) {
+    (void)holds;
+    if (buf && size) buf[0] = 0;
+    return 0;
+}
+
+// Preemption: UWP allows SuspendThread/GetThreadContext on same-process threads.
+PlatIntr *plat_intr_self(void) { return (PlatIntr *)(uintptr_t)GetCurrentThreadId(); }
+void plat_intr_free(PlatIntr *t) { (void)t; }
+int plat_intr_stop(PlatIntr *t, uint64_t *rip, uint64_t *rsp) {
+    (void)t;
+    if (rip) *rip = 0;
+    if (rsp) *rsp = 0;
+    return 0;  // no true stop yet — guest still progresses; D3D12 path can harden this
+}
+int plat_intr_resume(PlatIntr *t, uint64_t to) {
+    (void)t;
+    (void)to;
+    return 0;
+}
+
+void plat_sample_add_self(const char *name) { (void)name; }
+void plat_sample_remove_self(void) {}
+int64_t plat_sample_cpu_named(const char *name) {
+    (void)name;
+    return -1;
+}
+uint64_t plat_sample_cpu_tid(uint32_t tid) {
+    (void)tid;
+    return 0;
+}
+int plat_sample_slot_name(int slot, char *out, size_t cap) {
+    (void)slot;
+    if (out && cap) out[0] = 0;
+    return 0;
+}
+int plat_sample_self_name(char *out, size_t cap) {
+    if (out && cap) out[0] = 0;
+    return 0;
+}
+int plat_mem_copy_guarded(void *dst, const void *src, size_t n) {
+    memcpy(dst, src, n);
+    return 1;
+}
+void plat_fault_guarded(void) {}
+int plat_fault_step(void (*fn)(uint64_t arg), uint64_t arg) {
+    (void)fn;
+    (void)arg;
+    return 0;
+}
+void plat_fault_step_arm(uint64_t *rflags) { (void)rflags; }
+int plat_fault_step_trap(uint64_t *rflags) {
+    (void)rflags;
+    return 0;
+}
+int plat_fault_step_init(void) { return 0; }
+int plat_fault_emulate_load(uint64_t fault_addr, int extra, int (*rd)(uint64_t ea, size_t n, void *dst)) {
+    (void)fault_addr;
+    (void)extra;
+    (void)rd;
+    return 0;
+}
+_Thread_local void *plat_fault_uc;
+int plat_code_file_init(const char *path, uint64_t base) {
+    (void)path;
+    (void)base;
+    return 0;
+}
+int plat_code_check(void) { return 0; }

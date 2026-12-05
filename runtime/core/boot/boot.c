@@ -6,7 +6,9 @@
 // --boot ends at the first nvnBootstrapLoader call (from main+0xcf3a5c in MKW 1.0.0), after every module's
 // constructor flag read 2; it logs the run statistics and exits 0.
 // With --seconds S the run continues past that call; rt_frame_presented ends it once the world clock passed S.
+#ifndef MKW_UWP_NATIVE
 #include <SDL3/SDL_messagebox.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,7 +17,9 @@
 #include "fs.h"
 #include "gfx.h"
 #include "nvn_api.h"
+#ifndef MKW_UWP_NATIVE
 #include "vk.h"
+#endif
 #include "platform/platform.h"
 #include "ui/menu/boot_screen.h"
 #include "plugin.h"
@@ -342,7 +346,9 @@ void rt_frame_presented(const tex_t *t, uint64_t n) {
     fflush(stdout);
     fflush(stderr);
     fs_save_flush();
+#ifndef MKW_UWP_NATIVE
     vk_pipeline_save();   // no-op without the Vulkan back end
+#endif
     prof_write();
     fflush(stderr);
     plat_exit(0);
@@ -365,7 +371,9 @@ static void guest_main(Cpu *c) {
 static void prewarm_main(void *arg) {
     plat_thread_background();   // off the frame's fast cores (MKW_FAST_CORES)
     (void)arg;
+#ifndef MKW_UWP_NATIVE
     vk_pipeline_prewarm();
+#endif
     boot_screen_task(BOOT_TASK_SHADERS, BOOT_TASK_DONE);
     return;
 }
@@ -380,7 +388,7 @@ static void romfs_index_main(void *arg) {
 // One game per profile folder, whichever player: a second one (a shortcut clicked twice) would commit over the first's
 // save and double the GPU memory. Told in a box as well as in the log: the player started it and has no log open.
 static void lock_profile(void) {
-#ifdef MKW_PS5_NATIVE
+#if defined(MKW_PS5_NATIVE) || defined(MKW_UWP_NATIVE)
     return;   // one title process at a time on the console, and no SDL there for the box
 #else
     char p[4200];
@@ -397,7 +405,9 @@ void rt_boot(void) {
     check_npdm();
     boot_screen_start();
     presence_start();   // core/presence: Discord Rich Presence, on a thread of its own
+#ifndef MKW_UWP_NATIVE
     if (!rt_config()->shot) vk_pipeline_async_enable();   // a --shot image must not depend on build timing
+#endif
     boot_screen_task(BOOT_TASK_FILES, BOOT_TASK_RUNNING);
     if (!plat_thread_new(romfs_index_main, NULL, "romfs index")) fs_init();
     // Shaders and pipelines recorded in earlier runs are made ready while the modules load; the guest waits for them.
@@ -421,7 +431,11 @@ void rt_boot(void) {
     plugins_started();
     uint64_t held = plat_now_ms();
     if (warm) plat_thread_join(warm);
+#ifndef MKW_UWP_NATIVE
     else vk_pipeline_prewarm(), boot_screen_task(BOOT_TASK_SHADERS, BOOT_TASK_DONE);
+#else
+    else boot_screen_task(BOOT_TASK_SHADERS, BOOT_TASK_DONE);
+#endif
     held = plat_now_ms() - held;
     rt_log("boot: guest starts %llu ms after process start (%llu ms of it waiting for the prewarm)",
            (unsigned long long)(plat_process_uptime_ns() / 1000000), (unsigned long long)held);

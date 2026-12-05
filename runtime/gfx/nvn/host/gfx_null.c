@@ -27,12 +27,18 @@ GfxStats gfx_stats(void) {
 }
 
 // MKW_GPU=null|vulkan, default vulkan (rt_config); chosen once.
+// Xbox UWP bring-up has no Vulkan loader in the app container: stay on the null
+// back end until the D3D12 GfxBackend is wired (docs/xbox/bringup.md).
 const GfxBackend *gfx_backend(void) {
     static const GfxBackend *chosen;
     const GfxBackend *b = __atomic_load_n(&chosen, __ATOMIC_ACQUIRE);
     if (b) return b;
+#ifdef MKW_UWP_NATIVE
+    b = &gfx_null_backend;
+#else
     const char *gpu = rt_config()->gpu;
     b = gpu && !strcmp(gpu, "null") ? &gfx_null_backend : cap_wrap(&gfx_vulkan_backend);
+#endif
     __atomic_store_n(&chosen, b, __ATOMIC_RELEASE);
     return b;
 }
@@ -125,11 +131,18 @@ static int null_fence_wait(uint64_t value, uint64_t timeout_ns) {
 
 static uint64_t null_fence_done(void) { return __atomic_load_n(&fence, __ATOMIC_ACQUIRE); }
 
+#ifdef MKW_UWP_NATIVE
+void uwp_on_guest_present(uint64_t frame);  // xboxhost: drives the CoreWindow clear / D3D12 path
+#endif
+
 static void null_present(const tex_t *t, const int crop[4], uint64_t at_ns) {
     (void)t, (void)crop, (void)at_ns;
     uint64_t frame = __atomic_add_fetch(&gfx_counters.frames, 1, __ATOMIC_RELAXED);
     hang_frame(frame);
     perf_present(frame);
+#ifdef MKW_UWP_NATIVE
+    uwp_on_guest_present(frame);
+#endif
 }
 
 static void null_finish(void) {}

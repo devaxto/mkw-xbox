@@ -1,6 +1,7 @@
 // File I/O within the UWP app container's access rules.
 #include <windows.h>
 #include <limits.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
@@ -283,4 +284,128 @@ void plat_file_delete(const char *path) {
     if (!wide) return;
     DeleteFileW(wide);
     free(wide);
+}
+
+int plat_file_sync(FILE *f) { return f && fflush(f) == 0; }
+int plat_file_set_readonly(const char *path, int on) {
+    (void)path;
+    (void)on;
+    return 0;
+}
+int plat_file_lock(const char *path) {
+    (void)path;
+    return -1;
+}
+int plat_file_list(const char *dir, const char *ext, int (*cb)(const char *name, void *ctx), void *ctx) {
+    (void)dir;
+    (void)ext;
+    (void)cb;
+    (void)ctx;
+    return 0;
+}
+PlatFile *plat_file_scratch(const char *dir) {
+    (void)dir;
+    return NULL;
+}
+PlatAppend *plat_append_open(const char *path) {
+    (void)path;
+    return NULL;
+}
+int plat_append_write(PlatAppend *f, const void *data, size_t n) {
+    (void)f;
+    (void)data;
+    (void)n;
+    return 0;
+}
+void plat_append_sync(PlatAppend *f) { (void)f; }
+int64_t plat_file_pwrite(PlatFile *f, const void *buf, uint32_t n, uint64_t off) {
+    (void)f;
+    (void)buf;
+    (void)n;
+    (void)off;
+    return -1;
+}
+int plat_file_set_size(PlatFile *f, uint64_t size) {
+    (void)f;
+    (void)size;
+    return PLAT_FS_ERROR;
+}
+int plat_file_fsync(PlatFile *f) {
+    (void)f;
+    return 0;
+}
+
+static DWORD last_fs_error;
+
+int plat_fs_kind(const char *path) {
+    if (plat_dir_exists(path)) return PLAT_FS_DIR;
+    if (plat_file_exists(path)) return PLAT_FS_FILE;
+    return PLAT_FS_MISSING;
+}
+int plat_fs_mkdir(const char *path) {
+    wchar_t *wide = wide_path(path);
+    if (!wide) return PLAT_FS_ERROR;
+    BOOL ok = CreateDirectoryW(wide, NULL);
+    last_fs_error = GetLastError();
+    free(wide);
+    if (ok) return PLAT_FS_OK;
+    return last_fs_error == ERROR_ALREADY_EXISTS ? PLAT_FS_EXISTS : PLAT_FS_ERROR;
+}
+int plat_fs_os_error(void) { return (int)last_fs_error; }
+int plat_fs_rmdir(const char *path) {
+    wchar_t *wide = wide_path(path);
+    if (!wide) return PLAT_FS_ERROR;
+    BOOL ok = RemoveDirectoryW(wide);
+    last_fs_error = GetLastError();
+    free(wide);
+    return ok ? PLAT_FS_OK : PLAT_FS_ERROR;
+}
+int plat_fs_unlink(const char *path) {
+    wchar_t *wide = wide_path(path);
+    if (!wide) return PLAT_FS_ERROR;
+    BOOL ok = DeleteFileW(wide);
+    last_fs_error = GetLastError();
+    free(wide);
+    return ok ? PLAT_FS_OK : PLAT_FS_ERROR;
+}
+int plat_fs_rename(const char *from, const char *to, int durable) {
+    (void)durable;
+    return plat_file_replace(from, to) ? PLAT_FS_OK : PLAT_FS_ERROR;
+}
+int plat_fs_link(const char *existing, const char *path) {
+    (void)existing;
+    (void)path;
+    return PLAT_FS_ERROR;
+}
+int plat_fs_links(const char *path) {
+    (void)path;
+    return 0;
+}
+void plat_fs_sync_dir(const char *path) { (void)path; }
+void plat_fs_busy_reason(const char *dir, char *out, size_t cap) {
+    (void)dir;
+    if (out && cap) out[0] = 0;
+}
+int plat_fs_list(const char *dir, int (*cb)(const char *name, int kind, uint64_t size, void *ctx), void *ctx) {
+    (void)dir;
+    (void)cb;
+    (void)ctx;
+    return PLAT_FS_OK;
+}
+PlatFile *plat_fs_create(const char *path, int *err) {
+    (void)path;
+    if (err) *err = PLAT_FS_ERROR;
+    return NULL;
+}
+PlatFile *plat_fs_open(const char *path, int write, int *err) {
+    (void)path;
+    (void)write;
+    if (err) *err = PLAT_FS_ERROR;
+    return NULL;
+}
+int plat_fs_list_names(const char *dir, int (*cb)(const char *name, int kind, uint64_t size, void *ctx), void *ctx) {
+    (void)dir;
+    (void)cb;
+    (void)ctx;
+    return PLAT_FS_OK;
 }

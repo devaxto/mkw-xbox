@@ -14,9 +14,10 @@
 | `win32_fs.c` | Windows: files and file system (UTF-16 paths) |
 | `win32_mem.c` | Windows: virtual memory and write watching (`MEM_WRITE_WATCH`) |
 | `win32_mem_scan.c` | Shared Windows desktop and UWP scan of committed readable page runs |
-| `uwp_mem.c` | UWP data-page reservations, commits, decommits, protection and page-state queries. The synthetic Windows test exercises this subset independently. Write-watch requests fail until the platform supports them. |
-| `uwp_sync.c` | UWP host thread lifecycle, QPC and high-resolution waits, SRW locks and condition variables |
+| `uwp_mem.c` | UWP data-page reservations via `VirtualAllocFromApp`; write-watch through `prot_watch` (no `MEM_WRITE_WATCH` in the app container); VEH for faults |
+| `uwp_sync.c` | UWP host thread lifecycle, QPC and high-resolution waits, SRW locks and condition variables; CPU/affinity/sample stubs for the null-GPU bring-up |
 | `uwp_fs.c` | UWP file reads, metadata, directories and atomic writes, UTF-8 paths, mapped file views, file identity and overlapped 64-bit positional reads within the app container access rules. Reuses one completion event per fiber and closes it at exit. |
+| `uwp_sys.c` | UWP process/env/time/load stubs that `win32_sys.c` cannot compile under `WINAPI_FAMILY_APP` |
 | `uwp_audio.cpp`, `uwp_audio.h` | UWP XAudio2 2.9 output with a preallocated three-block queue, fed outside the XAudio2 callback thread |
 | `win32_sys.c` | Windows: process, local IPC (named pipes), desktop and libraries |
 | `win32_load.c` | Windows: machine load (CPU, PDH for temperature and GPU) and desktop shortcut |
