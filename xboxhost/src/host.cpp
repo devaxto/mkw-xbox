@@ -357,6 +357,18 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
 
                 auto const start = std::chrono::steady_clock::now();
                 renderer->present();
+#if defined(MKW_UWP_RUNTIME)
+                {
+                    static uint64_t lastGuest;
+                    uint64_t guest = g_guest_presents.load(std::memory_order_relaxed);
+                    if (guest != lastGuest && (guest < 8 || (guest % 300) == 0)) {
+                        lastGuest = guest;
+                        std::ostringstream line;
+                        line << "guest_presents=" << guest << '\n';
+                        write_report(line.str(), OPEN_ALWAYS);
+                    }
+                }
+#endif
                 if (!presented) {
                     presented = true;
                     write_report("first_present=ok\n", OPEN_ALWAYS);
