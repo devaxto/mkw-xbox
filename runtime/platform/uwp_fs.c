@@ -357,6 +357,12 @@ int plat_fs_rmdir(const char *path) {
     if (!wide) return PLAT_FS_ERROR;
     BOOL ok = RemoveDirectoryW(wide);
     last_fs_error = GetLastError();
+    // Read-only dirs (save copies) refuse RemoveDirectoryW until FILE_ATTRIBUTE_READONLY is cleared.
+    if (!ok && last_fs_error == ERROR_ACCESS_DENIED) {
+        SetFileAttributesW(wide, FILE_ATTRIBUTE_NORMAL);
+        ok = RemoveDirectoryW(wide);
+        last_fs_error = GetLastError();
+    }
     free(wide);
     return ok ? PLAT_FS_OK : PLAT_FS_ERROR;
 }
@@ -365,6 +371,11 @@ int plat_fs_unlink(const char *path) {
     if (!wide) return PLAT_FS_ERROR;
     BOOL ok = DeleteFileW(wide);
     last_fs_error = GetLastError();
+    if (!ok && (last_fs_error == ERROR_ACCESS_DENIED || last_fs_error == ERROR_SHARING_VIOLATION)) {
+        SetFileAttributesW(wide, FILE_ATTRIBUTE_NORMAL);
+        ok = DeleteFileW(wide);
+        last_fs_error = GetLastError();
+    }
     free(wide);
     return ok ? PLAT_FS_OK : PLAT_FS_ERROR;
 }
