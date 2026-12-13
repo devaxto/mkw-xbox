@@ -61,6 +61,7 @@ struct PipelineKey {
 
 struct ConstantBinding {
     uint16_t shader_register, bank;
+    bool words;
 };
 
 struct PipelineVariant {
@@ -258,19 +259,23 @@ std::vector<uint8_t> read_shader(std::wstring const& dir, char const (&key)[65],
 }
 
 bool read_constant_bindings(Replay const& gpu, char const (&key)[65], std::vector<ConstantBinding>& bindings) {
-    auto bytes = read_shader(gpu.shader_dir, key, L".cbv", 4 + 4 * UWP_D3D12_CONSTANT_BANKS);
+    auto bytes = read_shader(gpu.shader_dir, key, L".cbv", 4 + 8 * UWP_D3D12_CONSTANT_BANKS);
     // Older shader packs can still create pipelines that have no constant-buffer inputs.
     if (bytes.empty()) return true;
-    if (bytes.size() < 4 || (bytes.size() - 4) % 4 || std::memcmp(bytes.data(), "CBV1", 4)) return false;
+    if (bytes.size() < 4 || (bytes.size() - 4) % 4) return false;
+    const bool word_views = !std::memcmp(bytes.data(), "CBV2", 4);
+    if (!word_views && std::memcmp(bytes.data(), "CBV1", 4)) return false;
     uint16_t previous = 0;
-    uint32_t seen_banks = 0;
+    uint32_t seen_banks[2]{};
     for (size_t i = 4; i < bytes.size(); i += 4) {
         uint16_t reg = static_cast<uint16_t>(bytes[i] | (bytes[i + 1] << 8));
-        uint16_t bank = static_cast<uint16_t>(bytes[i + 2] | (bytes[i + 3] << 8));
-        if (reg <= previous || bank >= UWP_D3D12_CONSTANT_BANKS || (seen_banks & (1u << bank))) return false;
-        bindings.push_back({reg, bank});
+        uint16_t encoded = static_cast<uint16_t>(bytes[i + 2] | (bytes[i + 3] << 8));
+        const bool words = word_views && (encoded & 0x8000);
+        const auto bank = static_cast<uint16_t>(words ? encoded & 0x7fff : encoded);
+        if (reg <= previous || bank >= UWP_D3D12_CONSTANT_BANKS || (seen_banks[words] & (1u << bank))) return false;
+        bindings.push_back({reg, bank, words});
         previous = reg;
-        seen_banks |= 1u << bank;
+        seen_banks[words] |= 1u << bank;
     }
     return true;
 }
@@ -282,7 +287,7 @@ HRESULT create_replay_root(ID3D12Device& device, PipelineVariant const* variant,
     params[0].Constants = {0, 1, 2};
     params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
     UINT count = 1;
-    D3D12_DESCRIPTOR_RANGE ranges[UWP_D3D12_GRAPHICS_STAGES][UWP_D3D12_CONSTANT_BANKS]{};
+    D3D12_DESCRIPTOR_RANGE ranges[UWP_D3D12_GRAPHICS_STAGES][2 * UWP_D3D12_CONSTANT_BANKS]{};
     constexpr D3D12_SHADER_VISIBILITY visibility[] = {D3D12_SHADER_VISIBILITY_VERTEX, D3D12_SHADER_VISIBILITY_PIXEL};
     if (variant) {
         for (size_t stage = 0; stage < variant->constants.size(); ++stage) {
@@ -290,7 +295,8 @@ HRESULT create_replay_root(ID3D12Device& device, PipelineVariant const* variant,
             if (bindings.empty()) continue;
             UINT range_count = 0;
             for (auto const& binding : bindings) {
-                ranges[stage][range_count] = {D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 1, binding.shader_register, 0, range_count};
+                const auto type = binding.words ? D3D12_DESCRIPTOR_RANGE_TYPE_SRV : D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
+                ranges[stage][range_count] = {type, 1, binding.shader_register, 0, range_count};
                 ++range_count;
             }
             auto& param = params[count++];
@@ -490,22 +496,37 @@ bool upload_constants(Replay& gpu, Flight& flight, PipelineVariant const& pipeli
         auto const& bindings = pipeline.constants[stage];
         if (bindings.empty()) continue;
         tables.table[stage] = gpu_start;
+        struct UploadedBank { ID3D12Resource* resource; D3D12_GPU_VIRTUAL_ADDRESS address; };
+        UploadedBank copies[UWP_D3D12_CONSTANT_BANKS]{};
         for (auto const& binding : bindings) {
             auto bank = draw.constants[stage][binding.bank];
-            if (bank.size) {
-                constexpr uint32_t alignment = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
-                constexpr uint32_t max_size = D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16;
-                if (!bank.data || bank.size > max_size) {
-                    last_error = E_INVALIDARG;
-                    return false;
-                }
-                const uint32_t size = (bank.size + alignment - 1) & ~(alignment - 1);
-                const auto address = upload_bytes(gpu, flight, bank.data, bank.size, alignment, size);
-                if (!address) return false;
-                const D3D12_CONSTANT_BUFFER_VIEW_DESC view{address, size};
-                gpu.device->CreateConstantBufferView(&view, cpu);
+            auto& copy = copies[binding.bank];
+            constexpr uint32_t alignment = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
+            constexpr uint32_t max_size = D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16;
+            if (bank.size && (!bank.data || bank.size > max_size)) {
+                last_error = E_INVALIDARG;
+                return false;
+            }
+            const uint32_t size = (bank.size + alignment - 1) & ~(alignment - 1);
+            if (bank.size && !copy.resource) {
+                copy.address = upload_bytes(gpu, flight, bank.data, bank.size, alignment, size);
+                if (!copy.address) return false;
+                copy.resource = flight.upload.get();
+            }
+            if (binding.words) {
+                const uint32_t words = bank.size / 4u;
+                D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+                view.Format = DXGI_FORMAT_R32_TYPELESS;
+                view.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+                view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                view.Buffer.NumElements = std::max(1u, words);
+                view.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+                ID3D12Resource* resource = words ? copy.resource : nullptr;
+                if (resource) view.Buffer.FirstElement = (copy.address - resource->GetGPUVirtualAddress()) / sizeof(uint32_t);
+                gpu.device->CreateShaderResourceView(resource, &view, cpu);
             } else {
-                gpu.device->CreateConstantBufferView(nullptr, cpu);
+                const D3D12_CONSTANT_BUFFER_VIEW_DESC view{copy.address, size};
+                gpu.device->CreateConstantBufferView(bank.size ? &view : nullptr, cpu);
             }
             cpu.ptr += increment;
             gpu_start.ptr += increment;

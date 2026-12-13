@@ -14,7 +14,8 @@ using winrt::com_ptr;
 
 int wmain(int argc, wchar_t** argv) try {
     if (argc != 2 && argc != 3) return 1;
-    const bool constants = argc == 3 && std::wcscmp(argv[2], L"constants") == 0;
+    const bool words = argc == 3 && std::wcscmp(argv[2], L"words") == 0;
+    const bool constants = words || (argc == 3 && std::wcscmp(argv[2], L"constants") == 0);
     const bool blend = argc == 3 && std::wcscmp(argv[2], L"blend") == 0;
     const bool upload = argc == 3 && std::wcscmp(argv[2], L"upload") == 0;
     const bool cull = argc == 3 && std::wcscmp(argv[2], L"cull") == 0;
@@ -86,7 +87,7 @@ int wmain(int argc, wchar_t** argv) try {
     const float vertex_constants[] = {0, 0, 0.75f, 0};
     const float pixel_constants[] = {1, 0, 1, 1};
     if (constants) {
-        std::memset(packet.vertex_key, 'e', 64);
+        std::memset(packet.vertex_key, words ? '1' : 'e', 64);
         std::memset(packet.pixel_key, 'f', 64);
         packet.constants[0][3] = {vertex_constants, sizeof vertex_constants};
         packet.constants[1][24] = {pixel_constants, sizeof pixel_constants};
@@ -218,7 +219,7 @@ int wmain(int argc, wchar_t** argv) try {
         return 7;
     }
     const char* mode = cull ? "culled triangle strip" : blend ? "blended and channel-masked"
-        : constants ? "stage-specific constants and depth-tested"
+        : words ? "dynamically indexed constant-bank" : constants ? "stage-specific constants and depth-tested"
         : depth ? "vertex input and depth-tested" : degenerate ? "degenerate indexed" : indexed ? "indexed" : "direct";
     if (upload)
         std::printf("D3D12 WARP: pitched texture upload, GPU copy, crop and target lifetime verified.\n");

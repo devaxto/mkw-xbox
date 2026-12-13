@@ -93,18 +93,21 @@ def compile_mesh_spirv(path: Path, work: Path, key: str, stage: str, glslc: str 
 
 
 def constant_bindings(reflection: dict) -> bytes:
-    """Map DXIL CBV registers to their NVN banks. The shader model preserves set 0 bindings."""
+    """Map DXIL uniform buffers and raw word views to their NVN banks."""
     pairs = []
+    has_words = False
     for resource in reflection.get("cbufs", []):
-        if resource.get("flags", 0) & 2:
-            continue  # The word view is an SRV, not a CBV.
         register, bank = resource["binding"], resource["slot"]
         if not (1 <= register <= 65535 and 0 <= bank < 32):
             raise ValueError(f"invalid constant bank binding {register}: c{bank}")
+        if resource.get("flags", 0) & 2:
+            bank |= 0x8000  # Read-only ByteAddressBuffer in the t register file.
+            has_words = True
         pairs.append((register, bank))
     if len({r for r, _ in pairs}) != len(pairs) or len({b for _, b in pairs}) != len(pairs):
-        raise ValueError("duplicate constant bank or register")
-    return b"CBV1" + b"".join(struct.pack("<HH", register, bank) for register, bank in sorted(pairs))
+        raise ValueError("duplicate constant bank view or register")
+    header = b"CBV2" if has_words else b"CBV1"
+    return header + b"".join(struct.pack("<HH", register, bank) for register, bank in sorted(pairs))
 
 
 def compile_program(
