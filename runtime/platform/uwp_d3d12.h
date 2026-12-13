@@ -23,6 +23,8 @@ typedef struct {
     float viewport[6];
     UwpD3D12Rect scissor;
     uint32_t first, count, base_instance, instances;
+    const void *indices;
+    uint32_t index_stride;
 } UwpD3D12Draw;
 
 UwpD3D12Batch *uwp_d3d12_begin(void);

@@ -13,7 +13,7 @@ typedef struct {
     float depth_near, depth_far;
     uint32_t unsupported_state;
     int ncolor, depth, have_viewport, have_scissor;
-    int disabled, discard, conditional, resource_binds;
+    int disabled, discard, conditional, resource_binds, primitive_restart;
 } ReplayState;
 
 typedef struct { uint64_t serial; char vertex[65], pixel[65]; } ProgramKeys;
@@ -112,13 +112,14 @@ static void bind_state(ReplayState *state, const p_bind_state *bind) {
     else state->unsupported_state &= ~bit;
 }
 
-static int direct_draw(UwpD3D12Batch *batch, const ReplayState *state, const p_draw *draw) {
-    if (state->disabled || state->discard || !draw->count) return 1;
+static int direct_draw(UwpD3D12Batch *batch, const ReplayState *state, int primitive, int count,
+                       int base_vertex, int base_instance, int instances, const void *indices, uint32_t index_stride) {
+    if (state->disabled || state->discard || !count) return 1;
     if (state->ncolor != 1 || state->depth || state->conditional || state->resource_binds || state->unsupported_state
         || nvn_depth_minus_w()
         || !state->color[0].serial || !state->program || !state->program->serial
-        || draw->prim != NVN_DRAW_PRIMITIVE_TRIANGLES || draw->first < 0 || draw->count < 0
-        || draw->base_instance < 0 || draw->instances < 0) return 0;
+        || primitive != NVN_DRAW_PRIMITIVE_TRIANGLES || (!indices && base_vertex < 0) || count < 0
+        || base_instance < 0 || instances < 0) return 0;
     const ProgramKeys *keys = program_keys(state->program);
     if (!keys->vertex[0] || !keys->pixel[0]) return 0;
     UwpD3D12Target target = state->color[0];
@@ -126,8 +127,9 @@ static int direct_draw(UwpD3D12Batch *batch, const ReplayState *state, const p_d
         .program = state->program->serial,
         .viewport = {0, 0, (float)target.width, (float)target.height, 0, 1},
         .scissor = state->have_scissor ? state->scissor : full_rect(target),
-        .first = (uint32_t)draw->first, .count = (uint32_t)draw->count,
-        .base_instance = (uint32_t)draw->base_instance, .instances = draw->instances > 0 ? (uint32_t)draw->instances : 1,
+        .first = (uint32_t)base_vertex, .count = (uint32_t)count,
+        .base_instance = (uint32_t)base_instance, .instances = instances > 0 ? (uint32_t)instances : 1,
+        .indices = indices, .index_stride = index_stride,
     };
     if (state->have_viewport) memcpy(packet.viewport, state->viewport, sizeof packet.viewport);
     packet.viewport[4] = state->depth_near;
@@ -135,6 +137,16 @@ static int direct_draw(UwpD3D12Batch *batch, const ReplayState *state, const p_d
     memcpy(packet.vertex_key, keys->vertex, sizeof packet.vertex_key);
     memcpy(packet.pixel_key, keys->pixel, sizeof packet.pixel_key);
     return uwp_d3d12_draw(batch, target, &packet);
+}
+
+static int indexed_draw(UwpD3D12Batch *batch, const ReplayState *state, const p_draw_idx *draw) {
+    if (state->disabled || state->discard || !draw->count) return 1;
+    uint32_t stride = draw->itype == NVN_INDEX_TYPE_UNSIGNED_SHORT ? 2 : 4;
+    if (state->primitive_restart || draw->count < 0
+        || (draw->itype != NVN_INDEX_TYPE_UNSIGNED_SHORT && draw->itype != NVN_INDEX_TYPE_UNSIGNED_INT)
+        || !draw->ibuf || nvn_gpu_only(draw->ibuf) || !nvn_pool_find(draw->ibuf, (uint64_t)draw->count * stride)) return 0;
+    return direct_draw(batch, state, draw->prim, draw->count, draw->base_vertex, draw->base_instance,
+                       draw->instances, (const void *)(uintptr_t)draw->ibuf, stride);
 }
 
 static int record(UwpD3D12Batch *batch, ReplayState *state, const op_hdr *h) {
@@ -178,6 +190,9 @@ static int record(UwpD3D12Batch *batch, ReplayState *state, const op_hdr *h) {
     case OP_RASTER_DISCARD:
         state->discard = ((const p_flag *)payload)->value != 0;
         return 1;
+    case OP_PRIM_RESTART:
+        state->primitive_restart = ((const p_prim_restart *)payload)->enable != 0;
+        return 1;
     case OP_BIND_PROGRAM: {
         const p_bind_program *bind = payload;
         const unsigned graphics = NVN_SHADER_STAGE_VERTEX_BIT | NVN_SHADER_STAGE_FRAGMENT_BIT;
@@ -216,9 +231,13 @@ static int record(UwpD3D12Batch *batch, ReplayState *state, const op_hdr *h) {
         return src.serial && dst.serial && !copy->flags && full_region(&copy->sr, src)
             && full_region(&copy->dr, dst) && uwp_d3d12_copy(batch, src, dst);
     }
-    case OP_DRAW:
-        return direct_draw(batch, state, payload);
-    case OP_DRAW_IDX: case OP_DRAW_IDX_IND: case OP_DRAW_MESH: case OP_DISPATCH: case OP_DISPATCH_IND:
+    case OP_DRAW: {
+        const p_draw *draw = payload;
+        return direct_draw(batch, state, draw->prim, draw->count, draw->first, draw->base_instance, draw->instances, NULL, 0);
+    }
+    case OP_DRAW_IDX:
+        return indexed_draw(batch, state, payload);
+    case OP_DRAW_IDX_IND: case OP_DRAW_MESH: case OP_DISPATCH: case OP_DISPATCH_IND:
     case OP_COPY_B2T: case OP_COPY_T2B: case OP_CLEAR_DS:
         return 0;
     default:

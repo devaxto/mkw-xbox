@@ -90,6 +90,8 @@ try {
             '/link', 'windowsapp.lib', 'd3d12.lib', 'dxgi.lib'
         )
         Invoke-Tool "$staging/d3d12_replay_test.exe" @($staging)
+        Invoke-Tool "$staging/d3d12_replay_test.exe" @($staging, 'indexed')
+        Invoke-Tool "$staging/d3d12_replay_test.exe" @($staging, 'degenerate')
         $guestLayout = & python -c "import sys; sys.path.insert(0, sys.argv[1]); from layout import DEFAULT, placement_defines; print(placement_defines(DEFAULT))" "$repo/recomp"
         if ($LASTEXITCODE -ne 0) { throw 'Failed to generate the guest layout header.' }
         $guestLayout | Set-Content -LiteralPath "$staging/guest_layout.h" -Encoding ascii

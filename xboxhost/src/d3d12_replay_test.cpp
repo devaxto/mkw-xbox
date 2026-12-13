@@ -3,6 +3,7 @@
 #include <dxgi1_4.h>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 
 #include "d3d12_replay.h"
 
@@ -10,7 +11,9 @@ using winrt::check_hresult;
 using winrt::com_ptr;
 
 int wmain(int argc, wchar_t** argv) try {
-    if (argc != 2) return 1;
+    if (argc != 2 && argc != 3) return 1;
+    const bool indexed = argc == 3;
+    const bool degenerate = indexed && std::wcscmp(argv[2], L"degenerate") == 0;
     com_ptr<IDXGIFactory4> factory;
     check_hresult(CreateDXGIFactory2(0, IID_PPV_ARGS(factory.put())));
     com_ptr<IDXGIAdapter> warp;
@@ -35,6 +38,12 @@ int wmain(int argc, wchar_t** argv) try {
     packet.scissor = full;
     packet.count = 3;
     packet.instances = 1;
+    const uint16_t indices[] = {2, 0, 1};
+    const uint16_t repeated_indices[] = {0, 0, 0};
+    if (indexed) {
+        packet.indices = degenerate ? repeated_indices : indices;
+        packet.index_stride = static_cast<uint32_t>(sizeof indices[0]);
+    }
     float const clear[] = {0, 1, 0, 1};
     auto* batch = uwp_d3d12_begin();
     const int cleared = uwp_d3d12_clear(batch, source, clear, full);
@@ -104,7 +113,8 @@ int wmain(int argc, wchar_t** argv) try {
     const auto* pixels = static_cast<const uint8_t*>(mapped) + layout.Offset;
     const auto* center = pixels + (extent / 2) * layout.Footprint.RowPitch + (extent / 2) * 4;
     const bool clear_ok = pixels[0] == 0 && pixels[1] == 255 && pixels[2] == 0 && pixels[3] == 255;
-    const bool draw_ok = center[0] > 64 && center[2] > 64 && center[3] == 255;
+    const bool draw_ok = degenerate ? std::memcmp(center, pixels, 4) == 0
+        : center[0] > 64 && center[2] > 64 && center[3] == 255;
     const D3D12_RANGE no_write{0, 0};
     readback->Unmap(0, &no_write);
     detach_d3d12_replay();
@@ -112,7 +122,8 @@ int wmain(int argc, wchar_t** argv) try {
         std::printf("GPU readback failed (clear=%d draw=%d).\n", static_cast<int>(clear_ok), static_cast<int>(draw_ok));
         return 7;
     }
-    std::puts("D3D12 WARP: replayed DXIL draw, GPU copy, crop and target lifetime verified.");
+    std::printf("D3D12 WARP: %s DXIL draw, GPU copy, crop and target lifetime verified.\n",
+                degenerate ? "degenerate indexed" : indexed ? "indexed" : "direct");
     return 0;
 } catch (winrt::hresult_error const& error) {
     std::printf("D3D12 replay failed with HRESULT 0x%08x.\n", static_cast<unsigned>(error.code().value));

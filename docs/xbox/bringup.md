@@ -71,12 +71,13 @@ From 0.4.18 the standalone host can check Xbox controllers before any game files
 
 The runtime build selects `MKW_GPU=d3d12` when `D:\DevelopmentFiles\mkw\dxil\dxil-report.json` is present. Use the
 [DXIL preparation step](../../tools/xbox/README.md) to create that directory from your prepared shaders. The replay
-handles RGBA8 render targets, clears, full copies and direct triangle draws with shaders that require no bound resources.
+handles RGBA8 render targets, clears, full copies and triangle draws with shaders that require no bound resources.
+Indexed draws can read CPU-visible 16-bit and 32-bit indices.
 It copies the NVN present into a GPU texture shared with the host's swapchain queue. Windows CI verifies this path through WARP.
 
 ## Next
 
-1. Extend D3D12 replay to depth, vertex and index buffers, textures, shader constants, compute and indirect draws.
+1. Extend D3D12 replay to depth, vertex and GPU-only index buffers, textures, shader constants, compute and indirect draws.
    Verify the full shader set and real frames on Series S.
 2. Ship `seq_nodes-180.tsv` + `MKW_QUICK_RACE` for phase-timed menus.
 3. Real Opus (`ov_media` + libopus) if silence stubs block title movies.

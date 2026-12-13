@@ -8,7 +8,9 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -38,6 +40,8 @@ struct Flight {
     std::vector<std::shared_ptr<Target>> targets;
     std::vector<com_ptr<ID3D12Resource>> images;
     std::vector<com_ptr<ID3D12PipelineState>> pipelines;
+    com_ptr<ID3D12Resource> upload;
+    uint64_t upload_size = 0, upload_cursor = 0;
 };
 
 struct Replay {
@@ -177,6 +181,47 @@ com_ptr<ID3D12PipelineState> draw_pipeline(Replay& gpu, UwpD3D12Draw const& draw
     }
     return entry.variants[index];
 }
+
+bool upload_indices(Replay& gpu, Flight& flight, UwpD3D12Draw const& draw, D3D12_INDEX_BUFFER_VIEW& view) {
+    if (draw.index_stride != 2 && draw.index_stride != 4) return false;
+    const uint64_t bytes = uint64_t{draw.count} * draw.index_stride;
+    if (!bytes || bytes > UINT32_MAX) return false;
+    uint64_t offset = (flight.upload_cursor + 3) & ~uint64_t{3};
+    if (offset > flight.upload_size || bytes > flight.upload_size - offset) {
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+        heap.CreationNodeMask = heap.VisibleNodeMask = 1;
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        // Grow on demand. An old buffer stays with commands that already reference it.
+        desc.Width = std::bit_ceil(std::max<uint64_t>(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT,
+                                                     std::max(bytes, flight.upload_size + 1)));
+        desc.Height = desc.DepthOrArraySize = desc.MipLevels = 1;
+        desc.SampleDesc.Count = 1;
+        desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        com_ptr<ID3D12Resource> upload;
+        last_error = gpu.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                        IID_PPV_ARGS(upload.put()));
+        if (FAILED(last_error)) return false;
+        if (flight.upload) flight.images.push_back(std::move(flight.upload));
+        flight.upload = std::move(upload);
+        flight.upload_size = desc.Width;
+        flight.upload_cursor = offset = 0;
+    }
+    constexpr D3D12_RANGE no_read{0, 0};
+    void* data = nullptr;
+    last_error = flight.upload->Map(0, &no_read, &data);
+    if (FAILED(last_error)) return false;
+    std::memcpy(static_cast<uint8_t*>(data) + offset, draw.indices, static_cast<size_t>(bytes));
+    const D3D12_RANGE written{static_cast<SIZE_T>(offset), static_cast<SIZE_T>(offset + bytes)};
+    flight.upload->Unmap(0, &written);
+    flight.upload_cursor = offset + bytes;
+    view.BufferLocation = flight.upload->GetGPUVirtualAddress() + offset;
+    view.SizeInBytes = static_cast<UINT>(bytes);
+    view.Format = draw.index_stride == 2 ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT;
+    return true;
+}
 }
 
 struct UwpD3D12Batch {
@@ -230,6 +275,7 @@ UwpD3D12Batch *uwp_d3d12_begin() {
     flight.targets.clear();
     flight.images.clear();
     flight.pipelines.clear();
+    flight.upload_cursor = 0;
     if (FAILED(flight.allocator->Reset()) || FAILED(flight.commands->Reset(flight.allocator.get(), nullptr)))
         return nullptr;
     batch->flight = &flight;
@@ -300,6 +346,8 @@ int uwp_d3d12_draw(UwpD3D12Batch *batch, UwpD3D12Target desc, const UwpD3D12Draw
     if (!pipeline) return 0;
     auto target = find_target(gpu, desc, true);
     if (!target) return 0;
+    D3D12_INDEX_BUFFER_VIEW indicesView{};
+    if (draw->indices && !upload_indices(gpu, *batch->flight, *draw, indicesView)) return 0;
     batch->flight->targets.push_back(target);
     batch->flight->pipelines.push_back(pipeline);
     batch->written.push_back(target);
@@ -314,7 +362,12 @@ int uwp_d3d12_draw(UwpD3D12Batch *batch, UwpD3D12Target desc, const UwpD3D12Draw
     // The SPIRV-Cross vertex info supplies the original NVN start indices.
     uint32_t const indices[2] = {draw->first, draw->base_instance};
     commands.SetGraphicsRoot32BitConstants(0, 2, indices, 0);
-    commands.DrawInstanced(draw->count, draw->instances, 0, 0);
+    if (draw->indices) {
+        commands.IASetIndexBuffer(&indicesView);
+        commands.DrawIndexedInstanced(draw->count, draw->instances, 0, 0, 0);
+    } else {
+        commands.DrawInstanced(draw->count, draw->instances, 0, 0);
+    }
     return 1;
 }
 
