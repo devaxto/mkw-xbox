@@ -93,7 +93,7 @@ def compile_mesh_spirv(path: Path, work: Path, key: str, stage: str, glslc: str 
 
 
 def constant_bindings(reflection: dict) -> bytes:
-    """Map DXIL uniform buffers and raw word views to their NVN banks."""
+    """Map DXIL buffer and combined texture registers to the NVN inputs."""
     pairs = []
     has_words = False
     for resource in reflection.get("cbufs", []):
@@ -104,9 +104,23 @@ def constant_bindings(reflection: dict) -> bytes:
             bank |= 0x8000  # Read-only ByteAddressBuffer in the t register file.
             has_words = True
         pairs.append((register, bank))
-    if len({r for r, _ in pairs}) != len(pairs) or len({b for _, b in pairs}) != len(pairs):
-        raise ValueError("duplicate constant bank view or register")
+    if len({b for _, b in pairs}) != len(pairs):
+        raise ValueError("duplicate constant bank view")
     header = b"CBV2" if has_words else b"CBV1"
+    for resource in reflection.get("textures", []):
+        offset = (resource.get("handle", 0) & 0x3fff) * 4
+        if (
+            resource.get("type") == 3 and resource.get("array", 1) == 1
+            and not resource.get("separate") and resource.get("cbuf_slot") in (-1, 2)
+            and 0x20 <= offset < 0x120 and offset % 8 == 0
+        ):
+            register = resource["binding"]
+            if not 1 <= register <= 65535:
+                raise ValueError(f"invalid sampled texture register {register}")
+            pairs.append((register, 0x4000 | ((offset - 0x20) // 8)))
+            header = b"CBV3"
+    if len({r for r, _ in pairs}) != len(pairs):
+        raise ValueError("duplicate shader register in binding map")
     return header + b"".join(struct.pack("<HH", register, bank) for register, bank in sorted(pairs))
 
 

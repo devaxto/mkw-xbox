@@ -17,7 +17,7 @@ Xbox Device Portal accepts the signed APPX directly. Use `-Cert` to include a ce
 
 After running `tools/shaders/translate.py`, run `python tools/xbox/compile_shaders.py --spirv build/spirv`. The report
 records the result for each program key. Keep the `.cbv` files with their vertex and pixel `.dxil` files so the runtime
-can bind the NVN constant banks and their raw word views to the compiled registers. A `.cs.dxil` entry for a mesh or task program comes from the prepared compute
+can bind NVN constant banks, their raw word views and supported 2D textures to the compiled registers. A `.cs.dxil` entry for a mesh or task program comes from the prepared compute
 fallback. Keep the `.cs.glsl` inputs and provide `glslc` on PATH for the Xbox compiler to replace Vulkan buffer
 addresses with D3D12 descriptors. These use register space 2 with buffers 0–3 for task records, vertices, indices and
 the workgroup map, and constant buffer 4 for `has_task`. Vertex shaders marked `point_size_ignored` require a topology

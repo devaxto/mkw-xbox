@@ -163,6 +163,8 @@ extern const GfxBackend gfx_null_backend, gfx_vulkan_backend;
 void gfx_cpu_replay(const op_hdr *op);
 uint64_t gfx_d3d12_submit(const uint64_t *handles, int count);
 void gfx_d3d12_present(const tex_t *texture, const int crop[4], uint64_t at_ns);
+void gfx_d3d12_texture_register(int id, const tex_t *texture, const view_t *view);
+void gfx_d3d12_sampler_register(int id, const samp_par *sampler);
 void uwp_on_guest_present(uint64_t frame);
 #endif
 // The front end fills every held submission now (nvn_qorder.c), as they stand: the back end's replay reached one still

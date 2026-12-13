@@ -17,7 +17,15 @@ typedef struct {
 
 typedef struct { int32_t x, y, width, height; } UwpD3D12Rect;
 
-enum { UWP_D3D12_VERTEX_SLOTS = 16, UWP_D3D12_GRAPHICS_STAGES = 2, UWP_D3D12_CONSTANT_BANKS = 32 };
+enum {
+    UWP_D3D12_VERTEX_SLOTS = 16, UWP_D3D12_GRAPHICS_STAGES = 2,
+    UWP_D3D12_CONSTANT_BANKS = 32, UWP_D3D12_TEXTURE_SLOTS = 32,
+};
+typedef enum { UWP_TEX_CLAMP, UWP_TEX_WRAP, UWP_TEX_MIRROR, UWP_TEX_BORDER, UWP_TEX_MIRROR_ONCE } UwpD3D12Address;
+typedef struct {
+    uint8_t address[3], linear_min, linear_mag, linear_mip, anisotropy;
+    float lod_min, lod_max, lod_bias, border[4];
+} UwpD3D12Sampler;
 
 typedef enum {
     UWP_VERTEX_NONE,
@@ -67,6 +75,7 @@ typedef struct {
     UwpD3D12Blend blend;
     uint8_t color_write_mask, triangle_strip, cull, front_ccw;
     UwpD3D12ConstantBank constants[UWP_D3D12_GRAPHICS_STAGES][UWP_D3D12_CONSTANT_BANKS];
+    uint64_t textures[UWP_D3D12_GRAPHICS_STAGES][UWP_D3D12_TEXTURE_SLOTS];
 } UwpD3D12Draw;
 
 UwpD3D12Batch *uwp_d3d12_begin(void);
@@ -79,6 +88,8 @@ int uwp_d3d12_upload(UwpD3D12Batch *batch, UwpD3D12Target target, UwpD3D12Rect a
 int uwp_d3d12_copy(UwpD3D12Batch *batch, UwpD3D12Target source, UwpD3D12Target target);
 int uwp_d3d12_draw(UwpD3D12Batch *batch, UwpD3D12Target target, const UwpD3D12Draw *draw);
 int uwp_d3d12_publish(UwpD3D12Target target, UwpD3D12Rect crop);
+void uwp_d3d12_register_texture(uint32_t id, UwpD3D12Target texture);
+void uwp_d3d12_register_sampler(uint32_t id, const UwpD3D12Sampler *sampler);
 void uwp_d3d12_release_texture(uint64_t serial);
 void uwp_d3d12_release_program(uint64_t serial);
 uint64_t uwp_d3d12_fence_done(void);

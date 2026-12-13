@@ -100,6 +100,10 @@ try {
         Invoke-Tool $dxc @('-D', 'TEST_WORDS=1', '-T', 'vs_6_0', '-E', 'vertex_main', '-Fo', "$staging/$wordVs.dxil", $depthShader)
         $wordHeader = [Text.Encoding]::ASCII.GetBytes('CBV2')
         [IO.File]::WriteAllBytes("$staging/$wordVs.cbv", [byte[]]($wordHeader + @(8, 0, 3, 128)))
+        $texturePs = '2' * 64
+        Invoke-Tool $dxc @('-D', 'TEST_TEXTURE=1', '-T', 'ps_6_0', '-E', 'pixel_main', '-Fo', "$staging/$texturePs.dxil", $depthShader)
+        $textureHeader = [Text.Encoding]::ASCII.GetBytes('CBV3')
+        [IO.File]::WriteAllBytes("$staging/$texturePs.cbv", [byte[]]($textureHeader + @(7, 0, 5, 64)))
         Invoke-Tool 'cl.exe' @(
             '/nologo', '/std:c++20', '/EHsc', '/W4', '/WX', '/O2', '/MT', "/I$cppwinrt",
             "/Fo$staging/d3d12_replay_test.obj", "/Fe$staging/d3d12_replay_test.exe",
@@ -115,6 +119,7 @@ try {
         Invoke-Tool "$staging/d3d12_replay_test.exe" @($staging, 'upload')
         Invoke-Tool "$staging/d3d12_replay_test.exe" @($staging, 'cull')
         Invoke-Tool "$staging/d3d12_replay_test.exe" @($staging, 'words')
+        Invoke-Tool "$staging/d3d12_replay_test.exe" @($staging, 'texture')
         $guestLayout = & python -c "import sys; sys.path.insert(0, sys.argv[1]); from layout import DEFAULT, placement_defines; print(placement_defines(DEFAULT))" "$repo/recomp"
         if ($LASTEXITCODE -ne 0) { throw 'Failed to generate the guest layout header.' }
         $guestLayout | Set-Content -LiteralPath "$staging/guest_layout.h" -Encoding ascii

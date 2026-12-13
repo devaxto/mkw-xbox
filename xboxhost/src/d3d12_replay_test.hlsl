@@ -27,8 +27,15 @@ Interpolants vertex_main(float4 position : TEXCOORD0, float4 color : TEXCOORD1) 
     return output;
 }
 
+#ifdef TEST_TEXTURE
+Texture2D<float4> image : register(t7);
+SamplerState sample_state : register(s7);
+#endif
+
 float4 pixel_main(Interpolants input) : SV_Target {
-#ifdef TEST_CONSTANTS
+#if defined(TEST_TEXTURE)
+    return image.Sample(sample_state, float2(0.5f, 0.5f));
+#elif defined(TEST_CONSTANTS)
     return input.color * parameters;
 #else
     return input.color;

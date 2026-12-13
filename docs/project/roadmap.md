@@ -9,7 +9,7 @@ what already shipped is in the [CHANGELOG](../../CHANGELOG.md).
 ## 1. Xbox Dev Mode
 
 - Windows CI builds and signs the standalone UWP host. Verify startup, suspend and resume, and multiple physical controllers on Series S.
-- Experimental D3D12 replay handles RGBA8 and cleared depth targets, CPU-visible geometry and shader constant banks. Gameplay still needs textures, storage buffers, GPU-only geometry, compute and GPU-generated indirect draws.
+- Experimental D3D12 replay handles RGBA8 and cleared depth targets, CPU-visible geometry and shader constant banks. Gameplay still needs material textures, storage buffers, GPU-only geometry, compute and GPU-generated indirect draws.
 
 ## 2. Nothing hangs the GPU
 

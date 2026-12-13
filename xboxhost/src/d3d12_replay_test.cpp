@@ -19,7 +19,8 @@ int wmain(int argc, wchar_t** argv) try {
     const bool blend = argc == 3 && std::wcscmp(argv[2], L"blend") == 0;
     const bool upload = argc == 3 && std::wcscmp(argv[2], L"upload") == 0;
     const bool cull = argc == 3 && std::wcscmp(argv[2], L"cull") == 0;
-    const bool depth = constants || blend || cull || (argc == 3 && std::wcscmp(argv[2], L"depth") == 0);
+    const bool texture = argc == 3 && std::wcscmp(argv[2], L"texture") == 0;
+    const bool depth = constants || blend || cull || texture || (argc == 3 && std::wcscmp(argv[2], L"depth") == 0);
     const bool indexed = argc == 3 && !depth && !upload;
     const bool degenerate = indexed && std::wcscmp(argv[2], L"degenerate") == 0;
     com_ptr<IDXGIFactory4> factory;
@@ -35,7 +36,7 @@ int wmain(int argc, wchar_t** argv) try {
     check_hresult(attach_d3d12_replay(*device, *queue, argv[1]));
 
     constexpr UINT extent = 64;
-    UwpD3D12Target const source{1, extent, extent, 0}, target{2, extent, extent, 0};
+    UwpD3D12Target const source{1, extent, extent, 0}, target{2, extent, extent, 0}, image_target{4, extent, extent, 0};
     constexpr UwpD3D12Rect full{0, 0, extent, extent}, crop{16, 16, 32, 32};
     UwpD3D12Draw packet{};
     packet.program = 1;
@@ -104,10 +105,21 @@ int wmain(int argc, wchar_t** argv) try {
         packet.cull = UWP_CULL_FRONT;
         packet.triangle_strip = 1;
     }
+    if (texture) {
+        UwpD3D12Sampler sampler{};
+        sampler.anisotropy = 1;
+        uwp_d3d12_register_texture(12, image_target);
+        uwp_d3d12_register_sampler(2, &sampler);
+        std::memset(packet.pixel_key, '2', 64);
+        packet.textures[1][5] = 12 | (2u << 20);
+        for (auto& vertex : near_vertices) vertex.color[0] = 0;
+    }
+    float const image_color[] = {1, 0, 0, 1};
     float const clear[] = {0, 1, 0, 1};
     auto* batch = uwp_d3d12_begin();
     const int cleared = uwp_d3d12_clear(batch, source, clear, full)
-        && (!depth || uwp_d3d12_clear_depth(batch, packet.depth, full, 1, 1, 0, 0));
+        && (!depth || uwp_d3d12_clear_depth(batch, packet.depth, full, 1, 1, 0, 0))
+        && (!texture || uwp_d3d12_clear(batch, image_target, image_color, full));
     int drawn = 0;
     if (cleared && upload) {
         constexpr uint32_t width = static_cast<uint32_t>(crop.width);
@@ -145,6 +157,7 @@ int wmain(int argc, wchar_t** argv) try {
     // Drop the original target and pipeline before waiting for this submission.
     uwp_d3d12_release_texture(source.serial);
     if (depth) uwp_d3d12_release_texture(packet.depth.serial);
+    if (texture) uwp_d3d12_release_texture(image_target.serial);
     uwp_d3d12_release_program(packet.program);
     if (!uwp_d3d12_publish(target, crop) || uwp_d3d12_fence_queued() <= draw_fence) return 3;
     if (!uwp_d3d12_fence_wait(uwp_d3d12_fence_queued(), 5000000000ull)) return 4;
@@ -218,7 +231,7 @@ int wmain(int argc, wchar_t** argv) try {
         std::printf("GPU readback failed (clear=%d draw=%d).\n", static_cast<int>(clear_ok), static_cast<int>(draw_ok));
         return 7;
     }
-    const char* mode = cull ? "culled triangle strip" : blend ? "blended and channel-masked"
+    const char* mode = texture ? "sampled render texture" : cull ? "culled triangle strip" : blend ? "blended and channel-masked"
         : words ? "dynamically indexed constant-bank" : constants ? "stage-specific constants and depth-tested"
         : depth ? "vertex input and depth-tested" : degenerate ? "degenerate indexed" : indexed ? "indexed" : "direct";
     if (upload)

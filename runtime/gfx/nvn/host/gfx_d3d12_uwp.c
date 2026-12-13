@@ -16,6 +16,7 @@ typedef struct {
     UwpD3D12ConstantBank user_banks[UWP_D3D12_GRAPHICS_STAGES][USER_BANK_COUNT];
     uint8_t driver_banks[UWP_D3D12_GRAPHICS_STAGES][DRIVER_BANK_BYTES];
     uint8_t push_constants[NVN_C24_BYTES];
+    uint64_t textures[UWP_D3D12_GRAPHICS_STAGES][UWP_D3D12_TEXTURE_SLOTS];
     const prog_t *program;
     UwpD3D12Rect scissor;
     float viewport[6];
@@ -57,6 +58,42 @@ static UwpD3D12Target target_of(const tex_t *t, const view_t *view) {
     int format = target_format(t, view);
     if (format != NVN_FORMAT_RGBA8 && format != NVN_FORMAT_RGBA8_SRGB) return (UwpD3D12Target){0};
     return (UwpD3D12Target){t->serial, t->d.width, t->d.height, format == NVN_FORMAT_RGBA8_SRGB};
+}
+
+void gfx_d3d12_texture_register(int id, const tex_t *texture, const view_t *view) {
+    if (id < 0) return;
+    UwpD3D12Target target = target_of(texture, view);
+    if (target.serial && ((texture->d.levels > 1 && (!view || !view->set_levels || view->nlevels != 1))
+        || (view && view->set_swizzle) || texture->d.swizzle_r != 2 || texture->d.swizzle_g != 3
+        || texture->d.swizzle_b != 4 || texture->d.swizzle_a != 5)) target = (UwpD3D12Target){0};
+    uwp_d3d12_register_texture((uint32_t)id, target);
+}
+
+void gfx_d3d12_sampler_register(int id, const samp_par *s) {
+    static const uint8_t address[] = {
+        [NVN_WRAP_MODE_CLAMP] = UWP_TEX_CLAMP,
+        [NVN_WRAP_MODE_REPEAT] = UWP_TEX_WRAP,
+        [NVN_WRAP_MODE_MIRROR_CLAMP] = UWP_TEX_MIRROR_ONCE,
+        [NVN_WRAP_MODE_MIRROR_CLAMP_TO_EDGE] = UWP_TEX_MIRROR_ONCE,
+        [NVN_WRAP_MODE_MIRROR_CLAMP_TO_BORDER] = UINT8_MAX,
+        [NVN_WRAP_MODE_CLAMP_TO_BORDER] = UWP_TEX_BORDER,
+        [NVN_WRAP_MODE_MIRRORED_REPEAT] = UWP_TEX_MIRROR,
+        [NVN_WRAP_MODE_CLAMP_TO_EDGE] = UWP_TEX_CLAMP,
+    };
+    if (id < 0) return;
+    if (!s || s->minf > NVN_MIN_FILTER_LINEAR_MIPMAP_LINEAR || s->magf > NVN_MAG_FILTER_LINEAR
+        || s->ws >= sizeof address || s->wt >= sizeof address || s->wr >= sizeof address || s->cmp_mode) {
+        uwp_d3d12_register_sampler((uint32_t)id, NULL);
+        return;
+    }
+    UwpD3D12Sampler sampler = {
+        .address = {address[s->ws], address[s->wt], address[s->wr]},
+        .linear_min = s->minf & 1, .linear_mag = s->magf, .linear_mip = s->minf >= NVN_MIN_FILTER_NEAREST_MIPMAP_LINEAR,
+        .anisotropy = s->aniso >= 2 && s->aniso <= 16 ? (uint8_t)s->aniso : 1,
+        .lod_min = s->lod_min, .lod_max = s->lod_max, .lod_bias = s->lod_bias,
+    };
+    memcpy(sampler.border, s->border, sizeof sampler.border);
+    uwp_d3d12_register_sampler((uint32_t)id, &sampler);
 }
 
 static UwpD3D12Depth depth_target_of(const tex_t *t, const view_t *view) {
@@ -280,6 +317,7 @@ static int direct_draw(UwpD3D12Batch *batch, ReplayState *state, int primitive, 
     memcpy(packet.vertex_key, keys->vertex, sizeof packet.vertex_key);
     memcpy(packet.pixel_key, keys->pixel, sizeof packet.pixel_key);
     graphics_constants(state, keys, &packet);
+    memcpy(packet.textures, state->textures, sizeof packet.textures);
     return uwp_d3d12_draw(batch, target, &packet);
 }
 
@@ -434,6 +472,15 @@ static int record(UwpD3D12Batch *batch, ReplayState *state, const op_hdr *h) {
             memcpy(entry, &bind->addr, sizeof bind->addr);
             memcpy(entry + sizeof bind->addr, &size, sizeof size);
         }
+        return 1;
+    }
+    case OP_BIND_TEX: {
+        const p_bind_handles *bind = payload;
+        if ((unsigned)bind->stage >= UWP_D3D12_GRAPHICS_STAGES || bind->first >= UWP_D3D12_TEXTURE_SLOTS) return 1;
+        if (bind->first < 0 || bind->n < 0 || bind->n > (int)(sizeof bind->h / sizeof bind->h[0])) return 0;
+        int n = UWP_D3D12_TEXTURE_SLOTS - bind->first;
+        if (n > bind->n) n = bind->n;
+        memcpy(&state->textures[bind->stage][bind->first], bind->h, (size_t)n * sizeof bind->h[0]);
         return 1;
     }
     case OP_PUSH_CONST: {

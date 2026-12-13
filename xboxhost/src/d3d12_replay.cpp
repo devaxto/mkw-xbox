@@ -59,16 +59,20 @@ struct PipelineKey {
     bool operator==(PipelineKey const&) const = default;
 };
 
-struct ConstantBinding {
-    uint16_t shader_register, bank;
-    bool words;
+enum class InputKind : uint16_t { Constant = 0, Texture = 0x4000, Words = 0x8000 };
+
+struct ShaderInput {
+    uint16_t shader_register, slot;
+    InputKind kind;
 };
+
+constexpr size_t max_stage_inputs = 2 * UWP_D3D12_CONSTANT_BANKS + UWP_D3D12_TEXTURE_SLOTS;
 
 struct PipelineVariant {
     PipelineKey key;
     com_ptr<ID3D12PipelineState> pipeline;
     com_ptr<ID3D12RootSignature> root;
-    std::array<std::vector<ConstantBinding>, UWP_D3D12_GRAPHICS_STAGES> constants;
+    std::array<std::vector<ShaderInput>, UWP_D3D12_GRAPHICS_STAGES> inputs;
     HRESULT error = HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
 };
 
@@ -76,6 +80,11 @@ constexpr UINT descriptor_page_size = 1024;
 struct DescriptorPage {
     com_ptr<ID3D12DescriptorHeap> heap;
     UINT used = 0;
+};
+
+struct DescriptorPages {
+    std::vector<DescriptorPage> pages;
+    size_t current = 0;
 };
 
 struct Flight {
@@ -87,8 +96,7 @@ struct Flight {
     std::vector<com_ptr<ID3D12Resource>> images;
     std::vector<com_ptr<ID3D12PipelineState>> pipelines;
     std::vector<com_ptr<ID3D12RootSignature>> roots;
-    std::vector<DescriptorPage> descriptor_pages;
-    size_t descriptor_page = 0;
+    DescriptorPages views, samplers;
     com_ptr<ID3D12Resource> upload;
     uint64_t upload_size = 0, upload_cursor = 0;
 };
@@ -101,11 +109,13 @@ struct Replay {
     std::array<Flight, 3> flights;
     std::unordered_map<uint64_t, std::shared_ptr<Target>> targets;
     std::unordered_map<uint64_t, std::shared_ptr<DepthTarget>> depths;
+    std::unordered_map<uint32_t, UwpD3D12Target> textures;
+    std::unordered_map<uint32_t, D3D12_SAMPLER_DESC> samplers;
     std::unordered_map<uint64_t, std::vector<PipelineVariant>> programs;
     std::wstring shader_dir;
     D3D12GuestFrame frame{};
     size_t next_flight = 0;
-    UINT view_increment = 0;
+    UINT view_increment = 0, sampler_increment = 0;
     bool lost = false;
 };
 
@@ -258,51 +268,70 @@ std::vector<uint8_t> read_shader(std::wstring const& dir, char const (&key)[65],
     return bytes;
 }
 
-bool read_constant_bindings(Replay const& gpu, char const (&key)[65], std::vector<ConstantBinding>& bindings) {
-    auto bytes = read_shader(gpu.shader_dir, key, L".cbv", 4 + 8 * UWP_D3D12_CONSTANT_BANKS);
-    // Older shader packs can still create pipelines that have no constant-buffer inputs.
+bool read_shader_inputs(Replay const& gpu, char const (&key)[65], std::vector<ShaderInput>& inputs) {
+    auto bytes = read_shader(gpu.shader_dir, key, L".cbv", 4 + 4 * max_stage_inputs);
+    // Older shader packs can still create pipelines that have no descriptor inputs.
     if (bytes.empty()) return true;
     if (bytes.size() < 4 || (bytes.size() - 4) % 4) return false;
-    const bool word_views = !std::memcmp(bytes.data(), "CBV2", 4);
+    const bool texture_views = !std::memcmp(bytes.data(), "CBV3", 4);
+    const bool word_views = texture_views || !std::memcmp(bytes.data(), "CBV2", 4);
     if (!word_views && std::memcmp(bytes.data(), "CBV1", 4)) return false;
     uint16_t previous = 0;
     uint32_t seen_banks[2]{};
     for (size_t i = 4; i < bytes.size(); i += 4) {
         uint16_t reg = static_cast<uint16_t>(bytes[i] | (bytes[i + 1] << 8));
         uint16_t encoded = static_cast<uint16_t>(bytes[i + 2] | (bytes[i + 3] << 8));
-        const bool words = word_views && (encoded & 0x8000);
-        const auto bank = static_cast<uint16_t>(words ? encoded & 0x7fff : encoded);
-        if (reg <= previous || bank >= UWP_D3D12_CONSTANT_BANKS || (seen_banks[words] & (1u << bank))) return false;
-        bindings.push_back({reg, bank, words});
+        const auto kind = static_cast<InputKind>(encoded & 0xc000);
+        const auto slot = static_cast<uint16_t>(encoded & 0x3fff);
+        if (reg <= previous) return false;
+        if (kind == InputKind::Texture) {
+            if (!texture_views || slot >= UWP_D3D12_TEXTURE_SLOTS) return false;
+        } else {
+            const bool words = kind == InputKind::Words;
+            if ((words ? !word_views : kind != InputKind::Constant)
+                || slot >= UWP_D3D12_CONSTANT_BANKS || (seen_banks[words] & (1u << slot))) return false;
+            seen_banks[words] |= 1u << slot;
+        }
+        inputs.push_back({reg, slot, kind});
         previous = reg;
-        seen_banks[words] |= 1u << bank;
     }
     return true;
 }
 
 HRESULT create_replay_root(ID3D12Device& device, PipelineVariant const* variant,
                            com_ptr<ID3D12RootSignature>& root) {
-    std::array<D3D12_ROOT_PARAMETER, 1 + UWP_D3D12_GRAPHICS_STAGES> params{};
+    std::array<D3D12_ROOT_PARAMETER, 1 + 2 * UWP_D3D12_GRAPHICS_STAGES> params{};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     params[0].Constants = {0, 1, 2};
     params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
     UINT count = 1;
-    D3D12_DESCRIPTOR_RANGE ranges[UWP_D3D12_GRAPHICS_STAGES][2 * UWP_D3D12_CONSTANT_BANKS]{};
+    D3D12_DESCRIPTOR_RANGE ranges[UWP_D3D12_GRAPHICS_STAGES][max_stage_inputs]{};
+    D3D12_DESCRIPTOR_RANGE samplers[UWP_D3D12_GRAPHICS_STAGES][max_stage_inputs]{};
     constexpr D3D12_SHADER_VISIBILITY visibility[] = {D3D12_SHADER_VISIBILITY_VERTEX, D3D12_SHADER_VISIBILITY_PIXEL};
     if (variant) {
-        for (size_t stage = 0; stage < variant->constants.size(); ++stage) {
-            auto const& bindings = variant->constants[stage];
-            if (bindings.empty()) continue;
-            UINT range_count = 0;
-            for (auto const& binding : bindings) {
-                const auto type = binding.words ? D3D12_DESCRIPTOR_RANGE_TYPE_SRV : D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
-                ranges[stage][range_count] = {type, 1, binding.shader_register, 0, range_count};
+        for (size_t stage = 0; stage < variant->inputs.size(); ++stage) {
+            auto const& inputs = variant->inputs[stage];
+            if (inputs.empty()) continue;
+            UINT range_count = 0, sampler_count = 0;
+            for (auto const& input : inputs) {
+                const auto type = input.kind == InputKind::Constant ? D3D12_DESCRIPTOR_RANGE_TYPE_CBV : D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+                ranges[stage][range_count] = {type, 1, input.shader_register, 0, range_count};
                 ++range_count;
+                if (input.kind == InputKind::Texture) {
+                    samplers[stage][sampler_count] = {D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 1, input.shader_register, 0, sampler_count};
+                    ++sampler_count;
+                }
             }
             auto& param = params[count++];
             param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
             param.DescriptorTable = {range_count, ranges[stage]};
             param.ShaderVisibility = visibility[stage];
+            if (sampler_count) {
+                auto& sampler = params[count++];
+                sampler.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+                sampler.DescriptorTable = {sampler_count, samplers[stage]};
+                sampler.ShaderVisibility = visibility[stage];
+            }
         }
     }
     const D3D12_ROOT_SIGNATURE_DESC signature{count, params.data(), 0, nullptr,
@@ -364,10 +393,10 @@ PipelineVariant const* draw_pipeline(Replay& gpu, UwpD3D12Draw const& draw, Pipe
     auto vs = read_shader(gpu.shader_dir, draw.vertex_key);
     auto ps = read_shader(gpu.shader_dir, draw.pixel_key);
     if (!vs.empty() && !ps.empty()) {
-        if (!read_constant_bindings(gpu, draw.vertex_key, entry.constants[0])
-            || !read_constant_bindings(gpu, draw.pixel_key, entry.constants[1])) {
+        if (!read_shader_inputs(gpu, draw.vertex_key, entry.inputs[0])
+            || !read_shader_inputs(gpu, draw.pixel_key, entry.inputs[1])) {
             entry.error = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
-        } else if (entry.constants[0].empty() && entry.constants[1].empty()) {
+        } else if (entry.inputs[0].empty() && entry.inputs[1].empty()) {
             entry.root = gpu.root;
             entry.error = S_OK;
         } else {
@@ -458,49 +487,108 @@ D3D12_GPU_VIRTUAL_ADDRESS upload_bytes(Replay& gpu, Flight& flight, const void* 
     return upload_rows(gpu, flight, src, bytes, bytes, std::max(bytes, padded_size), 1, alignment);
 }
 
-struct ConstantTables {
-    ID3D12DescriptorHeap* heap = nullptr;
-    D3D12_GPU_DESCRIPTOR_HANDLE table[UWP_D3D12_GRAPHICS_STAGES]{};
+struct DrawTables {
+    ID3D12DescriptorHeap* heaps[2]{};
+    D3D12_GPU_DESCRIPTOR_HANDLE table[2 * UWP_D3D12_GRAPHICS_STAGES]{};
+    UINT table_count = 0;
+    std::vector<std::shared_ptr<Target>> sampled;
 };
 
-DescriptorPage* descriptor_space(Replay& gpu, Flight& flight, UINT count) {
-    if (flight.descriptor_page < flight.descriptor_pages.size()
-        && flight.descriptor_pages[flight.descriptor_page].used + count > descriptor_page_size) {
-        ++flight.descriptor_page;
-    }
-    if (flight.descriptor_page == flight.descriptor_pages.size()) {
-        D3D12_DESCRIPTOR_HEAP_DESC desc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, descriptor_page_size,
-                                      D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+struct Descriptors {
+    ID3D12DescriptorHeap* heap = nullptr;
+    D3D12_CPU_DESCRIPTOR_HANDLE cpu{};
+    D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
+    UINT increment = 0;
+
+    void next() { cpu.ptr += increment; gpu.ptr += increment; }
+};
+
+Descriptors descriptor_space(Replay& gpu, DescriptorPages& arena, UINT count, D3D12_DESCRIPTOR_HEAP_TYPE type, UINT increment) {
+    if (arena.current < arena.pages.size() && arena.pages[arena.current].used + count > descriptor_page_size) ++arena.current;
+    if (arena.current == arena.pages.size()) {
+        D3D12_DESCRIPTOR_HEAP_DESC desc{type, descriptor_page_size, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
         DescriptorPage page;
         last_error = gpu.device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(page.heap.put()));
-        if (FAILED(last_error)) return nullptr;
-        flight.descriptor_pages.push_back(std::move(page));
+        if (FAILED(last_error)) return {};
+        arena.pages.push_back(std::move(page));
     }
-    return &flight.descriptor_pages[flight.descriptor_page];
+    auto& page = arena.pages[arena.current];
+    Descriptors result{page.heap.get(), page.heap->GetCPUDescriptorHandleForHeapStart(),
+                       page.heap->GetGPUDescriptorHandleForHeapStart(), increment};
+    result.cpu.ptr += SIZE_T{page.used} * increment;
+    result.gpu.ptr += UINT64{page.used} * increment;
+    page.used += count;
+    return result;
 }
 
-bool upload_constants(Replay& gpu, Flight& flight, PipelineVariant const& pipeline,
-                      UwpD3D12Draw const& draw, ConstantTables& tables) {
-    UINT count = 0;
-    for (auto const& bindings : pipeline.constants) count += static_cast<UINT>(bindings.size());
-    if (!count) return true;
-    auto* page = descriptor_space(gpu, flight, count);
-    if (!page) return false;
-    tables.heap = page->heap.get();
-    auto cpu = tables.heap->GetCPUDescriptorHandleForHeapStart();
-    auto gpu_start = tables.heap->GetGPUDescriptorHandleForHeapStart();
-    const UINT increment = gpu.view_increment;
-    cpu.ptr += SIZE_T{page->used} * increment;
-    gpu_start.ptr += UINT64{page->used} * increment;
-    for (size_t stage = 0; stage < pipeline.constants.size(); ++stage) {
-        auto const& bindings = pipeline.constants[stage];
-        if (bindings.empty()) continue;
-        tables.table[stage] = gpu_start;
+struct TextureSample {
+    std::shared_ptr<Target> target;
+    D3D12_SAMPLER_DESC const* sampler;
+};
+
+std::optional<TextureSample> texture_sample(Replay& gpu, uint64_t handle, uint64_t color,
+                                            std::vector<std::shared_ptr<Target>> const& written) {
+    if (handle > UINT32_MAX) return {};
+    auto texture = gpu.textures.find(static_cast<uint32_t>(handle) & 0xfffff);
+    auto sampler = gpu.samplers.find(static_cast<uint32_t>(handle >> 20));
+    if (texture == gpu.textures.end() || sampler == gpu.samplers.end() || texture->second.serial == color) return {};
+    auto target = find_target(gpu, texture->second, false);
+    if (!target || (!target->written && std::find(written.begin(), written.end(), target) == written.end())) return {};
+    return TextureSample{std::move(target), &sampler->second};
+}
+
+bool upload_draw_inputs(Replay& gpu, Flight& flight, PipelineVariant const& pipeline, uint64_t color,
+                        std::vector<std::shared_ptr<Target>> const& written, UwpD3D12Draw const& draw, DrawTables& tables) {
+    UINT view_count = 0;
+    std::vector<TextureSample> samples;
+    for (size_t stage = 0; stage < pipeline.inputs.size(); ++stage) {
+        auto const& inputs = pipeline.inputs[stage];
+        view_count += static_cast<UINT>(inputs.size());
+        for (auto const& input : inputs) {
+            if (input.kind != InputKind::Texture) continue;
+            auto sample = texture_sample(gpu, draw.textures[stage][input.slot], color, written);
+            if (!sample) return false;
+            samples.push_back(std::move(*sample));
+        }
+    }
+    if (!view_count) return true;
+    auto views = descriptor_space(gpu, flight.views, view_count, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, gpu.view_increment);
+    if (!views.heap) return false;
+    tables.heaps[0] = views.heap;
+    Descriptors samplers;
+    if (!samples.empty()) {
+        samplers = descriptor_space(gpu, flight.samplers, static_cast<UINT>(samples.size()),
+                                    D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, gpu.sampler_increment);
+        if (!samplers.heap) return false;
+        tables.heaps[1] = samplers.heap;
+    }
+    size_t texture_index = 0;
+    for (size_t stage = 0; stage < pipeline.inputs.size(); ++stage) {
+        auto const& inputs = pipeline.inputs[stage];
+        if (inputs.empty()) continue;
+        tables.table[tables.table_count++] = views.gpu;
+        if (std::any_of(inputs.begin(), inputs.end(), [](auto const& input) { return input.kind == InputKind::Texture; }))
+            tables.table[tables.table_count++] = samplers.gpu;
         struct UploadedBank { ID3D12Resource* resource; D3D12_GPU_VIRTUAL_ADDRESS address; };
         UploadedBank copies[UWP_D3D12_CONSTANT_BANKS]{};
-        for (auto const& binding : bindings) {
-            auto bank = draw.constants[stage][binding.bank];
-            auto& copy = copies[binding.bank];
+        for (auto const& input : inputs) {
+            if (input.kind == InputKind::Texture) {
+                auto& sample = samples[texture_index++];
+                D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+                view.Format = color_format(sample.target->desc.srgb != 0);
+                view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                view.Texture2D.MipLevels = 1;
+                gpu.device->CreateShaderResourceView(sample.target->image.get(), &view, views.cpu);
+                gpu.device->CreateSampler(sample.sampler, samplers.cpu);
+                if (std::find(tables.sampled.begin(), tables.sampled.end(), sample.target) == tables.sampled.end())
+                    tables.sampled.push_back(std::move(sample.target));
+                views.next();
+                samplers.next();
+                continue;
+            }
+            auto bank = draw.constants[stage][input.slot];
+            auto& copy = copies[input.slot];
             constexpr uint32_t alignment = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
             constexpr uint32_t max_size = D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16;
             if (bank.size && (!bank.data || bank.size > max_size)) {
@@ -513,7 +601,7 @@ bool upload_constants(Replay& gpu, Flight& flight, PipelineVariant const& pipeli
                 if (!copy.address) return false;
                 copy.resource = flight.upload.get();
             }
-            if (binding.words) {
+            if (input.kind == InputKind::Words) {
                 const uint32_t words = bank.size / 4u;
                 D3D12_SHADER_RESOURCE_VIEW_DESC view{};
                 view.Format = DXGI_FORMAT_R32_TYPELESS;
@@ -523,16 +611,14 @@ bool upload_constants(Replay& gpu, Flight& flight, PipelineVariant const& pipeli
                 view.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
                 ID3D12Resource* resource = words ? copy.resource : nullptr;
                 if (resource) view.Buffer.FirstElement = (copy.address - resource->GetGPUVirtualAddress()) / sizeof(uint32_t);
-                gpu.device->CreateShaderResourceView(resource, &view, cpu);
+                gpu.device->CreateShaderResourceView(resource, &view, views.cpu);
             } else {
                 const D3D12_CONSTANT_BUFFER_VIEW_DESC view{copy.address, size};
-                gpu.device->CreateConstantBufferView(bank.size ? &view : nullptr, cpu);
+                gpu.device->CreateConstantBufferView(bank.size ? &view : nullptr, views.cpu);
             }
-            cpu.ptr += increment;
-            gpu_start.ptr += increment;
+            views.next();
         }
     }
-    page->used += count;
     return true;
 }
 
@@ -621,6 +707,7 @@ HRESULT attach_d3d12_replay(ID3D12Device& device, ID3D12CommandQueue& queue, wch
     HRESULT hr = device.CreateFence(last_queued, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(gpu->fence.put()));
     if (FAILED(hr)) return hr;
     gpu->view_increment = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    gpu->sampler_increment = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
     hr = create_replay_root(device, nullptr, gpu->root);
     if (FAILED(hr)) return hr;
     for (auto& flight : gpu->flights) {
@@ -653,8 +740,10 @@ UwpD3D12Batch *uwp_d3d12_begin() {
     flight.images.clear();
     flight.pipelines.clear();
     flight.roots.clear();
-    flight.descriptor_page = 0;
-    for (auto& page : flight.descriptor_pages) page.used = 0;
+    for (auto* arena : {&flight.views, &flight.samplers}) {
+        arena->current = 0;
+        for (auto& page : arena->pages) page.used = 0;
+    }
     flight.upload_cursor = 0;
     if (FAILED(flight.allocator->Reset()) || FAILED(flight.commands->Reset(flight.allocator.get(), nullptr)))
         return nullptr;
@@ -795,17 +884,22 @@ int uwp_d3d12_draw(UwpD3D12Batch *batch, UwpD3D12Target desc, const UwpD3D12Draw
     if (!upload_vertex_streams(gpu, *batch->flight, effective, key, views, rebased)) return 0;
     auto pipeline = draw_pipeline(gpu, effective, key);
     if (!pipeline) return 0;
-    ConstantTables constants;
-    if (!upload_constants(gpu, *batch->flight, *pipeline, effective, constants)) return 0;
+    DrawTables inputs;
+    if (!upload_draw_inputs(gpu, *batch->flight, *pipeline, desc.serial, batch->written, effective, inputs)) return 0;
     auto target = find_target(gpu, desc, true);
     if (!target) return 0;
     D3D12_INDEX_BUFFER_VIEW indicesView{};
     if (effective.indices && !upload_indices(gpu, *batch->flight, effective, indicesView)) return 0;
     batch->flight->targets.push_back(target);
     batch->flight->pipelines.push_back(pipeline->pipeline);
-    if (constants.heap) batch->flight->roots.push_back(pipeline->root);
+    if (inputs.table_count) batch->flight->roots.push_back(pipeline->root);
     batch->written.push_back(target);
     auto& commands = *batch->flight->commands;
+    constexpr auto sampled_state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    for (auto const& sample : inputs.sampled) {
+        batch->flight->targets.push_back(sample);
+        transition(commands, *sample->image, D3D12_RESOURCE_STATE_RENDER_TARGET, sampled_state);
+    }
     auto rtv = target->rtv->GetCPUDescriptorHandleForHeapStart();
     D3D12_CPU_DESCRIPTOR_HANDLE dsv{};
     if (depth) {
@@ -815,12 +909,10 @@ int uwp_d3d12_draw(UwpD3D12Batch *batch, UwpD3D12Target desc, const UwpD3D12Draw
     commands.OMSetRenderTargets(1, &rtv, FALSE, depth ? &dsv : nullptr);
     commands.SetGraphicsRootSignature(pipeline->root.get());
     commands.SetPipelineState(pipeline->pipeline.get());
-    if (constants.heap) {
-        ID3D12DescriptorHeap* heaps[] = {constants.heap};
-        commands.SetDescriptorHeaps(1, heaps);
-        UINT parameter = 1;
-        for (auto table : constants.table)
-            if (table.ptr) commands.SetGraphicsRootDescriptorTable(parameter++, table);
+    if (inputs.table_count) {
+        commands.SetDescriptorHeaps(inputs.heaps[1] ? 2 : 1, inputs.heaps);
+        for (UINT table = 0; table < inputs.table_count; ++table)
+            commands.SetGraphicsRootDescriptorTable(table + 1, inputs.table[table]);
     }
     commands.RSSetViewports(1, &viewport);
     commands.RSSetScissorRects(1, &scissor);
@@ -837,6 +929,8 @@ int uwp_d3d12_draw(UwpD3D12Batch *batch, UwpD3D12Target desc, const UwpD3D12Draw
     } else {
         commands.DrawInstanced(effective.count, effective.instances, 0, 0);
     }
+    for (auto const& sample : inputs.sampled)
+        transition(commands, *sample->image, sampled_state, D3D12_RESOURCE_STATE_RENDER_TARGET);
     return 1;
 }
 
@@ -878,6 +972,43 @@ D3D12GuestFrame latest_d3d12_frame() {
 }
 
 HRESULT d3d12_replay_error() { return last_error; }
+
+void uwp_d3d12_register_texture(uint32_t id, UwpD3D12Target texture) {
+    std::lock_guard lock{replay_lock};
+    if (!replay || id >= (1u << 20)) return;
+    if (valid_target(texture)) replay->textures[id] = texture;
+    else replay->textures.erase(id);
+}
+
+void uwp_d3d12_register_sampler(uint32_t id, const UwpD3D12Sampler* sampler) {
+    std::lock_guard lock{replay_lock};
+    if (!replay || id >= (1u << 12)) return;
+    constexpr D3D12_TEXTURE_ADDRESS_MODE modes[] = {D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_MIRROR, D3D12_TEXTURE_ADDRESS_MODE_BORDER,
+        D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE};
+    if (!sampler || std::any_of(sampler->address, sampler->address + 3, [](auto mode) { return mode > UWP_TEX_MIRROR_ONCE; })
+        || !std::isfinite(sampler->lod_min) || !std::isfinite(sampler->lod_max) || !std::isfinite(sampler->lod_bias)
+        || sampler->lod_max < sampler->lod_min
+        || !std::all_of(sampler->border, sampler->border + 4, [](float value) { return std::isfinite(value); })) {
+        replay->samplers.erase(id);
+        return;
+    }
+    D3D12_SAMPLER_DESC desc{};
+    const auto filter = [](uint8_t linear) { return linear ? D3D12_FILTER_TYPE_LINEAR : D3D12_FILTER_TYPE_POINT; };
+    desc.Filter = sampler->anisotropy > 1 ? D3D12_FILTER_ANISOTROPIC
+        : D3D12_ENCODE_BASIC_FILTER(filter(sampler->linear_min), filter(sampler->linear_mag),
+                                   filter(sampler->linear_mip), D3D12_FILTER_REDUCTION_TYPE_STANDARD);
+    desc.AddressU = modes[sampler->address[0]];
+    desc.AddressV = modes[sampler->address[1]];
+    desc.AddressW = modes[sampler->address[2]];
+    desc.MipLODBias = std::clamp(sampler->lod_bias, -16.0f, 15.99f);
+    desc.MaxAnisotropy = std::clamp<UINT>(sampler->anisotropy, 1, 16);
+    desc.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+    std::copy(sampler->border, sampler->border + 4, desc.BorderColor);
+    desc.MinLOD = sampler->lod_min;
+    desc.MaxLOD = sampler->lod_max;
+    replay->samplers[id] = desc;
+}
 
 void uwp_d3d12_release_texture(uint64_t serial) {
     std::lock_guard lock{replay_lock};
