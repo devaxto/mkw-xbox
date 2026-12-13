@@ -15,8 +15,9 @@ int wmain(int argc, wchar_t** argv) try {
     if (argc != 2 && argc != 3) return 1;
     const bool constants = argc == 3 && std::wcscmp(argv[2], L"constants") == 0;
     const bool blend = argc == 3 && std::wcscmp(argv[2], L"blend") == 0;
+    const bool upload = argc == 3 && std::wcscmp(argv[2], L"upload") == 0;
     const bool depth = constants || blend || (argc == 3 && std::wcscmp(argv[2], L"depth") == 0);
-    const bool indexed = argc == 3 && !depth;
+    const bool indexed = argc == 3 && !depth && !upload;
     const bool degenerate = indexed && std::wcscmp(argv[2], L"degenerate") == 0;
     com_ptr<IDXGIFactory4> factory;
     check_hresult(CreateDXGIFactory2(0, IID_PPV_ARGS(factory.put())));
@@ -32,7 +33,7 @@ int wmain(int argc, wchar_t** argv) try {
 
     constexpr UINT extent = 64;
     UwpD3D12Target const source{1, extent, extent, 0}, target{2, extent, extent, 0};
-    UwpD3D12Rect const full{0, 0, extent, extent}, crop{16, 16, 32, 32};
+    constexpr UwpD3D12Rect full{0, 0, extent, extent}, crop{16, 16, 32, 32};
     UwpD3D12Draw packet{};
     packet.program = 1;
     std::memset(packet.vertex_key, 'a', 64);
@@ -94,7 +95,22 @@ int wmain(int argc, wchar_t** argv) try {
     auto* batch = uwp_d3d12_begin();
     const int cleared = uwp_d3d12_clear(batch, source, clear, full)
         && (!depth || uwp_d3d12_clear_depth(batch, packet.depth, full, 1, 1, 0, 0));
-    int drawn = cleared && uwp_d3d12_draw(batch, source, &packet);
+    int drawn = 0;
+    if (cleared && upload) {
+        constexpr uint32_t width = static_cast<uint32_t>(crop.width);
+        constexpr uint32_t height = static_cast<uint32_t>(crop.height);
+        constexpr uint32_t pitch = width * 4 + 16;
+        uint8_t rows[height][pitch]{};
+        for (auto& row : rows) {
+            for (uint32_t x = 0; x < width; ++x) {
+                row[x * 4] = 255;
+                row[x * 4 + 3] = 255;
+            }
+        }
+        drawn = uwp_d3d12_upload(batch, source, crop, rows, sizeof rows, pitch);
+    } else if (cleared) {
+        drawn = uwp_d3d12_draw(batch, source, &packet);
+    }
     if (depth && drawn) {
         packet.streams[0].data = far_vertices;
         packet.first = 0;
@@ -169,7 +185,7 @@ int wmain(int argc, wchar_t** argv) try {
     const bool clear_ok = pixels[0] == 0 && pixels[1] == 255 && pixels[2] == 0 && pixels[3] == 255;
     bool draw_ok = center[0] > 64 && center[2] > 64 && center[3] == 255;
     if (degenerate) draw_ok = std::memcmp(center, pixels, 4) == 0;
-    if (depth) draw_ok = center[0] == 255 && center[1] == 0 && center[2] == 0 && center[3] == 255;
+    if (depth || upload) draw_ok = center[0] == 255 && center[1] == 0 && center[2] == 0 && center[3] == 255;
     if (blend) draw_ok = (center[0] == 127 || center[0] == 128) && center[1] == 255 && center[2] == 0
         && (center[3] == 127 || center[3] == 128);
     const D3D12_RANGE no_write{0, 0};
@@ -181,7 +197,10 @@ int wmain(int argc, wchar_t** argv) try {
     }
     const char* mode = blend ? "blended and channel-masked" : constants ? "stage-specific constants and depth-tested"
         : depth ? "vertex input and depth-tested" : degenerate ? "degenerate indexed" : indexed ? "indexed" : "direct";
-    std::printf("D3D12 WARP: %s DXIL draw, GPU copy, crop and target lifetime verified.\n", mode);
+    if (upload)
+        std::printf("D3D12 WARP: pitched texture upload, GPU copy, crop and target lifetime verified.\n");
+    else
+        std::printf("D3D12 WARP: %s DXIL draw, GPU copy, crop and target lifetime verified.\n", mode);
     return 0;
 } catch (winrt::hresult_error const& error) {
     std::printf("D3D12 replay failed with HRESULT 0x%08x.\n", static_cast<unsigned>(error.code().value));

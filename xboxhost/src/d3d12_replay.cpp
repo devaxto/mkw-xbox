@@ -399,10 +399,10 @@ PipelineVariant const* draw_pipeline(Replay& gpu, UwpD3D12Draw const& draw, Pipe
     return variants.back().pipeline ? &variants.back() : nullptr;
 }
 
-D3D12_GPU_VIRTUAL_ADDRESS upload_bytes(Replay& gpu, Flight& flight, const void* src, uint64_t bytes,
-                                       uint64_t alignment = 4, uint64_t padded_size = 0) {
-    if (!bytes || bytes > UINT32_MAX || !src) return 0;
-    const uint64_t allocation = std::max(bytes, padded_size);
+D3D12_GPU_VIRTUAL_ADDRESS upload_rows(Replay& gpu, Flight& flight, const void* src, uint64_t width,
+                                      uint64_t src_pitch, uint64_t dst_pitch, uint32_t rows, uint64_t alignment) {
+    const uint64_t allocation = dst_pitch * rows;
+    if (!width || !allocation || allocation > UINT32_MAX || !src) return 0;
     uint64_t offset = (flight.upload_cursor + alignment - 1) & ~(alignment - 1);
     if (offset > flight.upload_size || allocation > flight.upload_size - offset) {
         D3D12_HEAP_PROPERTIES heap{};
@@ -431,12 +431,21 @@ D3D12_GPU_VIRTUAL_ADDRESS upload_bytes(Replay& gpu, Flight& flight, const void* 
     last_error = flight.upload->Map(0, &no_read, &data);
     if (FAILED(last_error)) return 0;
     auto* out = static_cast<uint8_t*>(data) + offset;
-    std::memcpy(out, src, static_cast<size_t>(bytes));
-    if (allocation > bytes) std::memset(out + bytes, 0, static_cast<size_t>(allocation - bytes));
+    auto const* in = static_cast<uint8_t const*>(src);
+    for (uint32_t row = 0; row < rows; ++row) {
+        auto* line = out + row * dst_pitch;
+        std::memcpy(line, in + row * src_pitch, static_cast<size_t>(width));
+        if (dst_pitch > width) std::memset(line + width, 0, static_cast<size_t>(dst_pitch - width));
+    }
     const D3D12_RANGE written{static_cast<SIZE_T>(offset), static_cast<SIZE_T>(offset + allocation)};
     flight.upload->Unmap(0, &written);
     flight.upload_cursor = offset + allocation;
     return flight.upload->GetGPUVirtualAddress() + offset;
+}
+
+D3D12_GPU_VIRTUAL_ADDRESS upload_bytes(Replay& gpu, Flight& flight, const void* src, uint64_t bytes,
+                                       uint64_t alignment = 4, uint64_t padded_size = 0) {
+    return upload_rows(gpu, flight, src, bytes, bytes, std::max(bytes, padded_size), 1, alignment);
 }
 
 struct ConstantTables {
@@ -680,6 +689,39 @@ int uwp_d3d12_clear_depth(UwpD3D12Batch *batch, UwpD3D12Depth desc, UwpD3D12Rect
                                                | (clear_stencil ? D3D12_CLEAR_FLAG_STENCIL : 0));
     batch->flight->commands->ClearDepthStencilView(target->dsv->GetCPUDescriptorHandleForHeapStart(),
                                                    flags, clear_depth ? depth : 0, stencil, 1, &area);
+    return 1;
+}
+
+int uwp_d3d12_upload(UwpD3D12Batch *batch, UwpD3D12Target desc, UwpD3D12Rect area,
+                     const void *data, uint64_t size, uint64_t row_pitch) {
+    if (!batch || !data || !valid_target(desc) || area.x < 0 || area.y < 0 || area.width <= 0 || area.height <= 0
+        || int64_t{area.x} + area.width > desc.width || int64_t{area.y} + area.height > desc.height) return 0;
+    const auto width = static_cast<uint32_t>(area.width), height = static_cast<uint32_t>(area.height);
+    const uint32_t row_bytes = width * 4;
+    if (size < row_bytes || row_pitch < row_bytes || (row_pitch % 4)
+        || (size - row_bytes) / row_pitch < height - 1) return 0;
+    const uint32_t alignment = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
+    const uint32_t pitch = (row_bytes + alignment - 1) & ~(alignment - 1);
+    auto& gpu = *batch->gpu;
+    auto& flight = *batch->flight;
+    auto target = find_target(gpu, desc, true);
+    if (!target) return 0;
+    const auto address = upload_rows(gpu, flight, data, row_bytes, row_pitch, pitch, height,
+                                     D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
+    if (!address) return 0;
+    D3D12_TEXTURE_COPY_LOCATION src{}, dst{};
+    src.pResource = flight.upload.get();
+    src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    src.PlacedFootprint = {address - src.pResource->GetGPUVirtualAddress(),
+                          {DXGI_FORMAT_R8G8B8A8_UNORM, width, height, 1, pitch}};
+    dst.pResource = target->image.get();
+    dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    auto& commands = *flight.commands;
+    transition(commands, *target->image, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST);
+    commands.CopyTextureRegion(&dst, static_cast<UINT>(area.x), static_cast<UINT>(area.y), 0, &src, nullptr);
+    transition(commands, *target->image, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    flight.targets.push_back(target);
+    batch->written.push_back(target);
     return 1;
 }
 

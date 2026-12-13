@@ -73,6 +73,8 @@ uint64_t uwp_d3d12_end(UwpD3D12Batch *batch);
 int uwp_d3d12_clear(UwpD3D12Batch *batch, UwpD3D12Target target, const float rgba[4], UwpD3D12Rect rect);
 int uwp_d3d12_clear_depth(UwpD3D12Batch *batch, UwpD3D12Depth target, UwpD3D12Rect rect,
                           int clear_depth, float depth, int clear_stencil, uint8_t stencil);
+int uwp_d3d12_upload(UwpD3D12Batch *batch, UwpD3D12Target target, UwpD3D12Rect area,
+                    const void *data, uint64_t size, uint64_t row_pitch);
 int uwp_d3d12_copy(UwpD3D12Batch *batch, UwpD3D12Target source, UwpD3D12Target target);
 int uwp_d3d12_draw(UwpD3D12Batch *batch, UwpD3D12Target target, const UwpD3D12Draw *draw);
 int uwp_d3d12_publish(UwpD3D12Target target, UwpD3D12Rect crop);

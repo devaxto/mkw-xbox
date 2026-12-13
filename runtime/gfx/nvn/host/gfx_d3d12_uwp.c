@@ -20,6 +20,7 @@ typedef struct {
     UwpD3D12Rect scissor;
     float viewport[6];
     float depth_near, depth_far;
+    int64_t copy_stride;
     uint32_t unsupported_state, depth_compare, depth_write;
     UwpD3D12Blend blend;
     uint8_t color_write_mask;
@@ -320,6 +321,24 @@ static int indirect_draw(UwpD3D12Batch *batch, ReplayState *state, const p_draw_
     return indexed_draw(batch, state, &indexed);
 }
 
+static int copy_buffer_texture(UwpD3D12Batch *batch, const ReplayState *state, const p_copy_b2t *copy) {
+    UwpD3D12Target dst = target_of(copy->tex, copy->has_view ? &copy->view : NULL);
+    const NVNcopyRegion *r = &copy->r;
+    if (!dst.serial || !copy->src || nvn_gpu_only(copy->src) || copy->flags || r->zoffset || r->depth != 1
+        || r->xoffset < 0 || r->yoffset < 0 || r->width <= 0 || r->height <= 0
+        || (int64_t)r->xoffset + r->width > dst.width || (int64_t)r->yoffset + r->height > dst.height) return 0;
+    uint64_t row = (uint64_t)r->width * 4;
+    uint64_t pitch = state->copy_stride > 0 ? (uint64_t)state->copy_stride : row;
+    uint64_t last = (uint64_t)r->height - 1;
+    if (pitch < row || pitch % 4 || last > (UINT64_MAX - row) / pitch) return 0;
+    uint64_t size = last * pitch + row;
+    if (copy->src > UINT64_MAX - size) return 0;
+    const pool_t *pool = nvn_pool_find(copy->src, size);
+    if (!pool || (pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS)) return 0;
+    UwpD3D12Rect area = {r->xoffset, r->yoffset, r->width, r->height};
+    return uwp_d3d12_upload(batch, dst, area, (const void *)(uintptr_t)copy->src, size, pitch);
+}
+
 static int record(UwpD3D12Batch *batch, ReplayState *state, const op_hdr *h) {
     const void *payload = nvn_op_payload(h);
     switch (h->op) {
@@ -448,6 +467,11 @@ static int record(UwpD3D12Batch *batch, ReplayState *state, const op_hdr *h) {
         return t.serial && !clear->is_uint && (clear->mask & 15) == 15 && !r->zoffset && r->depth == 1
             && uwp_d3d12_clear(batch, t, clear->c.f, (UwpD3D12Rect){r->xoffset, r->yoffset, r->width, r->height});
     }
+    case OP_COPY_STRIDE:
+        state->copy_stride = ((const p_copy_stride *)payload)->stride;
+        return 1;
+    case OP_COPY_B2T:
+        return copy_buffer_texture(batch, state, payload);
     case OP_COPY_T2T: {
         const p_copy_t2t *copy = payload;
         UwpD3D12Target src = target_of(copy->src, copy->has_sv ? &copy->sv : NULL);
@@ -464,7 +488,7 @@ static int record(UwpD3D12Batch *batch, ReplayState *state, const op_hdr *h) {
     case OP_DRAW_IDX_IND:
         return indirect_draw(batch, state, payload);
     case OP_DRAW_MESH: case OP_DISPATCH: case OP_DISPATCH_IND:
-    case OP_COPY_B2T: case OP_COPY_T2B:
+    case OP_COPY_T2B:
         return 0;
     default:
         return 1;
