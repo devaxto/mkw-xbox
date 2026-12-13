@@ -69,6 +69,9 @@ From 0.4.18 the standalone host can check Xbox controllers before any game files
 
 ## Next
 
-1. **D3D12 `GfxBackend`** — real replay/present into the host swapchain (SM86→DXIL). Until then the TV only shows the host pulse, not Mario Kart frames.
+1. **D3D12 `GfxBackend`** — replay the recorded NVN commands, bind their resources and present to the Xbox swapchain.
+   [The DXIL preparation step](../../tools/xbox/README.md) compiles prepared shaders for Shader Model 6.4 and assigns
+   explicit buffer bindings to the mesh and task compute fallbacks. Coverage of the full shader set still needs to
+   be checked against a local build from the owner's copy.
 2. Ship `seq_nodes-180.tsv` + `MKW_QUICK_RACE` for phase-timed menus.
 3. Real Opus (`ov_media` + libopus) if silence stubs block title movies.
