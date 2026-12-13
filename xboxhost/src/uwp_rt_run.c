@@ -1,4 +1,4 @@
-// Entry the UWP host calls after CoreWindow Activate: force MKW_GPU=null and
+// Entry the UWP host calls after CoreWindow Activate: select the graphic backend and
 // run the same boot path as desktop main(), without linking wWinMain twice.
 #include <stdio.h>
 #include <string.h>
@@ -19,7 +19,7 @@ const RtConfig *rt_config(void) { return &cfg; }
 
 const char *uwp_rt_last_report(void) { return g_report; }
 
-int uwp_rt_run(char const *exefs, char const *romfs, char const *profile) {
+int uwp_rt_run(char const *exefs, char const *romfs, char const *profile, char const *gpu) {
     g_report[0] = 0;
     if (!exefs || !*exefs) {
         snprintf(g_report, sizeof g_report, "uwp_rt=fail reason=no_exefs\n");
@@ -38,7 +38,7 @@ int uwp_rt_run(char const *exefs, char const *romfs, char const *profile) {
             }
         }
     }
-    plat_setenv("MKW_GPU", "null");
+    plat_setenv("MKW_GPU", gpu);
     plat_setenv("MKW_BOOT_SCREEN", "0");
     plat_setenv("MKW_NO_LAUNCHER", "1");
     plat_setenv("MKW_SKIP_MOVIES", "1");
@@ -55,8 +55,7 @@ int uwp_rt_run(char const *exefs, char const *romfs, char const *profile) {
         .exefs = exefs,
         .romfs = (romfs && *romfs) ? romfs : rt_default_romfs,
         .profile = (profile && *profile) ? profile : rt_default_profile,
-        .gpu = "null",
-        // boot=0: keep going past nvnBootstrapLoader on the null GPU (menu bring-up).
+        .gpu = gpu,
         .boot = 0,
         .seconds = 0,
     };
@@ -64,8 +63,8 @@ int uwp_rt_run(char const *exefs, char const *romfs, char const *profile) {
     player_active_dir(cfg.profile, player_profile, sizeof player_profile);
     cfg.profile = player_profile;
 
-    snprintf(g_report, sizeof g_report, "uwp_rt=start exefs=%s romfs=%s gpu=null\n", cfg.exefs, cfg.romfs);
-    rt_log("uwp_rt: calling rt_boot (MKW_GPU=null)");
+    snprintf(g_report, sizeof g_report, "uwp_rt=start exefs=%s romfs=%s gpu=%s\n", cfg.exefs, cfg.romfs, cfg.gpu);
+    rt_log("uwp_rt: calling rt_boot (MKW_GPU=%s)", cfg.gpu);
     rt_boot();
     snprintf(g_report, sizeof g_report, "uwp_rt=fail reason=rt_boot_returned\n");
     return 0;

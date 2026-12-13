@@ -159,6 +159,12 @@ typedef struct {
     void (*cpu_synced)(uint64_t fence);
 } GfxBackend;
 extern const GfxBackend gfx_null_backend, gfx_vulkan_backend;
+#ifdef MKW_UWP_NATIVE
+void gfx_cpu_replay(const op_hdr *op);
+uint64_t gfx_d3d12_submit(const uint64_t *handles, int count);
+void gfx_d3d12_present(const tex_t *texture, const int crop[4], uint64_t at_ns);
+void uwp_on_guest_present(uint64_t frame);
+#endif
 // The front end fills every held submission now (nvn_qorder.c), as they stand: the back end's replay reached one still
 // empty and waited MKW_QUEUE_HOLD_MS, a present or a drain is queued behind them. Not under a back-end lock: it fills
 // through held_fill. Returns the waits it let go.

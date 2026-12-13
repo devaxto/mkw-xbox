@@ -67,11 +67,16 @@ From 0.4.18 the standalone host can check Xbox controllers before any game files
 
 `0.4.17`: soft 4K deswizzle/clear disabled — it OOM'd the 5 GiB Game budget (`commit heap … out of memory`) after ~1200 frames (black screen then crash). Host pulses colour again while `MKW_GPU=null`. Real pixels need a D3D12 `GfxBackend`.
 
+## Experimental D3D12 replay
+
+The runtime build selects `MKW_GPU=d3d12` when `D:\DevelopmentFiles\mkw\dxil\dxil-report.json` is present. Use the
+[DXIL preparation step](../../tools/xbox/README.md) to create that directory from your prepared shaders. The replay
+handles RGBA8 render targets, clears, full copies and direct triangle draws with shaders that require no bound resources.
+It copies the NVN present into a GPU texture shared with the host's swapchain queue. Windows CI verifies this path through WARP.
+
 ## Next
 
-1. **D3D12 `GfxBackend`** — replay the recorded NVN commands, bind their resources and present to the Xbox swapchain.
-   [The DXIL preparation step](../../tools/xbox/README.md) compiles prepared shaders for Shader Model 6.4 and assigns
-   explicit buffer bindings to the mesh and task compute fallbacks. Coverage of the full shader set still needs to
-   be checked against a local build from the owner's copy.
+1. Extend D3D12 replay to depth, vertex and index buffers, textures, shader constants, compute and indirect draws.
+   Verify the full shader set and real frames on Series S.
 2. Ship `seq_nodes-180.tsv` + `MKW_QUICK_RACE` for phase-timed menus.
 3. Real Opus (`ov_media` + libopus) if silence stubs block title movies.

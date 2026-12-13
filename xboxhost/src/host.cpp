@@ -23,6 +23,9 @@
 #include "../../runtime/input/input.h"
 #include "../../runtime/input/uwp_input.h"
 #include "d3d12_pipeline.h"
+#if defined(MKW_UWP_RUNTIME)
+#include "d3d12_replay.h"
+#endif
 
 using namespace winrt;
 using namespace Windows::ApplicationModel::Core;
@@ -42,8 +45,9 @@ extern "C" int uwp_dump_smoke(char const *local_dir, char *out, size_t cap);
 extern "C" int uwp_boot_exefs(char const *local_dir, char *out, size_t cap);
 extern "C" void uwp_boot_exefs_release(void);
 #if defined(MKW_UWP_RUNTIME)
-extern "C" int uwp_rt_run(char const *exefs, char const *romfs, char const *profile);
+extern "C" int uwp_rt_run(char const *exefs, char const *romfs, char const *profile, char const *gpu);
 extern "C" char const *uwp_rt_last_report(void);
+constexpr wchar_t ShaderDirectory[] = L"D:\\DevelopmentFiles\\mkw\\dxil";
 static std::atomic<int> g_rt_alive{0};
 static std::atomic<uint64_t> g_guest_presents{0};
 static std::thread g_rt_thread;
@@ -73,7 +77,10 @@ void write_report(std::string const& text, DWORD disposition) {
     }
 }
 
-void write_boot() {
+void write_boot(bool d3d12) {
+#if !defined(MKW_UWP_RUNTIME)
+    (void)d3d12;
+#endif
     char smoke[512]{};
     char guest[768]{};
     char sync[256]{};
@@ -108,12 +115,13 @@ void write_boot() {
 #if defined(MKW_UWP_RUNTIME)
         char const *exefs = "D:\\DevelopmentFiles\\mkw\\exefs";
         char const *romfs = "D:\\DevelopmentFiles\\mkw\\mkw.nup";
+        char const *gpu = d3d12 ? "d3d12" : "null";
         std::string profile = localDir + "\\profile";
-        write_report("phase=runtime\nmkw_gpu=null\nrt_thread=starting\n", OPEN_ALWAYS);
+        write_report(std::string("phase=runtime\nmkw_gpu=") + gpu + "\nrt_thread=starting\n", OPEN_ALWAYS);
         g_rt_alive = 1;
-        g_rt_thread = std::thread([exefs, romfs, profile]() {
+        g_rt_thread = std::thread([exefs, romfs, profile, gpu]() {
             write_report("rt_thread=running\n", OPEN_ALWAYS);
-            uwp_rt_run(exefs, romfs, profile.c_str());
+            uwp_rt_run(exefs, romfs, profile.c_str(), gpu);
             if (char const *rt = uwp_rt_last_report()) write_report(rt, OPEN_ALWAYS);
             write_report("rt_thread=exited\n", OPEN_ALWAYS);
             g_rt_alive = 0;
@@ -127,6 +135,7 @@ struct Frame {
     com_ptr<ID3D12Resource> buffer;
     com_ptr<ID3D12CommandAllocator> allocator;
     com_ptr<ID3D12GraphicsCommandList> commands;
+    com_ptr<ID3D12Resource> guestTexture;
     UINT64 submitted = 0;
 };
 
@@ -138,11 +147,67 @@ struct Renderer {
     com_ptr<ID3D12DescriptorHeap> heap;
     com_ptr<ID3D12RootSignature> root;
     com_ptr<ID3D12PipelineState> pipeline;
+#if defined(MKW_UWP_RUNTIME)
+    com_ptr<ID3D12DescriptorHeap> guestViews;
+    com_ptr<ID3D12RootSignature> blitRoot;
+    com_ptr<ID3D12PipelineState> blitPipeline;
+    UINT guestViewSize = 0;
+#endif
     com_ptr<ID3D12Fence> fence;
     handle ready{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
     UINT descriptorSize = 0;
     UINT64 fenceValue = 0;
     Frame frames[BufferCount]{};
+    bool d3d12Replay = false;
+
+    ~Renderer() {
+#if defined(MKW_UWP_RUNTIME)
+        if (d3d12Replay) detach_d3d12_replay();
+#endif
+    }
+
+#if defined(MKW_UWP_RUNTIME)
+    void open_guest_replay() {
+        std::wstring reportPath = std::wstring(ShaderDirectory) + L"\\dxil-report.json";
+        HANDLE file = CreateFile2(reportPath.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ, OPEN_EXISTING, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return;
+        CloseHandle(file);
+        stage = "Create D3D12 guest replay";
+        check_hresult(create_blit_pipeline(*device, Format, blitRoot, blitPipeline));
+        const D3D12_DESCRIPTOR_HEAP_DESC views{
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, BufferCount, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0
+        };
+        check_hresult(device->CreateDescriptorHeap(&views, IID_PPV_ARGS(guestViews.put())));
+        guestViewSize = device->GetDescriptorHandleIncrementSize(views.Type);
+        check_hresult(attach_d3d12_replay(*device, *queue, ShaderDirectory));
+        d3d12Replay = true;
+    }
+
+    void record_guest_frame(Frame& frame, UINT index, ID3D12GraphicsCommandList& commands) {
+        if (!d3d12Replay) return;
+        auto source = latest_d3d12_frame();
+        if (!source.texture) return;
+        frame.guestTexture = std::move(source.texture);
+        auto cpu = guestViews->GetCPUDescriptorHandleForHeapStart();
+        auto gpu = guestViews->GetGPUDescriptorHandleForHeapStart();
+        cpu.ptr += static_cast<SIZE_T>(index) * guestViewSize;
+        gpu.ptr += static_cast<UINT64>(index) * guestViewSize;
+        D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+        view.Format = source.format;
+        view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        view.Texture2D.MipLevels = 1;
+        device->CreateShaderResourceView(frame.guestTexture.get(), &view, cpu);
+        ID3D12DescriptorHeap* heaps[] = {guestViews.get()};
+        commands.SetDescriptorHeaps(1, heaps);
+        commands.SetPipelineState(blitPipeline.get());
+        commands.SetGraphicsRootSignature(blitRoot.get());
+        commands.SetGraphicsRootDescriptorTable(0, gpu);
+        commands.SetGraphicsRoot32BitConstants(1, 4, source.uv, 0);
+        commands.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        commands.DrawInstanced(3, 1, 0, 0);
+    }
+#endif
 
     D3D12_CPU_DESCRIPTOR_HANDLE target(UINT index) const {
         auto handle = heap->GetCPUDescriptorHandleForHeapStart();
@@ -198,6 +263,9 @@ struct Renderer {
         }
         stage = "CreateFence";
         check_hresult(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.put())));
+#if defined(MKW_UWP_RUNTIME)
+        open_guest_replay();
+#endif
     }
 
     void wait_for_gpu(UINT64 submitted) {
@@ -215,6 +283,7 @@ struct Renderer {
         auto& frame = frames[index];
         stage = "Wait for back buffer";
         wait_for_gpu(frame.submitted);
+        frame.guestTexture = nullptr;
         stage = "Reset / record frame";
         auto* commands = frame.commands.get();
         check_hresult(frame.allocator->Reset());
@@ -225,36 +294,26 @@ struct Renderer {
         barrier.Transition = {frame.buffer.get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
             D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET};
         commands->ResourceBarrier(1, &barrier);
-        float clear[4] = {0.02f, padA ? 0.62f : 0.35f, 0.12f, 1.0f};
-        // Soft 4K deswizzle OOM'd the 5 GiB Game budget; pulse colour while MKW_GPU=null.
 #if defined(MKW_UWP_RUNTIME)
-        uint64_t const guest_n = g_guest_presents.load(std::memory_order_relaxed);
-        if (guest_n != 0) {
-            unsigned band = static_cast<unsigned>((guest_n / 60u) % 6u);
-            float const hues[6][3] = {
-                {0.85f, 0.12f, 0.18f}, {0.90f, 0.45f, 0.08f}, {0.15f, 0.55f, 0.20f},
-                {0.08f, 0.35f, 0.85f}, {0.35f, 0.15f, 0.75f}, {0.70f, 0.15f, 0.55f},
-            };
-            clear[0] = hues[band][0];
-            clear[1] = hues[band][1];
-            clear[2] = hues[band][2];
-        }
+        (void)padA;
+        float const clear[4] = {0, 0, 0, 1};
+#else
+        float const clear[4] = {0.02f, padA ? 0.62f : 0.35f, 0.12f, 1.0f};
 #endif
         auto const rtv = target(index);
         commands->ClearRenderTargetView(rtv, clear, 0, nullptr);
         commands->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+        D3D12_VIEWPORT const viewport{0.0f, 0.0f, static_cast<float>(Width), static_cast<float>(Height), 0.0f, 1.0f};
+        D3D12_RECT const scissors{0, 0, Width, Height};
+        commands->RSSetViewports(1, &viewport);
+        commands->RSSetScissorRects(1, &scissors);
 #if defined(MKW_UWP_RUNTIME)
-        if (guest_n == 0)
+        record_guest_frame(frame, index, *commands);
+#else
+        commands->SetGraphicsRootSignature(root.get());
+        commands->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        commands->DrawInstanced(3, 1, 0, 0);
 #endif
-        {
-            D3D12_VIEWPORT const viewport{0.0f, 0.0f, static_cast<float>(Width), static_cast<float>(Height), 0.0f, 1.0f};
-            D3D12_RECT const scissors{0, 0, Width, Height};
-            commands->RSSetViewports(1, &viewport);
-            commands->RSSetScissorRects(1, &scissors);
-            commands->SetGraphicsRootSignature(root.get());
-            commands->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            commands->DrawInstanced(3, 1, 0, 0);
-        }
 
         barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
         barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
@@ -469,7 +528,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
                     presented = true;
                     write_report("first_present=ok\n", OPEN_ALWAYS);
                     // Report D3D12 startup before touching optional game files.
-                    write_boot();
+                    write_boot(renderer->d3d12Replay);
                     continue;
                 }
                 if (steadyFrame && sampleCount < frameTimes.size()) {

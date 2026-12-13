@@ -9,7 +9,7 @@ what already shipped is in the [CHANGELOG](../../CHANGELOG.md).
 ## 1. Xbox Dev Mode
 
 - Windows CI builds and signs the standalone UWP host. Verify startup, suspend and resume, and multiple physical controllers on Series S.
-- The Xbox runtime uses the null renderer. Game frames require a D3D12 backend and shader output in DXIL.
+- Experimental D3D12 replay handles RGBA8 surfaces, clears, copies and direct unbound draws. Gameplay still needs resource bindings, depth, compute and indirect draws.
 
 ## 2. Nothing hangs the GPU
 

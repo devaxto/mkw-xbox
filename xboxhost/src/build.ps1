@@ -1,8 +1,8 @@
 # Build and sign the UWP MKW bring-up host (platform smoke + D3D12 present).
 # Run from a Visual Studio x64 Developer PowerShell. Needs clang-cl for platform.h.
 #   .\build.ps1                # smokes + triangle (0.3.x path)
-#   .\build.ps1 -WithRuntime   # also link game+runtime objects (MKW_GPU=null boot)
-param([switch] $WithRuntime)
+#   .\build.ps1 -WithRuntime   # link the runtime and D3D12 replay
+param([switch] $WithRuntime, [switch] $VerifyReplay)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if ($env:VSCMD_ARG_TGT_ARCH -ne 'x64' -or -not $env:WindowsSdkVerBinPath) {
@@ -52,6 +52,9 @@ try {
     $shader = "$PSScriptRoot/triangle.hlsl"
     Invoke-Tool $dxc @('-T', 'vs_6_0', '-E', 'vertex_main', '-O3', '-WX', '-Fh', "$staging/triangle_vs.h", '-Vn', 'TriangleVS', $shader)
     Invoke-Tool $dxc @('-T', 'ps_6_0', '-E', 'pixel_main', '-O3', '-WX', '-Fh', "$staging/triangle_ps.h", '-Vn', 'TrianglePS', $shader)
+    $blit = "$PSScriptRoot/blit.hlsl"
+    Invoke-Tool $dxc @('-T', 'vs_6_0', '-E', 'vertex_main', '-O3', '-WX', '-Fh', "$staging/blit_vs.h", '-Vn', 'BlitVS', $blit)
+    Invoke-Tool $dxc @('-T', 'ps_6_0', '-E', 'pixel_main', '-O3', '-WX', '-Fh', "$staging/blit_ps.h", '-Vn', 'BlitPS', $blit)
     $uwpFlags = @(
         '/nologo', '/c', '/std:c17', '/W3', '/O2', '/MT',
         '/DUNICODE', '/D_UNICODE', '/DWINAPI_FAMILY=WINAPI_FAMILY_APP', '/DMKW_UWP_NATIVE=1',
@@ -62,8 +65,10 @@ try {
 
     $linkObjs = @("$staging/uwp_plat_smoke.obj", "$staging/nup_boot.obj")
     $hostDefines = @('/DUNICODE', '/D_UNICODE', '/DWINAPI_FAMILY=WINAPI_FAMILY_APP', '/DMKW_UWP_NATIVE=1')
-    if ($WithRuntime) {
-        $hostDefines += '/DMKW_UWP_RUNTIME=1'
+    if ($WithRuntime -or $VerifyReplay) {
+        Invoke-Tool 'cl.exe' (@('/nologo', '/std:c++20', '/EHsc', '/W4', '/WX', '/O2', '/MT', '/c') + $hostDefines + @(
+            "/I$cppwinrt", "/I$staging", "/Fo$staging/d3d12_replay.obj", "$PSScriptRoot/d3d12_replay.cpp"
+        ))
         # Every folder that holds a runtime header (same set as tools/xbox/build_runtime.py).
         $rtInc = @(
             Get-ChildItem -Path "$repo/runtime" -Recurse -Filter *.h |
@@ -71,8 +76,33 @@ try {
                 Sort-Object -Unique |
                 ForEach-Object { "/I$_" }
         )
+        $rtInc += "/I$repo/runtime"
+    }
+    if ($VerifyReplay) {
+        $vs = 'a' * 64
+        $ps = 'b' * 64
+        Invoke-Tool $dxc @('-T', 'vs_6_4', '-E', 'vertex_main', '-Fo', "$staging/$vs.dxil", $shader)
+        Invoke-Tool $dxc @('-T', 'ps_6_4', '-E', 'pixel_main', '-Fo', "$staging/$ps.dxil", $shader)
+        Invoke-Tool 'cl.exe' @(
+            '/nologo', '/std:c++20', '/EHsc', '/W4', '/WX', '/O2', '/MT', "/I$cppwinrt",
+            "/Fo$staging/d3d12_replay_test.obj", "/Fe$staging/d3d12_replay_test.exe",
+            "$PSScriptRoot/d3d12_replay_test.cpp", "$staging/d3d12_replay.obj",
+            '/link', 'windowsapp.lib', 'd3d12.lib', 'dxgi.lib'
+        )
+        Invoke-Tool "$staging/d3d12_replay_test.exe" @($staging)
+        $guestLayout = & python -c "import sys; sys.path.insert(0, sys.argv[1]); from layout import DEFAULT, placement_defines; print(placement_defines(DEFAULT))" "$repo/recomp"
+        if ($LASTEXITCODE -ne 0) { throw 'Failed to generate the guest layout header.' }
+        $guestLayout | Set-Content -LiteralPath "$staging/guest_layout.h" -Encoding ascii
+        foreach ($file in @('gfx_null.c', 'gfx_d3d12_uwp.c')) {
+            Invoke-Tool $clangCl ($uwpFlags + $rtInc + @("/I$staging", "/Fo$staging/$file.obj", "$repo/runtime/gfx/nvn/host/$file"))
+        }
+        Invoke-Tool 'cl.exe' (@('/nologo', '/std:c++20', '/EHsc', '/W4', '/WX', '/O2', '/MT', '/c', '/DMKW_UWP_RUNTIME=1') + $hostDefines + @(
+            "/I$cppwinrt", "/I$staging", "/Fo$staging/host-runtime.obj", "$PSScriptRoot/host.cpp"
+        ))
+    }
+    if ($WithRuntime) {
+        $hostDefines += '/DMKW_UWP_RUNTIME=1'
         $rtInc += @(
-            "/I$repo/runtime",
             "/I$repo/build/xbox-rt-obj",
             "/I$repo/build/generated-180",
             "/I$repo/build/xbox-deps/Vulkan-Headers/include",
@@ -107,7 +137,7 @@ try {
             "$staging/uwp_rt_run.obj", "$staging/uwp_rt_stubs.obj", "$staging/uwp_plugin_stubs.obj",
             "$staging/uwp_log.obj", "$staging/uwp_misc_stubs.obj", "$staging/uwp_vk_stubs.obj",
             "$staging/uwp_opus_stubs.obj"
-        ) + $rtObjs + $gameObjs
+        ) + $rtObjs + $gameObjs + @("$staging/d3d12_replay.obj")
         $zstdLib = "$repo/build/xbox-deps/zstd/lib/zstd.lib"
         if (-not (Test-Path -LiteralPath $zstdLib)) { throw "missing $zstdLib" }
     } else {

@@ -1,0 +1,118 @@
+// Verify the replay's queued draw, GPU copy, crop and lifetime on Windows WARP.
+#include <windows.h>
+#include <dxgi1_4.h>
+#include <cstdio>
+#include <cstring>
+
+#include "d3d12_replay.h"
+
+using winrt::check_hresult;
+using winrt::com_ptr;
+
+int wmain(int argc, wchar_t** argv) try {
+    if (argc != 2) return 1;
+    com_ptr<IDXGIFactory4> factory;
+    check_hresult(CreateDXGIFactory2(0, IID_PPV_ARGS(factory.put())));
+    com_ptr<IDXGIAdapter> warp;
+    check_hresult(factory->EnumWarpAdapter(IID_PPV_ARGS(warp.put())));
+    com_ptr<ID3D12Device> device;
+    check_hresult(D3D12CreateDevice(warp.get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(device.put())));
+    D3D12_COMMAND_QUEUE_DESC desc{};
+    desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    com_ptr<ID3D12CommandQueue> queue;
+    check_hresult(device->CreateCommandQueue(&desc, IID_PPV_ARGS(queue.put())));
+    check_hresult(attach_d3d12_replay(*device, *queue, argv[1]));
+
+    constexpr UINT extent = 64;
+    UwpD3D12Target const source{1, extent, extent, 0}, target{2, extent, extent, 0};
+    UwpD3D12Rect const full{0, 0, extent, extent}, crop{16, 16, 32, 32};
+    UwpD3D12Draw packet{};
+    packet.program = 1;
+    std::memset(packet.vertex_key, 'a', 64);
+    std::memset(packet.pixel_key, 'b', 64);
+    packet.viewport[2] = packet.viewport[3] = static_cast<float>(extent);
+    packet.viewport[5] = 1;
+    packet.scissor = full;
+    packet.count = 3;
+    packet.instances = 1;
+    float const clear[] = {0, 1, 0, 1};
+    auto* batch = uwp_d3d12_begin();
+    bool rendered = uwp_d3d12_clear(batch, source, clear, full) && uwp_d3d12_draw(batch, source, &packet)
+        && uwp_d3d12_copy(batch, source, target);
+    const uint64_t draw_fence = uwp_d3d12_end(batch);
+    if (!rendered || !draw_fence) {
+        std::puts("NVN clear, draw or GPU copy could not be recorded.");
+        return 2;
+    }
+    // Drop the original target and pipeline before waiting for this submission.
+    uwp_d3d12_release_texture(source.serial);
+    uwp_d3d12_release_program(packet.program);
+    if (!uwp_d3d12_publish(target, crop) || uwp_d3d12_fence_queued() <= draw_fence) return 3;
+    if (!uwp_d3d12_fence_wait(uwp_d3d12_fence_queued(), 5000000000ull)) return 4;
+    const auto frame = latest_d3d12_frame();
+    if (!frame.texture || frame.format != DXGI_FORMAT_R8G8B8A8_UNORM
+        || frame.uv[0] != 0.25f || frame.uv[1] != 0.25f || frame.uv[2] != 0.5f || frame.uv[3] != 0.5f) return 5;
+
+    const auto image = frame.texture->GetDesc();
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout{};
+    UINT64 size = 0;
+    device->GetCopyableFootprints(&image, 0, 1, 0, &layout, nullptr, nullptr, &size);
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_READBACK;
+    heap.CreationNodeMask = heap.VisibleNodeMask = 1;
+    D3D12_RESOURCE_DESC buffer{};
+    buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    buffer.Width = size;
+    buffer.Height = buffer.DepthOrArraySize = buffer.MipLevels = 1;
+    buffer.SampleDesc.Count = 1;
+    buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    com_ptr<ID3D12Resource> readback;
+    check_hresult(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer,
+                  D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(readback.put())));
+    com_ptr<ID3D12CommandAllocator> allocator;
+    check_hresult(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(allocator.put())));
+    com_ptr<ID3D12GraphicsCommandList> list;
+    check_hresult(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.get(), nullptr,
+                                            IID_PPV_ARGS(list.put())));
+    D3D12_RESOURCE_BARRIER barrier{};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Transition = {frame.texture.get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                          D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE};
+    list->ResourceBarrier(1, &barrier);
+    D3D12_TEXTURE_COPY_LOCATION dst{}, src{};
+    dst.pResource = readback.get();
+    dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    dst.PlacedFootprint = layout;
+    src.pResource = frame.texture.get();
+    src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    check_hresult(list->Close());
+    ID3D12CommandList* lists[] = {list.get()};
+    queue->ExecuteCommandLists(1, lists);
+    com_ptr<ID3D12Fence> fence;
+    check_hresult(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.put())));
+    check_hresult(queue->Signal(fence.get(), 1));
+    winrt::handle wake{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
+    if (!wake) return 6;
+    check_hresult(fence->SetEventOnCompletion(1, wake.get()));
+    if (WaitForSingleObjectEx(wake.get(), 5000, FALSE) != WAIT_OBJECT_0) return 6;
+    void* mapped = nullptr;
+    const D3D12_RANGE read{0, static_cast<SIZE_T>(size)};
+    check_hresult(readback->Map(0, &read, &mapped));
+    const auto* pixels = static_cast<const uint8_t*>(mapped) + layout.Offset;
+    const auto* center = pixels + (extent / 2) * layout.Footprint.RowPitch + (extent / 2) * 4;
+    const bool clear_ok = pixels[0] == 0 && pixels[1] == 255 && pixels[2] == 0 && pixels[3] == 255;
+    const bool draw_ok = center[0] > 64 && center[2] > 64 && center[3] == 255;
+    const D3D12_RANGE no_write{0, 0};
+    readback->Unmap(0, &no_write);
+    detach_d3d12_replay();
+    if (!clear_ok || !draw_ok) {
+        std::printf("GPU readback failed (clear=%d draw=%d).\n", static_cast<int>(clear_ok), static_cast<int>(draw_ok));
+        return 7;
+    }
+    std::puts("D3D12 WARP: replayed DXIL draw, GPU copy, crop and target lifetime verified.");
+    return 0;
+} catch (winrt::hresult_error const& error) {
+    std::printf("D3D12 replay failed with HRESULT 0x%08x.\n", static_cast<unsigned>(error.code().value));
+    return 8;
+}

@@ -12,6 +12,11 @@
 #include "host.h"
 #include "nvn_api.h"
 
+#ifdef MKW_UWP_NATIVE
+#include "platform/uwp_d3d12.h"
+static const GfxBackend d3d12_backend;
+#endif
+
 GfxStats gfx_counters;
 
 GfxStats gfx_stats(void) {
@@ -26,17 +31,15 @@ GfxStats gfx_stats(void) {
     return s;
 }
 
-// MKW_GPU=null|vulkan, default vulkan (rt_config); chosen once.
-// Xbox UWP bring-up has no Vulkan loader in the app container: stay on the null
-// back end until the D3D12 GfxBackend is wired (docs/xbox/bringup.md).
+// The runtime selects a graphics backend once before NVN starts.
 const GfxBackend *gfx_backend(void) {
     static const GfxBackend *chosen;
     const GfxBackend *b = __atomic_load_n(&chosen, __ATOMIC_ACQUIRE);
     if (b) return b;
-#ifdef MKW_UWP_NATIVE
-    b = &gfx_null_backend;
-#else
     const char *gpu = rt_config()->gpu;
+#ifdef MKW_UWP_NATIVE
+    b = gpu && !strcmp(gpu, "d3d12") ? &d3d12_backend : &gfx_null_backend;
+#else
     b = gpu && !strcmp(gpu, "null") ? &gfx_null_backend : cap_wrap(&gfx_vulkan_backend);
 #endif
     __atomic_store_n(&chosen, b, __ATOMIC_RELEASE);
@@ -72,39 +75,44 @@ static void null_report(uint64_t addr) {
     memcpy(d, rec, sizeof rec);
 }
 
-static void null_replay(uint64_t handle) {
-    for (const op_hdr *h = nvn_op_first(handle);; h = nvn_op_next(h)) {
-        const void *a = nvn_op_payload(h);
-        switch (h->op) {
-        case OP_END: return;
-        case OP_SIGNAL_EVENT: {
-            const p_signal_event *e = a;
-            if (e->mode == NVN_EVENT_SIGNAL_MODE_ADD) __atomic_fetch_add(e->val, e->value, __ATOMIC_RELEASE);
-            else __atomic_store_n(e->val, e->value, __ATOMIC_RELEASE);
-            break;
-        }
-        case OP_REPORT_COUNTER: null_report(((const p_report_counter *)a)->addr); break;
-        case OP_COPY_B2B: {
-            const p_copy_b2b *b = a;
-            void *s = null_cpu_addr(b->src, b->size, "buffer copy source"), *d = null_cpu_addr(b->dst, b->size, "buffer copy target");
-            if (s && d) memmove(d, s, b->size);
-            break;
-        }
-        case OP_CLEAR_BUF: {
-            const p_clear_buf *f = a;
-            uint32_t *d = null_cpu_addr(f->addr, f->size, "buffer fill");
-            for (uint64_t i = 0; d && i < f->size / 4; i++) d[i] = f->value;
-            break;
-        }
-        case OP_UPDATE_UB: {
-            const p_update_ub *u = a;
-            void *d = null_cpu_addr(u->dst, u->size, "uniform update");
-            if (d) memcpy(d, u->data, u->size);
-            break;
-        }
-        default: break;
-        }
+#ifndef MKW_UWP_NATIVE
+static
+#endif
+void gfx_cpu_replay(const op_hdr *h) {
+    const void *a = nvn_op_payload(h);
+    switch (h->op) {
+    case OP_SIGNAL_EVENT: {
+        const p_signal_event *e = a;
+        if (e->mode == NVN_EVENT_SIGNAL_MODE_ADD) __atomic_fetch_add(e->val, e->value, __ATOMIC_RELEASE);
+        else __atomic_store_n(e->val, e->value, __ATOMIC_RELEASE);
+        break;
     }
+    case OP_REPORT_COUNTER: null_report(((const p_report_counter *)a)->addr); break;
+    case OP_COPY_B2B: {
+        const p_copy_b2b *b = a;
+        void *s = null_cpu_addr(b->src, b->size, "buffer copy source"), *d = null_cpu_addr(b->dst, b->size, "buffer copy target");
+        if (s && d) memmove(d, s, b->size);
+        break;
+    }
+    case OP_CLEAR_BUF: {
+        const p_clear_buf *f = a;
+        uint32_t *d = null_cpu_addr(f->addr, f->size, "buffer fill");
+        for (uint64_t i = 0; d && i < f->size / 4; i++) d[i] = f->value;
+        break;
+    }
+    case OP_UPDATE_UB: {
+        const p_update_ub *u = a;
+        void *d = null_cpu_addr(u->dst, u->size, "uniform update");
+        if (d) memcpy(d, u->data, u->size);
+        break;
+    }
+    default: break;
+    }
+}
+
+static void null_replay(uint64_t handle) {
+    for (const op_hdr *h = nvn_op_first(handle); h->op != OP_END; h = nvn_op_next(h))
+        gfx_cpu_replay(h);
 }
 
 static uint64_t null_submit(const uint64_t *handles, int n) {
@@ -130,10 +138,6 @@ static int null_fence_wait(uint64_t value, uint64_t timeout_ns) {
 }
 
 static uint64_t null_fence_done(void) { return __atomic_load_n(&fence, __ATOMIC_ACQUIRE); }
-
-#ifdef MKW_UWP_NATIVE
-void uwp_on_guest_present(uint64_t frame);  // xboxhost: CoreWindow colour pulse (soft blit OOM'd on 4K deswizzle)
-#endif
 
 static void null_present(const tex_t *t, const int crop[4], uint64_t at_ns) {
     (void)crop, (void)at_ns;
@@ -191,3 +195,33 @@ const GfxBackend gfx_null_backend = {
     .guest_read = null_guest_read,
     .cpu_synced = null_cpu_synced,
 };
+
+#ifdef MKW_UWP_NATIVE
+static void d3d12_texture_release(const tex_t *t) { if (t) uwp_d3d12_release_texture(t->serial); }
+static void d3d12_program_release(const prog_t *p) { if (p) uwp_d3d12_release_program(p->serial); }
+static void d3d12_finish(void) {
+    (void)uwp_d3d12_fence_wait(uwp_d3d12_fence_queued(), 5000000000ull);
+}
+
+static const GfxBackend d3d12_backend = {
+    .name = "d3d12",
+    .pool_init = null_pool_init,
+    .pool_fini = null_pool_fini,
+    .pool_map_virtual = null_pool_map_virtual,
+    .texture_register = null_texture_register,
+    .sampler_register = null_sampler_register,
+    .texture_release = d3d12_texture_release,
+    .program_release = d3d12_program_release,
+    .submit = gfx_d3d12_submit,
+    .fence_wait = uwp_d3d12_fence_wait,
+    .fence_done = uwp_d3d12_fence_done,
+    .fence_queued = uwp_d3d12_fence_queued,
+    .present = gfx_d3d12_present,
+    .finish = d3d12_finish,
+    .read_texels = null_read_texels,
+    .write_texels = null_write_texels,
+    .guest_written = null_guest_written,
+    .guest_read = null_guest_read,
+    .cpu_synced = null_cpu_synced,
+};
+#endif
