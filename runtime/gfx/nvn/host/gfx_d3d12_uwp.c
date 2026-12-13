@@ -7,12 +7,16 @@
 
 typedef struct {
     UwpD3D12Target color[8];
+    UwpD3D12Depth depth_target;
+    va_st attributes[UWP_D3D12_VERTEX_SLOTS];
+    vs_st streams[UWP_D3D12_VERTEX_SLOTS];
+    NVNbufferRange buffers[UWP_D3D12_VERTEX_SLOTS];
     const prog_t *program;
     UwpD3D12Rect scissor;
     float viewport[6];
     float depth_near, depth_far;
-    uint32_t unsupported_state;
-    int ncolor, depth, have_viewport, have_scissor;
+    uint32_t unsupported_state, depth_compare, depth_write;
+    int ncolor, have_viewport, have_scissor;
     int disabled, discard, conditional, resource_binds, primitive_restart;
 } ReplayState;
 
@@ -24,18 +28,35 @@ static void unavailable(unsigned op) {
         rt_log("d3d12: unsupported NVN operation or state: %s", nvn_op_name(op));
 }
 
-static UwpD3D12Target target_of(const tex_t *t, const view_t *view) {
+static int target_format(const tex_t *t, const view_t *view) {
     if (!t || !t->serial || t->d.target != NVN_TEXTURE_TARGET_2D || t->d.samples > 1
         || (t->d.flags & NVN_TEXTURE_FLAGS_SPARSE) || !t->d.width || !t->d.height
-        || t->d.width > INT32_MAX || t->d.height > INT32_MAX) return (UwpD3D12Target){0};
+        || t->d.width > INT32_MAX || t->d.height > INT32_MAX) return NVN_FORMAT_NONE;
     int format = t->d.format;
     if (view) {
         if ((view->set_levels && view->base_level) || (view->set_layers && (view->min_layer || view->nlayers > 1))
-            || (view->set_target && view->target != NVN_TEXTURE_TARGET_2D)) return (UwpD3D12Target){0};
+            || (view->set_target && view->target != NVN_TEXTURE_TARGET_2D)) return NVN_FORMAT_NONE;
         if (view->set_format) format = view->format;
     }
+    return format;
+}
+
+static UwpD3D12Target target_of(const tex_t *t, const view_t *view) {
+    int format = target_format(t, view);
     if (format != NVN_FORMAT_RGBA8 && format != NVN_FORMAT_RGBA8_SRGB) return (UwpD3D12Target){0};
     return (UwpD3D12Target){t->serial, t->d.width, t->d.height, format == NVN_FORMAT_RGBA8_SRGB};
+}
+
+static UwpD3D12Depth depth_target_of(const tex_t *t, const view_t *view) {
+    uint32_t format;
+    switch (target_format(t, view)) {
+    case NVN_FORMAT_DEPTH16: format = UWP_DEPTH16; break;
+    case NVN_FORMAT_DEPTH24:
+    case NVN_FORMAT_DEPTH24_STENCIL8: format = UWP_DEPTH24_STENCIL8; break;
+    case NVN_FORMAT_DEPTH32F: format = UWP_DEPTH32F; break;
+    default: return (UwpD3D12Depth){0};
+    }
+    return (UwpD3D12Depth){t->serial, t->d.width, t->d.height, format};
 }
 
 static UwpD3D12Rect full_rect(UwpD3D12Target t) {
@@ -102,7 +123,9 @@ static void bind_state(ReplayState *state, const p_bind_state *bind) {
     case 5: {
         ds_st depth;
         memcpy(&depth, bind->bytes, sizeof depth);
-        unsupported = depth.dt || depth.st;
+        state->depth_compare = depth.dt ? depth.df : UWP_COMPARE_DISABLED;
+        state->depth_write = depth.dt && depth.dw;
+        unsupported = depth.st || (depth.dt && (depth.df < NVN_DEPTH_FUNC_NEVER || depth.df > NVN_DEPTH_FUNC_ALWAYS));
         break;
     }
     default: return;
@@ -112,10 +135,60 @@ static void bind_state(ReplayState *state, const p_bind_state *bind) {
     else state->unsupported_state &= ~bit;
 }
 
+static int vertex_inputs(const ReplayState *state, UwpD3D12Draw *packet) {
+    static const uint8_t formats[256] = {
+        [NVN_FORMAT_R32F] = UWP_VERTEX_R32F,
+        [NVN_FORMAT_RG32F] = UWP_VERTEX_RG32F,
+        [NVN_FORMAT_RGB32F] = UWP_VERTEX_RGB32F,
+        [NVN_FORMAT_RGBA32F] = UWP_VERTEX_RGBA32F,
+        [NVN_FORMAT_R16F] = UWP_VERTEX_R16F,
+        [NVN_FORMAT_RG16F] = UWP_VERTEX_RG16F,
+        [NVN_FORMAT_RGBA16F] = UWP_VERTEX_RGBA16F,
+        [NVN_FORMAT_R8] = UWP_VERTEX_R8,
+        [NVN_FORMAT_RG8] = UWP_VERTEX_RG8,
+        [NVN_FORMAT_RGBA8] = UWP_VERTEX_RGBA8,
+        [NVN_FORMAT_R8SN] = UWP_VERTEX_R8SN,
+        [NVN_FORMAT_RG8SN] = UWP_VERTEX_RG8SN,
+        [NVN_FORMAT_RGBA8SN] = UWP_VERTEX_RGBA8SN,
+        [NVN_FORMAT_R16] = UWP_VERTEX_R16,
+        [NVN_FORMAT_RG16] = UWP_VERTEX_RG16,
+        [NVN_FORMAT_RGBA16] = UWP_VERTEX_RGBA16,
+        [NVN_FORMAT_R16SN] = UWP_VERTEX_R16SN,
+        [NVN_FORMAT_RG16SN] = UWP_VERTEX_RG16SN,
+        [NVN_FORMAT_RGBA16SN] = UWP_VERTEX_RGBA16SN,
+        [NVN_FORMAT_RGB10A2] = UWP_VERTEX_RGB10A2,
+    };
+    for (unsigned i = 0; i < UWP_D3D12_VERTEX_SLOTS; ++i) {
+        va_st a = state->attributes[i];
+        if (a.fmt == NVN_FORMAT_NONE) continue;
+        if (!formats[a.fmt] || a.stream >= UWP_D3D12_VERTEX_SLOTS) return 0;
+        packet->attributes[i] = (UwpD3D12VertexAttribute){formats[a.fmt], a.stream, a.offset};
+        if (packet->streams[a.stream].data) continue;
+        NVNbufferRange range = state->buffers[a.stream];
+        if (!range.address || nvn_gpu_only(range.address)) return 0;
+        const pool_t *pool = nvn_pool_find(range.address, range.size ? range.size : 1);
+        if (!pool || (pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS)) return 0;
+        uint64_t offset = range.address - (uintptr_t)pool->mem;
+        if (offset >= pool->size || range.size > pool->size - offset) return 0;
+        vs_st stream = state->streams[a.stream];
+        packet->streams[a.stream] = (UwpD3D12VertexStream){
+            (const void *)(uintptr_t)range.address, range.size ? range.size : pool->size - offset,
+            stream.stride, stream.divisor,
+        };
+    }
+    return 1;
+}
+
+static int vertex_range(int first, int count) {
+    return first >= 0 && first <= UWP_D3D12_VERTEX_SLOTS
+        && count >= 0 && count <= UWP_D3D12_VERTEX_SLOTS - first;
+}
+
 static int direct_draw(UwpD3D12Batch *batch, const ReplayState *state, int primitive, int count,
                        int base_vertex, int base_instance, int instances, const void *indices, uint32_t index_stride) {
     if (state->disabled || state->discard || !count) return 1;
-    if (state->ncolor != 1 || state->depth || state->conditional || state->resource_binds || state->unsupported_state
+    if (state->ncolor != 1 || state->conditional || state->resource_binds || state->unsupported_state
+        || (state->depth_compare && !state->depth_target.serial)
         || nvn_depth_minus_w()
         || !state->color[0].serial || !state->program || !state->program->serial
         || primitive != NVN_DRAW_PRIMITIVE_TRIANGLES || (!indices && base_vertex < 0) || count < 0
@@ -130,7 +203,9 @@ static int direct_draw(UwpD3D12Batch *batch, const ReplayState *state, int primi
         .first = (uint32_t)base_vertex, .count = (uint32_t)count,
         .base_instance = (uint32_t)base_instance, .instances = instances > 0 ? (uint32_t)instances : 1,
         .indices = indices, .index_stride = index_stride,
+        .depth = state->depth_target, .depth_compare = state->depth_compare, .depth_write = state->depth_write,
     };
+    if (!vertex_inputs(state, &packet)) return 0;
     if (state->have_viewport) memcpy(packet.viewport, state->viewport, sizeof packet.viewport);
     packet.viewport[4] = state->depth_near;
     packet.viewport[5] = state->depth_far;
@@ -155,7 +230,7 @@ static int record(UwpD3D12Batch *batch, ReplayState *state, const op_hdr *h) {
     case OP_SET_RT: {
         const p_set_rt *rt = payload;
         state->ncolor = rt->n >= 0 && rt->n <= 8 ? rt->n : 0;
-        state->depth = rt->depth != NULL;
+        state->depth_target = depth_target_of(rt->depth, rt->has_dview ? &rt->dview : NULL);
         for (int i = 0; i < state->ncolor; ++i)
             state->color[i] = target_of(rt->color[i], rt->has_cview[i] ? &rt->cview[i] : NULL);
         return 1;
@@ -204,7 +279,27 @@ static int record(UwpD3D12Batch *batch, ReplayState *state, const op_hdr *h) {
     case OP_BIND_STATE:
         bind_state(state, payload);
         return 1;
-    case OP_BIND_VATTR: case OP_BIND_VBUF: case OP_BIND_UBO:
+    case OP_BIND_VATTR: {
+        const p_bind_vattr *bind = payload;
+        if (!vertex_range(bind->first, bind->n)) return 0;
+        memset(state->attributes, 0, sizeof state->attributes);
+        memcpy(&state->attributes[bind->first], bind->st, (size_t)bind->n * sizeof bind->st[0]);
+        return 1;
+    }
+    case OP_BIND_VSTREAM: {
+        const p_bind_vstream *bind = payload;
+        if (!vertex_range(bind->first, bind->n)) return 0;
+        memset(state->streams, 0, sizeof state->streams);
+        memcpy(&state->streams[bind->first], bind->st, (size_t)bind->n * sizeof bind->st[0]);
+        return 1;
+    }
+    case OP_BIND_VBUF: {
+        const p_bind_vbuf *bind = payload;
+        if (!vertex_range(bind->first, bind->n)) return 0;
+        memcpy(&state->buffers[bind->first], bind->r, (size_t)bind->n * sizeof bind->r[0]);
+        return 1;
+    }
+    case OP_BIND_UBO:
     case OP_BIND_SSBO: case OP_BIND_TEX: case OP_BIND_SAMP: case OP_BIND_IMG: case OP_PUSH_CONST:
         state->resource_binds = 1;
         return 1;
@@ -215,6 +310,17 @@ static int record(UwpD3D12Batch *batch, ReplayState *state, const op_hdr *h) {
             return 0;
         UwpD3D12Target t = state->color[clear->index];
         return t.serial && uwp_d3d12_clear(batch, t, clear->rgba, state->have_scissor ? state->scissor : full_rect(t));
+    }
+    case OP_CLEAR_DS: {
+        const p_clear_ds *clear = payload;
+        uint8_t stencil_mask = (uint8_t)clear->stencil_mask;
+        if (state->disabled || (!clear->depth_mask && !stencil_mask)) return 1;
+        UwpD3D12Depth t = state->depth_target;
+        if (state->conditional || !t.serial || (stencil_mask && stencil_mask != UINT8_MAX)) return 0;
+        UwpD3D12Rect rect = state->have_scissor ? state->scissor
+            : (UwpD3D12Rect){0, 0, (int32_t)t.width, (int32_t)t.height};
+        return uwp_d3d12_clear_depth(batch, t, rect, clear->depth_mask, clear->depth,
+                                     stencil_mask != 0, (uint8_t)clear->stencil);
     }
     case OP_CLEAR_TEX: {
         const p_clear_tex *clear = payload;
@@ -238,7 +344,7 @@ static int record(UwpD3D12Batch *batch, ReplayState *state, const op_hdr *h) {
     case OP_DRAW_IDX:
         return indexed_draw(batch, state, payload);
     case OP_DRAW_IDX_IND: case OP_DRAW_MESH: case OP_DISPATCH: case OP_DISPATCH_IND:
-    case OP_COPY_B2T: case OP_COPY_T2B: case OP_CLEAR_DS:
+    case OP_COPY_B2T: case OP_COPY_T2B:
         return 0;
     default:
         return 1;

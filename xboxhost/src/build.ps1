@@ -83,6 +83,11 @@ try {
         $ps = 'b' * 64
         Invoke-Tool $dxc @('-T', 'vs_6_0', '-E', 'vertex_main', '-Fo', "$staging/$vs.dxil", $shader)
         Invoke-Tool $dxc @('-T', 'ps_6_0', '-E', 'pixel_main', '-Fo', "$staging/$ps.dxil", $shader)
+        $depthShader = "$PSScriptRoot/d3d12_replay_test.hlsl"
+        $depthVs = 'c' * 64
+        $depthPs = 'd' * 64
+        Invoke-Tool $dxc @('-T', 'vs_6_0', '-E', 'vertex_main', '-Fo', "$staging/$depthVs.dxil", $depthShader)
+        Invoke-Tool $dxc @('-T', 'ps_6_0', '-E', 'pixel_main', '-Fo', "$staging/$depthPs.dxil", $depthShader)
         Invoke-Tool 'cl.exe' @(
             '/nologo', '/std:c++20', '/EHsc', '/W4', '/WX', '/O2', '/MT', "/I$cppwinrt",
             "/Fo$staging/d3d12_replay_test.obj", "/Fe$staging/d3d12_replay_test.exe",
@@ -92,6 +97,7 @@ try {
         Invoke-Tool "$staging/d3d12_replay_test.exe" @($staging)
         Invoke-Tool "$staging/d3d12_replay_test.exe" @($staging, 'indexed')
         Invoke-Tool "$staging/d3d12_replay_test.exe" @($staging, 'degenerate')
+        Invoke-Tool "$staging/d3d12_replay_test.exe" @($staging, 'depth')
         $guestLayout = & python -c "import sys; sys.path.insert(0, sys.argv[1]); from layout import DEFAULT, placement_defines; print(placement_defines(DEFAULT))" "$repo/recomp"
         if ($LASTEXITCODE -ne 0) { throw 'Failed to generate the guest layout header.' }
         $guestLayout | Set-Content -LiteralPath "$staging/guest_layout.h" -Encoding ascii

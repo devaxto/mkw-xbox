@@ -21,9 +21,8 @@ inline HRESULT create_root_signature(ID3D12Device& device, D3D12_ROOT_SIGNATURE_
     return device.CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(root.put()));
 }
 
-inline HRESULT create_color_pipeline(ID3D12Device& device, DXGI_FORMAT format, ID3D12RootSignature& root,
-                                     D3D12_SHADER_BYTECODE vertex, D3D12_SHADER_BYTECODE pixel,
-                                     winrt::com_ptr<ID3D12PipelineState>& pipeline) {
+inline D3D12_GRAPHICS_PIPELINE_STATE_DESC color_pipeline_desc(
+        DXGI_FORMAT format, ID3D12RootSignature& root, D3D12_SHADER_BYTECODE vertex, D3D12_SHADER_BYTECODE pixel) {
     D3D12_GRAPHICS_PIPELINE_STATE_DESC state{};
     state.pRootSignature = &root;
     state.VS = vertex;
@@ -46,6 +45,13 @@ inline HRESULT create_color_pipeline(ID3D12Device& device, DXGI_FORMAT format, I
     state.NumRenderTargets = 1;
     state.RTVFormats[0] = format;
     state.SampleDesc.Count = 1;
+    return state;
+}
+
+inline HRESULT create_color_pipeline(ID3D12Device& device, DXGI_FORMAT format, ID3D12RootSignature& root,
+                                     D3D12_SHADER_BYTECODE vertex, D3D12_SHADER_BYTECODE pixel,
+                                     winrt::com_ptr<ID3D12PipelineState>& pipeline) {
+    auto state = color_pipeline_desc(format, root, vertex, pixel);
     return device.CreateGraphicsPipelineState(&state, IID_PPV_ARGS(pipeline.put()));
 }
 

@@ -1,6 +1,7 @@
 // Verify the replay's queued draw, GPU copy, crop and lifetime on Windows WARP.
 #include <windows.h>
 #include <dxgi1_4.h>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
@@ -12,7 +13,8 @@ using winrt::com_ptr;
 
 int wmain(int argc, wchar_t** argv) try {
     if (argc != 2 && argc != 3) return 1;
-    const bool indexed = argc == 3;
+    const bool depth = argc == 3 && std::wcscmp(argv[2], L"depth") == 0;
+    const bool indexed = argc == 3 && !depth;
     const bool degenerate = indexed && std::wcscmp(argv[2], L"degenerate") == 0;
     com_ptr<IDXGIFactory4> factory;
     check_hresult(CreateDXGIFactory2(0, IID_PPV_ARGS(factory.put())));
@@ -44,10 +46,42 @@ int wmain(int argc, wchar_t** argv) try {
         packet.indices = degenerate ? repeated_indices : indices;
         packet.index_stride = static_cast<uint32_t>(sizeof indices[0]);
     }
+    struct Vertex { float position[4], color[4]; };
+    const Vertex near_vertices[] = {
+        {{-0.8f, -0.8f, 0.25f, 1}, {1, 0, 0, 1}},
+        {{ 0.0f,  0.8f, 0.25f, 1}, {1, 0, 0, 1}},
+        {{ 0.8f, -0.8f, 0.25f, 1}, {1, 0, 0, 1}},
+    };
+    const Vertex far_vertices[] = {
+        {{-0.8f, -0.8f, 0.75f, 1}, {0, 0, 1, 1}},
+        {{ 0.0f,  0.8f, 0.75f, 1}, {0, 0, 1, 1}},
+        {{ 0.8f, -0.8f, 0.75f, 1}, {0, 0, 1, 1}},
+    };
+    const uint16_t based_indices[] = {1, 2, 3};
+    if (depth) {
+        std::memset(packet.vertex_key, 'c', 64);
+        std::memset(packet.pixel_key, 'd', 64);
+        packet.attributes[0] = {UWP_VERTEX_RGBA32F, 0, 0};
+        packet.attributes[1] = {UWP_VERTEX_RGBA32F, 0, offsetof(Vertex, color)};
+        packet.streams[0] = {near_vertices, sizeof near_vertices, sizeof(Vertex), 0};
+        packet.depth = {3, extent, extent, UWP_DEPTH32F};
+        packet.depth_compare = UWP_COMPARE_LESS;
+        packet.depth_write = 1;
+        packet.indices = based_indices;
+        packet.index_stride = sizeof based_indices[0];
+        packet.first = UINT32_MAX;
+    }
     float const clear[] = {0, 1, 0, 1};
     auto* batch = uwp_d3d12_begin();
-    const int cleared = uwp_d3d12_clear(batch, source, clear, full);
-    const int drawn = cleared && uwp_d3d12_draw(batch, source, &packet);
+    const int cleared = uwp_d3d12_clear(batch, source, clear, full)
+        && (!depth || uwp_d3d12_clear_depth(batch, packet.depth, full, 1, 1, 0, 0));
+    int drawn = cleared && uwp_d3d12_draw(batch, source, &packet);
+    if (depth && drawn) {
+        packet.streams[0].data = far_vertices;
+        packet.first = 0;
+        packet.indices = nullptr;
+        drawn = uwp_d3d12_draw(batch, source, &packet);
+    }
     const int copied = drawn && uwp_d3d12_copy(batch, source, target);
     const uint64_t draw_fence = uwp_d3d12_end(batch);
     if (!copied || !draw_fence) {
@@ -57,6 +91,7 @@ int wmain(int argc, wchar_t** argv) try {
     }
     // Drop the original target and pipeline before waiting for this submission.
     uwp_d3d12_release_texture(source.serial);
+    if (depth) uwp_d3d12_release_texture(packet.depth.serial);
     uwp_d3d12_release_program(packet.program);
     if (!uwp_d3d12_publish(target, crop) || uwp_d3d12_fence_queued() <= draw_fence) return 3;
     if (!uwp_d3d12_fence_wait(uwp_d3d12_fence_queued(), 5000000000ull)) return 4;
@@ -113,8 +148,9 @@ int wmain(int argc, wchar_t** argv) try {
     const auto* pixels = static_cast<const uint8_t*>(mapped) + layout.Offset;
     const auto* center = pixels + (extent / 2) * layout.Footprint.RowPitch + (extent / 2) * 4;
     const bool clear_ok = pixels[0] == 0 && pixels[1] == 255 && pixels[2] == 0 && pixels[3] == 255;
-    const bool draw_ok = degenerate ? std::memcmp(center, pixels, 4) == 0
-        : center[0] > 64 && center[2] > 64 && center[3] == 255;
+    bool draw_ok = center[0] > 64 && center[2] > 64 && center[3] == 255;
+    if (degenerate) draw_ok = std::memcmp(center, pixels, 4) == 0;
+    if (depth) draw_ok = center[0] == 255 && center[1] == 0 && center[2] == 0 && center[3] == 255;
     const D3D12_RANGE no_write{0, 0};
     readback->Unmap(0, &no_write);
     detach_d3d12_replay();
@@ -123,7 +159,7 @@ int wmain(int argc, wchar_t** argv) try {
         return 7;
     }
     std::printf("D3D12 WARP: %s DXIL draw, GPU copy, crop and target lifetime verified.\n",
-                degenerate ? "degenerate indexed" : indexed ? "indexed" : "direct");
+                depth ? "vertex input and depth-tested" : degenerate ? "degenerate indexed" : indexed ? "indexed" : "direct");
     return 0;
 } catch (winrt::hresult_error const& error) {
     std::printf("D3D12 replay failed with HRESULT 0x%08x.\n", static_cast<unsigned>(error.code().value));

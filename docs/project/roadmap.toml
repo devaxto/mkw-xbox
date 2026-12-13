@@ -7,7 +7,7 @@ updated = "2026-12-13"
 title = "Xbox Dev Mode"
 items = [
   "Windows CI builds and signs the standalone UWP host. Verify startup, suspend and resume, and multiple physical controllers on Series S.",
-  "Experimental D3D12 replay handles RGBA8 surfaces, clears, copies and direct and indexed draws without bound shader resources. Gameplay still needs resource bindings, depth, compute and indirect draws.",
+  "Experimental D3D12 replay handles RGBA8 surfaces, cleared depth targets and draws with CPU-visible vertex and index buffers. Gameplay still needs resource bindings, GPU-only geometry, compute and indirect draws.",
 ]
 
 [[section]]

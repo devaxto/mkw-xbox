@@ -17,6 +17,30 @@ typedef struct {
 
 typedef struct { int32_t x, y, width, height; } UwpD3D12Rect;
 
+enum { UWP_D3D12_VERTEX_SLOTS = 16 };
+
+typedef enum {
+    UWP_VERTEX_NONE,
+    UWP_VERTEX_R32F, UWP_VERTEX_RG32F, UWP_VERTEX_RGB32F, UWP_VERTEX_RGBA32F,
+    UWP_VERTEX_R16F, UWP_VERTEX_RG16F, UWP_VERTEX_RGBA16F,
+    UWP_VERTEX_R8, UWP_VERTEX_RG8, UWP_VERTEX_RGBA8,
+    UWP_VERTEX_R8SN, UWP_VERTEX_RG8SN, UWP_VERTEX_RGBA8SN,
+    UWP_VERTEX_R16, UWP_VERTEX_RG16, UWP_VERTEX_RGBA16,
+    UWP_VERTEX_R16SN, UWP_VERTEX_RG16SN, UWP_VERTEX_RGBA16SN,
+    UWP_VERTEX_RGB10A2,
+} UwpD3D12VertexFormat;
+
+typedef struct { uint32_t format, stream, offset; } UwpD3D12VertexAttribute;
+typedef struct { const void *data; uint64_t size; uint32_t stride, divisor; } UwpD3D12VertexStream;
+
+typedef enum { UWP_DEPTH_NONE, UWP_DEPTH16, UWP_DEPTH24_STENCIL8, UWP_DEPTH32F } UwpD3D12DepthFormat;
+typedef struct { uint64_t serial; uint32_t width, height, format; } UwpD3D12Depth;
+
+typedef enum {
+    UWP_COMPARE_DISABLED, UWP_COMPARE_NEVER, UWP_COMPARE_LESS, UWP_COMPARE_EQUAL, UWP_COMPARE_LEQUAL,
+    UWP_COMPARE_GREATER, UWP_COMPARE_NOTEQUAL, UWP_COMPARE_GEQUAL, UWP_COMPARE_ALWAYS,
+} UwpD3D12Compare;
+
 typedef struct {
     uint64_t program;
     char vertex_key[65], pixel_key[65];
@@ -25,11 +49,17 @@ typedef struct {
     uint32_t first, count, base_instance, instances;
     const void *indices;
     uint32_t index_stride;
+    UwpD3D12VertexAttribute attributes[UWP_D3D12_VERTEX_SLOTS];
+    UwpD3D12VertexStream streams[UWP_D3D12_VERTEX_SLOTS];
+    UwpD3D12Depth depth;
+    uint32_t depth_compare, depth_write;
 } UwpD3D12Draw;
 
 UwpD3D12Batch *uwp_d3d12_begin(void);
 uint64_t uwp_d3d12_end(UwpD3D12Batch *batch);
 int uwp_d3d12_clear(UwpD3D12Batch *batch, UwpD3D12Target target, const float rgba[4], UwpD3D12Rect rect);
+int uwp_d3d12_clear_depth(UwpD3D12Batch *batch, UwpD3D12Depth target, UwpD3D12Rect rect,
+                          int clear_depth, float depth, int clear_stencil, uint8_t stencil);
 int uwp_d3d12_copy(UwpD3D12Batch *batch, UwpD3D12Target source, UwpD3D12Target target);
 int uwp_d3d12_draw(UwpD3D12Batch *batch, UwpD3D12Target target, const UwpD3D12Draw *draw);
 int uwp_d3d12_publish(UwpD3D12Target target, UwpD3D12Rect crop);

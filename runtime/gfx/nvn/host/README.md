@@ -6,7 +6,7 @@ the texts the host shows.
 | File | What it is |
 |---|---|
 | `gfx.h`, `gfx_null.c` | Graphics layer interface, null back end (no GPU) and `gfx_backend`, which picks the back end and wraps it with the capture of `../cap/` (`MKW_CAPTURE`) |
-| `gfx_d3d12_uwp.c` | Xbox D3D12 replay of RGBA8 targets, clears, full copies and triangle draws whose DXIL needs no bound resources. Supports direct and CPU-visible 16-bit and 32-bit indexed draws. Reports unsupported NVN operations and state in the runtime log. |
+| `gfx_d3d12_uwp.c` | Xbox D3D12 replay of RGBA8 targets, clears, full copies and triangle draws whose DXIL needs no bound resources. Supports CPU-visible vertex streams, 16-bit and 32-bit indices and cleared depth targets. Reports unsupported NVN operations and state in the runtime log. |
 | `gfx_present.c`, `gfx_wsys.h`, `gfx_window_sdl.c` | Swapchain, present and vsync; SDL3 window |
 | `gfx_hdr.c` | HDR output (`MKW_HDR` auto/off): what nn::vi tells the game about the display's HDR (`MKW_HDR_FAKE`), the HDR10 swapchain format and metadata, with the RenoDX tone mapper only (`MKW_HDR_TONEMAP=psychov`) the player's peak and paper white over the system's (`MKW_HDR_PEAK`, `MKW_HDR_WHITE`; the last system values kept in `MKW_HDR_SYSTEM` for `gfx_hdr_headroom`), the system's as they are otherwise, and 10-bit PQ pixels to sRGB bytes for shots, captures and thumbnails |
 | `gfx_rdx.c` | The RenoDX tone mapper's specialization constants (`gfx_rdx_patch`: headroom, `MKW_RDX_SPLIT`) written into its programs' SPIR-V as their default values, since no pipeline gives those ids; apart so `tests/translator/test_rdx.py` builds it alone |

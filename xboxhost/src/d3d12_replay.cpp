@@ -28,9 +28,29 @@ struct Target {
     bool written = false;
 };
 
-struct Program {
-    std::array<com_ptr<ID3D12PipelineState>, 2> variants;
-    std::array<bool, 2> tried{};
+struct DepthTarget {
+    UwpD3D12Depth desc;
+    com_ptr<ID3D12Resource> image;
+    com_ptr<ID3D12DescriptorHeap> dsv;
+    bool initialized = false;
+};
+
+struct VertexElement {
+    uint32_t format, stream, offset, divisor;
+    bool operator==(VertexElement const&) const = default;
+};
+
+struct PipelineKey {
+    DXGI_FORMAT color, depth;
+    uint32_t depth_compare, depth_write;
+    std::array<VertexElement, UWP_D3D12_VERTEX_SLOTS> elements{};
+    bool operator==(PipelineKey const&) const = default;
+};
+
+struct PipelineVariant {
+    PipelineKey key;
+    com_ptr<ID3D12PipelineState> pipeline;
+    HRESULT error;
 };
 
 struct Flight {
@@ -38,6 +58,7 @@ struct Flight {
     com_ptr<ID3D12GraphicsCommandList> commands;
     uint64_t fence = 0;
     std::vector<std::shared_ptr<Target>> targets;
+    std::vector<std::shared_ptr<DepthTarget>> depths;
     std::vector<com_ptr<ID3D12Resource>> images;
     std::vector<com_ptr<ID3D12PipelineState>> pipelines;
     com_ptr<ID3D12Resource> upload;
@@ -51,7 +72,8 @@ struct Replay {
     com_ptr<ID3D12RootSignature> root;
     std::array<Flight, 3> flights;
     std::unordered_map<uint64_t, std::shared_ptr<Target>> targets;
-    std::unordered_map<uint64_t, Program> programs;
+    std::unordered_map<uint64_t, std::shared_ptr<DepthTarget>> depths;
+    std::unordered_map<uint64_t, std::vector<PipelineVariant>> programs;
     std::wstring shader_dir;
     D3D12GuestFrame frame{};
     size_t next_flight = 0;
@@ -65,24 +87,62 @@ thread_local HRESULT last_error = S_OK;
 
 DXGI_FORMAT color_format(bool srgb) { return srgb ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM; }
 
-com_ptr<ID3D12Resource> color_image(Replay& gpu, UwpD3D12Target shape, bool render_target) {
+com_ptr<ID3D12Resource> surface_image(Replay& gpu, uint32_t width, uint32_t height, DXGI_FORMAT format,
+        D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES state) {
     D3D12_HEAP_PROPERTIES heap{};
     heap.Type = D3D12_HEAP_TYPE_DEFAULT;
     heap.CreationNodeMask = heap.VisibleNodeMask = 1;
     D3D12_RESOURCE_DESC desc{};
     desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    desc.Width = shape.width;
-    desc.Height = shape.height;
+    desc.Width = width;
+    desc.Height = height;
     desc.DepthOrArraySize = desc.MipLevels = 1;
-    desc.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS;
+    desc.Format = format;
     desc.SampleDesc.Count = 1;
-    desc.Flags = render_target ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET : D3D12_RESOURCE_FLAG_NONE;
-    auto state = render_target ? D3D12_RESOURCE_STATE_RENDER_TARGET : D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    desc.Flags = flags;
     com_ptr<ID3D12Resource> image;
     last_error = gpu.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr,
                                                       IID_PPV_ARGS(image.put()));
     if (FAILED(last_error)) return {};
     return image;
+}
+
+com_ptr<ID3D12Resource> color_image(Replay& gpu, UwpD3D12Target shape, bool render_target) {
+    return surface_image(gpu, shape.width, shape.height, DXGI_FORMAT_R8G8B8A8_TYPELESS,
+        render_target ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET : D3D12_RESOURCE_FLAG_NONE,
+        render_target ? D3D12_RESOURCE_STATE_RENDER_TARGET : D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+}
+
+DXGI_FORMAT depth_format(uint32_t format) {
+    switch (format) {
+    case UWP_DEPTH16: return DXGI_FORMAT_D16_UNORM;
+    case UWP_DEPTH24_STENCIL8: return DXGI_FORMAT_D24_UNORM_S8_UINT;
+    case UWP_DEPTH32F: return DXGI_FORMAT_D32_FLOAT;
+    default: return DXGI_FORMAT_UNKNOWN;
+    }
+}
+
+std::shared_ptr<DepthTarget> find_depth(Replay& gpu, UwpD3D12Depth desc, bool create) {
+    DXGI_FORMAT format = depth_format(desc.format);
+    if (!desc.serial || !desc.width || !desc.height || format == DXGI_FORMAT_UNKNOWN
+        || desc.width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION || desc.height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION) return {};
+    auto found = gpu.depths.find(desc.serial);
+    if (found != gpu.depths.end()) {
+        const auto& d = found->second->desc;
+        return d.width == desc.width && d.height == desc.height && d.format == desc.format ? found->second : nullptr;
+    }
+    if (!create) return {};
+    auto target = std::make_shared<DepthTarget>();
+    target->desc = desc;
+    target->image = surface_image(gpu, desc.width, desc.height, format,
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    if (!target->image) return {};
+    const D3D12_DESCRIPTOR_HEAP_DESC heap{D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
+    last_error = gpu.device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(target->dsv.put()));
+    if (FAILED(last_error)) return {};
+    gpu.device->CreateDepthStencilView(target->image.get(), nullptr, target->dsv->GetCPUDescriptorHandleForHeapStart());
+    gpu.depths.emplace(desc.serial, target);
+    return target;
 }
 
 bool valid_target(UwpD3D12Target t) {
@@ -168,24 +228,53 @@ std::vector<uint8_t> read_shader(std::wstring const& dir, char const (&key)[65])
     return bytes;
 }
 
-com_ptr<ID3D12PipelineState> draw_pipeline(Replay& gpu, UwpD3D12Draw const& draw, UwpD3D12Target target) {
-    auto& entry = gpu.programs[draw.program];
-    size_t index = target.srgb != 0;
-    if (!entry.tried[index]) {
-        entry.tried[index] = true;
-        auto vs = read_shader(gpu.shader_dir, draw.vertex_key);
-        auto ps = read_shader(gpu.shader_dir, draw.pixel_key);
-        last_error = vs.empty() || ps.empty() ? HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)
-            : create_color_pipeline(*gpu.device, color_format(target.srgb != 0), *gpu.root,
-                                    {vs.data(), vs.size()}, {ps.data(), ps.size()}, entry.variants[index]);
+constexpr std::array<std::pair<DXGI_FORMAT, uint32_t>, UWP_VERTEX_RGB10A2 + 1> vertex_formats{{
+    {DXGI_FORMAT_UNKNOWN, 0},
+    {DXGI_FORMAT_R32_FLOAT, 4}, {DXGI_FORMAT_R32G32_FLOAT, 8}, {DXGI_FORMAT_R32G32B32_FLOAT, 12}, {DXGI_FORMAT_R32G32B32A32_FLOAT, 16},
+    {DXGI_FORMAT_R16_FLOAT, 2}, {DXGI_FORMAT_R16G16_FLOAT, 4}, {DXGI_FORMAT_R16G16B16A16_FLOAT, 8},
+    {DXGI_FORMAT_R8_UNORM, 1}, {DXGI_FORMAT_R8G8_UNORM, 2}, {DXGI_FORMAT_R8G8B8A8_UNORM, 4},
+    {DXGI_FORMAT_R8_SNORM, 1}, {DXGI_FORMAT_R8G8_SNORM, 2}, {DXGI_FORMAT_R8G8B8A8_SNORM, 4},
+    {DXGI_FORMAT_R16_UNORM, 2}, {DXGI_FORMAT_R16G16_UNORM, 4}, {DXGI_FORMAT_R16G16B16A16_UNORM, 8},
+    {DXGI_FORMAT_R16_SNORM, 2}, {DXGI_FORMAT_R16G16_SNORM, 4}, {DXGI_FORMAT_R16G16B16A16_SNORM, 8},
+    {DXGI_FORMAT_R10G10B10A2_UNORM, 4},
+}};
+
+com_ptr<ID3D12PipelineState> draw_pipeline(Replay& gpu, UwpD3D12Draw const& draw, PipelineKey const& key) {
+    auto& variants = gpu.programs[draw.program];
+    auto existing = std::find_if(variants.begin(), variants.end(), [&](auto const& variant) { return variant.key == key; });
+    if (existing != variants.end()) {
+        last_error = existing->error;
+        return existing->pipeline;
     }
-    return entry.variants[index];
+    PipelineVariant entry{key, nullptr, HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)};
+    auto vs = read_shader(gpu.shader_dir, draw.vertex_key);
+    auto ps = read_shader(gpu.shader_dir, draw.pixel_key);
+    if (!vs.empty() && !ps.empty()) {
+        auto state = color_pipeline_desc(key.color, *gpu.root, {vs.data(), vs.size()}, {ps.data(), ps.size()});
+        D3D12_INPUT_ELEMENT_DESC layout[UWP_D3D12_VERTEX_SLOTS]{};
+        UINT size = 0;
+        for (UINT i = 0; i < key.elements.size(); ++i) {
+            auto const& e = key.elements[i];
+            if (!e.format) continue;
+            auto classification = e.divisor ? D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA
+                                             : D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA;
+            layout[size++] = {"TEXCOORD", i, vertex_formats[e.format].first, e.stream, e.offset, classification, e.divisor};
+        }
+        state.InputLayout = {layout, size};
+        state.DSVFormat = key.depth;
+        state.DepthStencilState.DepthEnable = key.depth_compare != UWP_COMPARE_DISABLED;
+        state.DepthStencilState.DepthFunc = key.depth_compare ? static_cast<D3D12_COMPARISON_FUNC>(key.depth_compare)
+                                                             : D3D12_COMPARISON_FUNC_ALWAYS;
+        state.DepthStencilState.DepthWriteMask = key.depth_write ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
+        entry.error = gpu.device->CreateGraphicsPipelineState(&state, IID_PPV_ARGS(entry.pipeline.put()));
+    }
+    variants.push_back(entry);
+    last_error = entry.error;
+    return entry.pipeline;
 }
 
-bool upload_indices(Replay& gpu, Flight& flight, UwpD3D12Draw const& draw, D3D12_INDEX_BUFFER_VIEW& view) {
-    if (draw.index_stride != 2 && draw.index_stride != 4) return false;
-    const uint64_t bytes = uint64_t{draw.count} * draw.index_stride;
-    if (!bytes || bytes > UINT32_MAX) return false;
+D3D12_GPU_VIRTUAL_ADDRESS upload_bytes(Replay& gpu, Flight& flight, const void* src, uint64_t bytes) {
+    if (!bytes || bytes > UINT32_MAX || !src) return 0;
     uint64_t offset = (flight.upload_cursor + 3) & ~uint64_t{3};
     if (offset > flight.upload_size || bytes > flight.upload_size - offset) {
         D3D12_HEAP_PROPERTIES heap{};
@@ -203,7 +292,7 @@ bool upload_indices(Replay& gpu, Flight& flight, UwpD3D12Draw const& draw, D3D12
         last_error = gpu.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
                                                         D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
                                                         IID_PPV_ARGS(upload.put()));
-        if (FAILED(last_error)) return false;
+        if (FAILED(last_error)) return 0;
         if (flight.upload) flight.images.push_back(std::move(flight.upload));
         flight.upload = std::move(upload);
         flight.upload_size = desc.Width;
@@ -212,14 +301,77 @@ bool upload_indices(Replay& gpu, Flight& flight, UwpD3D12Draw const& draw, D3D12
     constexpr D3D12_RANGE no_read{0, 0};
     void* data = nullptr;
     last_error = flight.upload->Map(0, &no_read, &data);
-    if (FAILED(last_error)) return false;
-    std::memcpy(static_cast<uint8_t*>(data) + offset, draw.indices, static_cast<size_t>(bytes));
+    if (FAILED(last_error)) return 0;
+    std::memcpy(static_cast<uint8_t*>(data) + offset, src, static_cast<size_t>(bytes));
     const D3D12_RANGE written{static_cast<SIZE_T>(offset), static_cast<SIZE_T>(offset + bytes)};
     flight.upload->Unmap(0, &written);
     flight.upload_cursor = offset + bytes;
-    view.BufferLocation = flight.upload->GetGPUVirtualAddress() + offset;
+    return flight.upload->GetGPUVirtualAddress() + offset;
+}
+
+bool upload_indices(Replay& gpu, Flight& flight, UwpD3D12Draw const& draw, D3D12_INDEX_BUFFER_VIEW& view) {
+    if (draw.index_stride != 2 && draw.index_stride != 4) return false;
+    const uint64_t bytes = uint64_t{draw.count} * draw.index_stride;
+    view.BufferLocation = upload_bytes(gpu, flight, draw.indices, bytes);
     view.SizeInBytes = static_cast<UINT>(bytes);
     view.Format = draw.index_stride == 2 ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT;
+    return view.BufferLocation != 0;
+}
+
+bool upload_vertex_streams(Replay& gpu, Flight& flight, UwpD3D12Draw& draw, PipelineKey& key,
+                           D3D12_VERTEX_BUFFER_VIEW (&views)[UWP_D3D12_VERTEX_SLOTS],
+                           std::vector<uint32_t>& rebased) {
+    uint32_t ends[UWP_D3D12_VERTEX_SLOTS]{};
+    bool has_attributes = false;
+    for (size_t i = 0; i < key.elements.size(); ++i) {
+        auto const& a = draw.attributes[i];
+        if (!a.format) continue;
+        if (a.format >= vertex_formats.size() || a.stream >= UWP_D3D12_VERTEX_SLOTS) return false;
+        auto const& s = draw.streams[a.stream];
+        auto bytes = vertex_formats[a.format].second;
+        if (!s.data || !s.stride || s.stride > D3D12_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES
+            || a.offset > s.stride || bytes > s.stride - a.offset) return false;
+        key.elements[i] = {a.format, a.stream, a.offset, s.divisor};
+        ends[a.stream] = std::max(ends[a.stream], a.offset + bytes);
+        has_attributes = true;
+    }
+    if (!has_attributes) return true;
+
+    uint32_t last_vertex = draw.count - 1;
+    const uint32_t start_vertex = draw.indices ? 0 : draw.first;
+    if (draw.indices) {
+        // D3D's IA consumes the same indices that the DXIL sees as vertex IDs.
+        // Apply NVN's signed base to the uploaded indices when vertex inputs are bound.
+        if (draw.index_stride != 2 && draw.index_stride != 4) return false;
+        const int32_t base = std::bit_cast<int32_t>(draw.first);
+        if (base) rebased.resize(draw.count);
+        last_vertex = 0;
+        auto* source = static_cast<uint8_t const*>(draw.indices);
+        for (uint32_t i = 0; i < draw.count; ++i) {
+            uint32_t index = 0;
+            std::memcpy(&index, source + size_t{i} * draw.index_stride, draw.index_stride);
+            int64_t final = int64_t{index} + base;
+            if (final < 0 || final > UINT32_MAX) return false;
+            last_vertex = std::max(last_vertex, static_cast<uint32_t>(final));
+            if (base) rebased[i] = static_cast<uint32_t>(final);
+        }
+        if (base) {
+            draw.indices = rebased.data();
+            draw.index_stride = sizeof(uint32_t);
+        }
+        draw.first = 0;
+    }
+    for (size_t i = 0; i < UWP_D3D12_VERTEX_SLOTS; ++i) {
+        if (!ends[i]) continue;
+        auto const& s = draw.streams[i];
+        uint64_t offset = uint64_t{s.divisor ? draw.base_instance : start_vertex} * s.stride;
+        uint32_t last = s.divisor ? (draw.instances - 1) / s.divisor : last_vertex;
+        uint64_t bytes = uint64_t{last} * s.stride + ends[i];
+        if (offset > s.size || bytes > s.size - offset || bytes > UINT32_MAX) return false;
+        auto addr = upload_bytes(gpu, flight, static_cast<uint8_t const*>(s.data) + offset, bytes);
+        if (!addr) return false;
+        views[i] = {addr, static_cast<UINT>(bytes), s.stride};
+    }
     return true;
 }
 }
@@ -229,6 +381,7 @@ struct UwpD3D12Batch {
     Replay* gpu = replay.get();
     Flight* flight = nullptr;
     std::vector<std::shared_ptr<Target>> written;
+    std::vector<std::shared_ptr<DepthTarget>> cleared_depths;
     std::optional<D3D12GuestFrame> pending_frame;
 };
 
@@ -244,7 +397,8 @@ HRESULT attach_d3d12_replay(ID3D12Device& device, ID3D12CommandQueue& queue, wch
     indices.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     indices.Constants = {0, 1, 2};
     indices.ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
-    D3D12_ROOT_SIGNATURE_DESC root{1, &indices, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    D3D12_ROOT_SIGNATURE_DESC root{1, &indices, 0, nullptr,
+                                   D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
     hr = create_root_signature(device, root, gpu->root);
     if (FAILED(hr)) return hr;
     for (auto& flight : gpu->flights) {
@@ -273,6 +427,7 @@ UwpD3D12Batch *uwp_d3d12_begin() {
     auto& flight = gpu->flights[gpu->next_flight++ % gpu->flights.size()];
     if (!wait(*gpu->fence, flight.fence, 5000000000ull)) return nullptr;
     flight.targets.clear();
+    flight.depths.clear();
     flight.images.clear();
     flight.pipelines.clear();
     flight.upload_cursor = 0;
@@ -296,6 +451,7 @@ uint64_t uwp_d3d12_end(UwpD3D12Batch *owned) {
     }
     f.fence = ++last_queued;
     for (auto const& target : batch->written) target->written = true;
+    for (auto const& depth : batch->cleared_depths) depth->initialized = true;
     if (batch->pending_frame) gpu.frame = std::move(*batch->pending_frame);
     return f.fence;
 }
@@ -314,6 +470,25 @@ int uwp_d3d12_clear(UwpD3D12Batch *batch, UwpD3D12Target desc, const float rgba[
     batch->written.push_back(target);
     auto rtv = target->rtv->GetCPUDescriptorHandleForHeapStart();
     batch->flight->commands->ClearRenderTargetView(rtv, rgba, 1, &area);
+    return 1;
+}
+
+int uwp_d3d12_clear_depth(UwpD3D12Batch *batch, UwpD3D12Depth desc, UwpD3D12Rect rect,
+                          int clear_depth, float depth, int clear_stencil, uint8_t stencil) {
+    if (!batch || (!clear_depth && !clear_stencil)) return 0;
+    if (clear_depth && (!std::isfinite(depth) || depth < 0 || depth > 1)) return 0;
+    if (clear_stencil && desc.format != UWP_DEPTH24_STENCIL8) return 0;
+    auto area = bounded_rect(rect, {desc.serial, desc.width, desc.height, 0});
+    if (area.left >= area.right || area.top >= area.bottom) return 1;
+    auto target = find_depth(*batch->gpu, desc, true);
+    if (!target) return 0;
+    batch->flight->depths.push_back(target);
+    if (clear_depth && !area.left && !area.top && static_cast<uint32_t>(area.right) == desc.width
+        && static_cast<uint32_t>(area.bottom) == desc.height) batch->cleared_depths.push_back(target);
+    auto flags = static_cast<D3D12_CLEAR_FLAGS>((clear_depth ? D3D12_CLEAR_FLAG_DEPTH : 0)
+                                               | (clear_stencil ? D3D12_CLEAR_FLAG_STENCIL : 0));
+    batch->flight->commands->ClearDepthStencilView(target->dsv->GetCPUDescriptorHandleForHeapStart(),
+                                                   flags, clear_depth ? depth : 0, stencil, 1, &area);
     return 1;
 }
 
@@ -342,31 +517,52 @@ int uwp_d3d12_draw(UwpD3D12Batch *batch, UwpD3D12Target desc, const UwpD3D12Draw
         || v[0] + v[2] > D3D12_VIEWPORT_BOUNDS_MAX || v[1] + v[3] > D3D12_VIEWPORT_BOUNDS_MAX) return 0;
     D3D12_VIEWPORT viewport{v[0], v[1], v[2], v[3], v[4], v[5]};
     auto& gpu = *batch->gpu;
-    auto pipeline = draw_pipeline(gpu, *draw, desc);
+    std::shared_ptr<DepthTarget> depth;
+    PipelineKey key{color_format(desc.srgb != 0), DXGI_FORMAT_UNKNOWN, draw->depth_compare, draw->depth_write};
+    if (draw->depth_compare != UWP_COMPARE_DISABLED) {
+        if (draw->depth_compare > UWP_COMPARE_ALWAYS || draw->depth.width != desc.width
+            || draw->depth.height != desc.height) return 0;
+        depth = find_depth(gpu, draw->depth, false);
+        if (!depth || (!depth->initialized && std::find(batch->cleared_depths.begin(),
+            batch->cleared_depths.end(), depth) == batch->cleared_depths.end())) return 0;
+        key.depth = depth_format(draw->depth.format);
+    }
+    UwpD3D12Draw effective = *draw;
+    D3D12_VERTEX_BUFFER_VIEW views[UWP_D3D12_VERTEX_SLOTS]{};
+    std::vector<uint32_t> rebased;
+    if (!upload_vertex_streams(gpu, *batch->flight, effective, key, views, rebased)) return 0;
+    auto pipeline = draw_pipeline(gpu, effective, key);
     if (!pipeline) return 0;
     auto target = find_target(gpu, desc, true);
     if (!target) return 0;
     D3D12_INDEX_BUFFER_VIEW indicesView{};
-    if (draw->indices && !upload_indices(gpu, *batch->flight, *draw, indicesView)) return 0;
+    if (effective.indices && !upload_indices(gpu, *batch->flight, effective, indicesView)) return 0;
     batch->flight->targets.push_back(target);
     batch->flight->pipelines.push_back(pipeline);
     batch->written.push_back(target);
     auto& commands = *batch->flight->commands;
     auto rtv = target->rtv->GetCPUDescriptorHandleForHeapStart();
-    commands.OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+    D3D12_CPU_DESCRIPTOR_HANDLE dsv{};
+    if (depth) {
+        batch->flight->depths.push_back(depth);
+        dsv = depth->dsv->GetCPUDescriptorHandleForHeapStart();
+    }
+    commands.OMSetRenderTargets(1, &rtv, FALSE, depth ? &dsv : nullptr);
     commands.SetGraphicsRootSignature(gpu.root.get());
     commands.SetPipelineState(pipeline.get());
     commands.RSSetViewports(1, &viewport);
     commands.RSSetScissorRects(1, &scissor);
     commands.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     // The SPIRV-Cross vertex info supplies the original NVN start indices.
-    uint32_t const indices[2] = {draw->first, draw->base_instance};
+    uint32_t const indices[2] = {effective.first, effective.base_instance};
     commands.SetGraphicsRoot32BitConstants(0, 2, indices, 0);
-    if (draw->indices) {
+    if (std::any_of(key.elements.begin(), key.elements.end(), [](auto const& element) { return element.format != 0; }))
+        commands.IASetVertexBuffers(0, UWP_D3D12_VERTEX_SLOTS, views);
+    if (effective.indices) {
         commands.IASetIndexBuffer(&indicesView);
-        commands.DrawIndexedInstanced(draw->count, draw->instances, 0, 0, 0);
+        commands.DrawIndexedInstanced(effective.count, effective.instances, 0, 0, 0);
     } else {
-        commands.DrawInstanced(draw->count, draw->instances, 0, 0);
+        commands.DrawInstanced(effective.count, effective.instances, 0, 0);
     }
     return 1;
 }
@@ -412,7 +608,10 @@ HRESULT d3d12_replay_error() { return last_error; }
 
 void uwp_d3d12_release_texture(uint64_t serial) {
     std::lock_guard lock{replay_lock};
-    if (replay) replay->targets.erase(serial);
+    if (replay) {
+        replay->targets.erase(serial);
+        replay->depths.erase(serial);
+    }
 }
 
 void uwp_d3d12_release_program(uint64_t serial) {
