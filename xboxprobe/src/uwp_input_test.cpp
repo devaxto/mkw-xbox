@@ -36,6 +36,16 @@ int main() {
     if (vibration.LeftMotor || vibration.RightMotor != 1.0
         || vibration.LeftTrigger != 1.0 || vibration.RightTrigger != 1.0) return 1;
     if (uwp_pad_rumble(-1, 65535, 0, 20, 0) || uwp_pad_rumble(INPUT_MAX_PLAYERS, 65535, 0, 20, 0)) return 1;
-    std::puts("UWP input: button positions, triggers, axes, empty reads, and vibration mapping passed");
+    uwp_pad_set_active(0);
+    uint32_t inactive_generation = 0;
+    if (uwp_pad_update(&inactive_generation) != mask || inactive_generation != generation) return 1;
+    for (int player = 0; player < INPUT_MAX_PLAYERS; ++player) {
+        bool connected = (mask & (1u << player)) != 0;
+        if (uwp_pad_read(player, &mapped) != connected || mapped.lx || mapped.ly || mapped.rx || mapped.ry
+            || uwp_pad_rumble(player, 65535, 65535, 20, 1)) return 1;
+        for (auto down : mapped.down) if (down) return 1;
+    }
+    uwp_pad_set_active(1);
+    std::puts("UWP input: button positions, triggers, axes, vibration, and inactive input passed");
     return 0;
 }

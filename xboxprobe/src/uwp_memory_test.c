@@ -23,7 +23,7 @@ int main(void) {
     uint64_t base = (uint64_t)(uintptr_t)candidate;
     uint64_t end;
 
-    CHECK(!plat_mem_reserve(base, span, 1));
+    CHECK(!plat_mem_reserve(0, span, 1));
     CHECK(!plat_mem_reserve(base + 1, page, 0));
     CHECK(plat_mem_reserve(base, span, 0));
     CHECK(!plat_mem_reserve(base, span, 0));

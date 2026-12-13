@@ -30,7 +30,6 @@ ZSTD_INC = ROOT / "build" / "xbox-deps" / "zstd" / "include"
 
 sys.path.insert(0, str(ROOT / "tools" / "build"))
 sys.path.insert(0, str(ROOT / "recomp"))
-import build as build_mod  # noqa: E402
 from build import game_id, module_glue, port_version  # noqa: E402
 from layout import DEFAULT, placement_defines  # noqa: E402
 import hud_layouts  # noqa: E402
@@ -141,6 +140,11 @@ def main() -> int:
         sys.exit(f"missing Vulkan headers at {VULKAN_INC}")
     if not ZSTD_INC.is_dir():
         sys.exit(f"missing zstd headers at {ZSTD_INC}")
+    sdk = os.environ.get("WindowsSdkDir", "")
+    sdk_version = os.environ.get("WindowsSDKVersion", "").rstrip("\\/")
+    cppwinrt = Path(sdk) / "Include" / sdk_version / "cppwinrt"
+    if not sdk or not sdk_version or not (cppwinrt / "winrt" / "Windows.Gaming.Input.h").is_file():
+        sys.exit("Open a Visual Studio x64 Developer PowerShell with a Windows SDK containing C++/WinRT.")
     OUT.mkdir(parents=True, exist_ok=True)
     (OUT / "guest_layout.h").write_text("#pragma once\n" + placement_defines(DEFAULT), encoding="utf-8")
     (OUT / "hud_layouts.h").write_text(hud_layouts.header_text(), encoding="utf-8")
@@ -235,7 +239,7 @@ def main() -> int:
 
                 futs[pool.submit(compile_gnu)] = src
                 continue
-            lang = ["/std:c++20", "/EHsc"] if src.suffix == ".cpp" else ["/std:c17"]
+            lang = ["/std:c++20", "/EHsc", f"/I{cppwinrt}"] if src.suffix == ".cpp" else ["/std:c17"]
             futs[pool.submit(compile_one, src, out, flags + lang)] = src
         for fut in as_completed(futs):
             err = fut.result()

@@ -112,12 +112,18 @@ try {
         if (-not (Test-Path -LiteralPath $zstdLib)) { throw "missing $zstdLib" }
     } else {
         Invoke-Tool $clangCl (@($uwpFlags) + @("/Fo$staging/uwp_mem.obj", "$repo/runtime/platform/uwp_mem.c"))
+        Invoke-Tool $clangCl (@($uwpFlags) + @("/Fo$staging/prot_watch.obj", "$repo/runtime/platform/prot_watch.c"))
         Invoke-Tool $clangCl (@($uwpFlags) + @("/Fo$staging/uwp_sync.obj", "$repo/runtime/platform/uwp_sync.c"))
         Invoke-Tool $clangCl (@($uwpFlags) + @("/Fo$staging/uwp_fs.obj", "$repo/runtime/platform/uwp_fs.c"))
         Invoke-Tool $clangCl (@($uwpFlags) + @("/Fo$staging/win32_mem_scan.obj", "$repo/runtime/platform/win32_mem_scan.c"))
+        Invoke-Tool 'cl.exe' @(
+            '/nologo', '/std:c++20', '/EHsc', '/W4', '/O2', '/MT', '/c',
+            '/DUNICODE', '/D_UNICODE', '/DWINAPI_FAMILY=WINAPI_FAMILY_APP',
+            "/I$cppwinrt", "/Fo$staging/uwp_input.obj", "$repo/runtime/input/uwp_input.cpp"
+        )
         $linkObjs += @(
-            "$staging/uwp_mem.obj", "$staging/uwp_sync.obj", "$staging/uwp_fs.obj",
-            "$staging/win32_mem_scan.obj"
+            "$staging/uwp_mem.obj", "$staging/prot_watch.obj", "$staging/uwp_sync.obj",
+            "$staging/uwp_fs.obj", "$staging/win32_mem_scan.obj", "$staging/uwp_input.obj"
         )
     }
     # Response file: game+runtime objects blow past CreateProcess command-line limits.
@@ -143,6 +149,7 @@ try {
         $linkObjs
         '/link', '/SUBSYSTEM:WINDOWS', '/APPCONTAINER'
         'windowsapp.lib', 'd3d12.lib', 'dxgi.lib', 'bcrypt.lib'
+        $(if ($WithRuntime) { 'xaudio2.lib' })
         $(if ($WithRuntime) { "$repo/build/xbox-deps/zstd/lib/zstd.lib" })
     )) {
         if ($null -eq $item -or $item -eq '') { continue }

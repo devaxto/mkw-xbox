@@ -56,13 +56,13 @@ Measured on console:
 
 Logs: `LocalState/mkw.log`, `LocalState/host-report.txt`.
 
+From 0.4.18 the standalone host can check Xbox controllers before any game files are available. Hold **A** to brighten the background or tap **RB** to test vibration. The runtime build uses physical inputs by default. Automated runs can provide an explicit `MKW_INPUT_SCRIPT`.
+
 ```powershell
 # VsDevCmd x64, then:
 .\xboxhost\src\build.ps1 -WithRuntime
-# Kill a previous instance first if Device Portal returns single-instance.
-.\tools\xbox\deploy.ps1 -Appx build\xboxhost\XboxMkwHost-x64.appx -Cert build\xboxhost\XboxMkwHost.cer `
-  -Aumid 'PitStop.Xbox.MkwHost_ben61504xgtta!Host' `
-  -PackageFullName 'PitStop.Xbox.MkwHost_0.4.17.0_x64__ben61504xgtta' -SignIn -Launch
+# Close a previous instance if Device Portal reports that it is already running.
+.\tools\xbox\deploy.ps1 -Target Host -SignIn -Launch -PullReport
 ```
 
 `0.4.17`: soft 4K deswizzle/clear disabled — it OOM'd the 5 GiB Game budget (`commit heap … out of memory`) after ~1200 frames (black screen then crash). Host pulses colour again while `MKW_GPU=null`. Real pixels need a D3D12 `GfxBackend`.

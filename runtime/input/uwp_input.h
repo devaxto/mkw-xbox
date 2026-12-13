@@ -13,12 +13,13 @@ typedef struct {
     int16_t lx, ly, rx, ry;  // Positive Y is up.
 } UwpPadReading;
 
-// All calls are serialized by the runtime's input lock. Slots stay assigned
-// until disconnected; generation advances when the primary controller changes.
+// Slots stay assigned until disconnected; generation advances when the primary controller changes.
 uint32_t uwp_pad_update(uint32_t *primary_generation);
 int uwp_pad_read(int player, UwpPadReading *out);
 // A zero duration or two zero amplitudes cancels the pulse.
 int uwp_pad_rumble(int player, uint16_t low, uint16_t high, uint32_t ms, int triggers);
+// The UWP window may change focus on a different thread from the runtime's input poll.
+void uwp_pad_set_active(int active);
 
 #ifdef __cplusplus
 }

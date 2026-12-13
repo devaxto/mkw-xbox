@@ -1,4 +1,4 @@
-// UWP MKW host: platform/guest smokes, Game commit budget, then D3D12 present loop.
+// UWP MKW host: D3D12 present loop and platform/guest smokes.
 #include <windows.h>
 #include <d3d12.h>
 #include <dxgi1_4.h>
@@ -8,10 +8,10 @@
 #include <chrono>
 #include <cstddef>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
-#include <vector>
 
 #include <winrt/Windows.ApplicationModel.Core.h>
 #include <winrt/Windows.Foundation.h>
@@ -19,6 +19,8 @@
 #include <winrt/Windows.System.h>
 #include <winrt/Windows.UI.Core.h>
 
+#include "../../runtime/input/input.h"
+#include "../../runtime/input/uwp_input.h"
 #include "d3d12_pipeline.h"
 
 using namespace winrt;
@@ -26,7 +28,6 @@ using namespace Windows::ApplicationModel::Core;
 using namespace Windows::UI::Core;
 
 namespace {
-constexpr size_t kChunk = 64ull << 20;
 constexpr UINT BufferCount = 2;
 constexpr UINT Width = 1280, Height = 720;
 constexpr DXGI_FORMAT Format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -54,6 +55,8 @@ extern "C" void uwp_on_guest_present(uint64_t frame) {
 #endif
 
 void write_report(std::string const& text, DWORD disposition) {
+    static std::mutex report_mutex;
+    std::lock_guard lock{report_mutex};
     try {
         auto const folder = Windows::Storage::ApplicationData::Current().LocalFolder().Path();
         auto const path = folder + L"\\host-report.txt";
@@ -69,7 +72,7 @@ void write_report(std::string const& text, DWORD disposition) {
     }
 }
 
-bool write_boot() {
+void write_boot() {
     char smoke[512]{};
     char guest[768]{};
     char sync[256]{};
@@ -86,10 +89,7 @@ bool write_boot() {
     // Prefer loose ExeFS (decompressed); fall back to raw entries inside the .nup.
     int const bootOk = uwp_boot_exefs(localDir.c_str(), boot, sizeof boot);
     std::ostringstream report;
-    report << "host=xbox-mkw-bringup\n"
-           << "phase=boot\n"
-           << "mkw_uwp_native=1\n"
-           << "dump_pc_nup=E:/mariokartiteworld/Mario Kart World + Update 1.8.0/Mario Kart World + Update 1.8.0.nup\n"
+    report << "phase=boot\n"
            << "app_memory_limit_bytes=" << Windows::System::MemoryManager::AppMemoryUsageLimit() << '\n'
            << "app_memory_usage_bytes=" << Windows::System::MemoryManager::AppMemoryUsage() << '\n'
            << smoke << guest << sync << fs << dump << boot;
@@ -99,12 +99,12 @@ bool write_boot() {
     if (!fsOk) report << "uwp_fs_smoke_ok=0\n";
     if (!dumpOk) report << "dump_nup_ok=0\n";
     if (!bootOk) report << "boot_exefs_ok=0\n";
-    write_report(report.str(), CREATE_ALWAYS);
-#if defined(MKW_UWP_RUNTIME)
+    write_report(report.str(), OPEN_ALWAYS);
     if (bootOk) {
-        // Smoke map occupies desktop guest VA; free it so the real loader can reserve it.
+        // The smoke map is only needed for the diagnostic.
         uwp_boot_exefs_release();
         write_report("boot_exefs_released=1\n", OPEN_ALWAYS);
+#if defined(MKW_UWP_RUNTIME)
         char const *exefs = "D:\\DevelopmentFiles\\mkw\\exefs";
         char const *romfs = "D:\\DevelopmentFiles\\mkw\\mkw.nup";
         std::string profile = localDir + "\\profile";
@@ -118,53 +118,8 @@ bool write_boot() {
             g_rt_alive = 0;
         });
         g_rt_thread.detach();
-    }
 #endif
-    return bootOk != 0;
-}
-
-void write_commit_budget(CoreDispatcher const& dispatcher) {
-    SYSTEM_INFO info{};
-    GetSystemInfo(&info);
-    size_t const gran = info.dwAllocationGranularity ? info.dwAllocationGranularity : 65536;
-    size_t const chunk = (kChunk + gran - 1) / gran * gran;
-
-    std::vector<void*> blocks;
-    size_t committed = 0;
-    DWORD fail = 0;
-    for (;;) {
-        dispatcher.ProcessEvents(CoreProcessEventsOption::ProcessAllIfPresent);
-        uint64_t const before = Windows::System::MemoryManager::AppMemoryUsage();
-        uint64_t const limit = Windows::System::MemoryManager::AppMemoryUsageLimit();
-        if (before + chunk > limit) break;
-        void* block = VirtualAllocFromApp(nullptr, chunk, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-        if (!block) {
-            fail = GetLastError();
-            break;
-        }
-        auto* bytes = static_cast<volatile unsigned char*>(block);
-        for (size_t off = 0; off < chunk; off += 4096) {
-            bytes[off] = 1;
-            if ((off & ((1u << 20) - 1)) == 0) {
-                dispatcher.ProcessEvents(CoreProcessEventsOption::ProcessAllIfPresent);
-            }
-        }
-        blocks.push_back(block);
-        committed += chunk;
     }
-
-    std::ostringstream report;
-    report << "phase=memory_commit\n"
-           << "commit_chunk_bytes=" << chunk << '\n'
-           << "commit_blocks=" << blocks.size() << '\n'
-           << "commit_total_bytes=" << committed << '\n'
-           << "commit_fail_win32=" << fail << '\n'
-           << "app_memory_usage_after_bytes=" << Windows::System::MemoryManager::AppMemoryUsage() << '\n';
-    for (void* block : blocks) VirtualFree(block, 0, MEM_RELEASE);
-    dispatcher.ProcessEvents(CoreProcessEventsOption::ProcessAllIfPresent);
-    report << "freed=1\n"
-           << "app_memory_usage_freed_bytes=" << Windows::System::MemoryManager::AppMemoryUsage() << '\n';
-    write_report(report.str(), OPEN_ALWAYS);
 }
 
 struct Frame {
@@ -254,7 +209,7 @@ struct Renderer {
         if (status != WAIT_OBJECT_0) throw_hresult(HRESULT_FROM_WIN32(ERROR_TIMEOUT));
     }
 
-    void present() {
+    void present(bool padA) {
         UINT const index = swap->GetCurrentBackBufferIndex();
         auto& frame = frames[index];
         wait_for_gpu(frame.submitted);
@@ -268,16 +223,11 @@ struct Renderer {
         barrier.Transition = {frame.buffer.get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
             D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET};
         commands->ResourceBarrier(1, &barrier);
+        float clear[4] = {0.02f, padA ? 0.62f : 0.35f, 0.12f, 1.0f};
         // Soft 4K deswizzle OOM'd the 5 GiB Game budget; pulse colour while MKW_GPU=null.
 #if defined(MKW_UWP_RUNTIME)
         uint64_t const guest_n = g_guest_presents.load(std::memory_order_relaxed);
-        float clear[4];
-        if (guest_n == 0) {
-            clear[0] = 0.02f;
-            clear[1] = 0.35f;
-            clear[2] = 0.12f;
-            clear[3] = 1.0f;
-        } else {
+        if (guest_n != 0) {
             unsigned band = static_cast<unsigned>((guest_n / 60u) % 6u);
             float const hues[6][3] = {
                 {0.85f, 0.12f, 0.18f}, {0.90f, 0.45f, 0.08f}, {0.15f, 0.55f, 0.20f},
@@ -286,10 +236,7 @@ struct Renderer {
             clear[0] = hues[band][0];
             clear[1] = hues[band][1];
             clear[2] = hues[band][2];
-            clear[3] = 1.0f;
         }
-#else
-        float const clear[] = {0.02f, 0.35f, 0.12f, 1.0f};
 #endif
         auto const rtv = target(index);
         commands->ClearRenderTargetView(rtv, clear, 0, nullptr);
@@ -328,46 +275,84 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
     CoreWindow window{nullptr};
     CoreWindow::Closed_revoker closedEvent;
     CoreWindow::VisibilityChanged_revoker visibilityEvent;
+    CoreWindow::Activated_revoker activationEvent;
     std::unique_ptr<Renderer> renderer;
     bool closed = false;
     bool visible = true;
-    bool booted = false;
+    bool focused = true;
     bool presented = false;
-    bool exefsMapped = false;
     FrameTimes frameTimes{};
     std::size_t sampleCount = 0;
 
     IFrameworkView CreateView() { return *this; }
     void Initialize(CoreApplicationView const&) {}
     void Load(hstring const&) {}
-    void Uninitialize() { renderer.reset(); }
+    void Uninitialize() {
+        uwp_pad_set_active(0);
+        renderer.reset();
+    }
+
+    void update_input_focus() { uwp_pad_set_active(visible && focused && !closed); }
 
     void SetWindow(CoreWindow const& value) {
         window = value;
-        closedEvent = window.Closed(auto_revoke, [this](auto&&, auto&&) { closed = true; });
+        closedEvent = window.Closed(auto_revoke, [this](auto&&, auto&&) {
+            closed = true;
+            update_input_focus();
+        });
         visibilityEvent =
             window.VisibilityChanged(auto_revoke, [this](auto&&, VisibilityChangedEventArgs const& args) {
                 visible = args.Visible();
+                update_input_focus();
+            });
+        activationEvent =
+            window.Activated(auto_revoke, [this](auto&&, WindowActivatedEventArgs const& args) {
+                focused = args.WindowActivationState() != CoreWindowActivationState::Deactivated;
+                update_input_focus();
             });
         window.Activate();
         visible = window.Visible();
+        update_input_focus();
     }
+
+#if !defined(MKW_UWP_RUNTIME)
+    uint32_t reportedPads = UINT32_MAX;
+    uint32_t heldShoulders = 0;
+
+    bool read_probe_pads() {
+        uint32_t generation;
+        uint32_t const connected = uwp_pad_update(&generation);
+        if (connected != reportedPads) {
+            reportedPads = connected;
+            write_report("gamepad_mask=" + std::to_string(connected) + "\n", OPEN_ALWAYS);
+        }
+        bool padA = false;
+        uint32_t shoulders = 0;
+        for (int player = 0; player < INPUT_MAX_PLAYERS; ++player) {
+            uint32_t const bit = 1u << player;
+            UwpPadReading reading{};
+            if (!(connected & bit) || !uwp_pad_read(player, &reading)) continue;
+            padA = padA || reading.down[PAD_SOUTH];
+            if (!reading.down[PAD_R]) continue;
+            shoulders |= bit;
+            if (heldShoulders & bit) continue;
+            bool const started = uwp_pad_rumble(player, 32768, 32768, 200, 1) != 0;
+            write_report("gamepad_" + std::to_string(player + 1) + "_rumble=" + (started ? "ok\n" : "fail\n"),
+                         OPEN_ALWAYS);
+        }
+        heldShoulders = shoulders;
+        return padA;
+    }
+#endif
 
     void Run() {
         auto const dispatcher = window.Dispatcher();
+        write_report("host=xbox-mkw-bringup\nmkw_uwp_native=1\n", CREATE_ALWAYS);
         try {
             while (!closed) {
                 dispatcher.ProcessEvents(visible ? CoreProcessEventsOption::ProcessAllIfPresent
                                                  : CoreProcessEventsOption::ProcessOneAndAllPending);
                 if (!visible || closed) continue;
-
-                if (!booted) {
-                    booted = true;
-                    exefsMapped = write_boot();
-                    // Keep the Game 5 GiB headroom for guest modules — skip the old commit stress once ExeFS is mapped.
-                    if (!exefsMapped) write_commit_budget(dispatcher);
-                    else write_report("phase=memory_commit\ncommit_skipped=exefs_mapped\n", OPEN_ALWAYS);
-                }
 
                 if (!renderer) {
                     renderer = std::make_unique<Renderer>();
@@ -376,7 +361,11 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
                 }
 
                 auto const start = std::chrono::steady_clock::now();
-                renderer->present();
+                bool padA = false;
+#if !defined(MKW_UWP_RUNTIME)
+                padA = read_probe_pads();
+#endif
+                renderer->present(padA);
 #if defined(MKW_UWP_RUNTIME)
                 {
                     static uint64_t lastGuest;
@@ -392,6 +381,8 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
                 if (!presented) {
                     presented = true;
                     write_report("first_present=ok\n", OPEN_ALWAYS);
+                    // Report D3D12 startup before touching optional game files.
+                    write_boot();
                     continue;
                 }
                 if (sampleCount < frameTimes.size()) {
@@ -411,7 +402,6 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
 #if defined(MKW_UWP_RUNTIME)
                         report << "rt_alive=" << g_rt_alive.load() << '\n'
                                << "guest_presents=" << g_guest_presents.load() << '\n';
-                        if (char const *rt = uwp_rt_last_report()) report << rt;
 #endif
                         write_report(report.str(), OPEN_ALWAYS);
                     }

@@ -26,7 +26,7 @@ bool has_apartment() {
     return SUCCEEDED(apartment.result) || apartment.result == RPC_E_CHANGED_MODE;
 }
 
-// The timer may run while the input thread updates the same slot.
+// Window focus and vibration timers can change the same slot as the input poll.
 SRWLOCK slots_lock = SRWLOCK_INIT;
 struct SlotLock {
     SlotLock() { AcquireSRWLockExclusive(&slots_lock); }
@@ -54,6 +54,7 @@ struct Slot {
 std::array<Slot, INPUT_MAX_PLAYERS> slots{};
 uint32_t primary_generation;
 ULONGLONG rescan_at;
+bool input_active = true;
 
 bool apply_vibration(Slot &slot, GamepadVibration const &value) {
     auto const &old = slot.applied;
@@ -126,9 +127,9 @@ UwpPadReading uwp_pad_decode(const GamepadReading &reading) {
 }
 
 uint32_t uwp_pad_update(uint32_t *generation) {
+    SlotLock lock;
     ULONGLONG now = GetTickCount64();
-    if (now >= rescan_at && has_apartment()) {
-        SlotLock lock;
+    if (input_active && now >= rescan_at && has_apartment()) {
         auto primary = slots[0].pad;
         try {
             auto connected = Gamepad::Gamepads();
@@ -158,13 +159,17 @@ uint32_t uwp_pad_update(uint32_t *generation) {
 
 int uwp_pad_read(int player, UwpPadReading *out) {
     *out = {};
-    if (player < 0 || player >= INPUT_MAX_PLAYERS || !slots[player].pad || !has_apartment()) return 0;
+    if (player < 0 || player >= INPUT_MAX_PLAYERS) return 0;
+    SlotLock lock;
+    auto &slot = slots[player];
+    if (!slot.pad) return 0;
+    if (!input_active) return 1;   // Neutral sample with the same player assignment.
+    if (!has_apartment()) return 0;
     try {
-        *out = uwp_pad_decode(slots[player].pad.GetCurrentReading());
+        *out = uwp_pad_decode(slot.pad.GetCurrentReading());
         return 1;
     } catch (winrt::hresult_error const &) {
-        SlotLock lock;
-        detach(slots[player]);
+        detach(slot);
         if (player == 0) ++primary_generation;
         rescan_at = 0;
         return 0;
@@ -180,10 +185,10 @@ GamepadVibration uwp_pad_vibration(uint16_t low, uint16_t high, bool triggers) {
 }
 
 int uwp_pad_rumble(int player, uint16_t low, uint16_t high, uint32_t ms, int triggers) {
-    if (player < 0 || player >= INPUT_MAX_PLAYERS || !has_apartment()) return 0;
+    if (player < 0 || player >= INPUT_MAX_PLAYERS) return 0;
     SlotLock lock;
     auto &slot = slots[player];
-    if (!slot.pad) return 0;
+    if (!input_active || !slot.pad || !has_apartment()) return 0;
     if (!ms || (!low && !high)) return stop_vibration(slot);
     if (!slot.vibration_timer) slot.vibration_timer = CreateThreadpoolTimer(expire_vibration, &slot, nullptr);
     if (!slot.vibration_timer || !apply_vibration(slot, uwp_pad_vibration(low, high, triggers != 0))) return 0;
@@ -192,4 +197,16 @@ int uwp_pad_rumble(int player, uint16_t low, uint16_t high, uint32_t ms, int tri
     // Keep an earlier wakeup when a stream of commands extends the pulse.
     if (!slot.timer_deadline || slot.vibration_deadline < slot.timer_deadline) arm_vibration_timer(slot, now);
     return 1;
+}
+
+void uwp_pad_set_active(int active) {
+    SlotLock lock;
+    bool const enabled = active != 0;
+    if (enabled == input_active) return;
+    input_active = enabled;
+    rescan_at = 0;
+    if (!enabled && has_apartment()) {
+        for (auto &slot : slots)
+            if (slot.pad) (void)stop_vibration(slot);
+    }
 }

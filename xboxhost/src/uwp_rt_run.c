@@ -42,7 +42,6 @@ int uwp_rt_run(char const *exefs, char const *romfs, char const *profile) {
     plat_setenv("MKW_BOOT_SCREEN", "0");
     plat_setenv("MKW_NO_LAUNCHER", "1");
     plat_setenv("MKW_SKIP_MOVIES", "1");
-    // Title looks "stuck" on null GPU (no pixels). Absolute-tick A mash (no seq_nodes.tsv needed on the APPX).
     plat_setenv("MKW_SEED", "1");
     plat_setenv("MKW_HANG_WATCH", "30");
     plat_setenv("MKW_ACQUIRE_GPU", "0");
@@ -59,25 +58,11 @@ int uwp_rt_run(char const *exefs, char const *romfs, char const *profile) {
         .gpu = "null",
         // boot=0: keep going past nvnBootstrapLoader on the null GPU (menu bring-up).
         .boot = 0,
-        .seconds = 0,  // keep running; absolute A mash advances title without seqwatch
+        .seconds = 0,
     };
     cfg.profile_base = cfg.profile;
     player_active_dir(cfg.profile, player_profile, sizeof player_profile);
     cfg.profile = player_profile;
-
-    // Mash A early and often so TitleWait / confirms advance without seq_nodes (null GPU).
-    {
-        char script_path[PLAT_PATH_MAX];
-        snprintf(script_path, sizeof script_path, "%s\\press-a.txt", cfg.profile_base);
-        FILE *sf = fopen(script_path, "wb");
-        if (sf) {
-            fputs("# UWP null-GPU: A mash from tick 30 (no seq_nodes on APPX)\n", sf);
-            for (int t = 30; t < 60 * 60 * 15; t += 45) fprintf(sf, "%d A 10\n", t);
-            fclose(sf);
-            plat_setenv("MKW_INPUT_SCRIPT", script_path);
-            rt_log("uwp_rt: MKW_INPUT_SCRIPT=%s (A every 45 ticks)", script_path);
-        }
-    }
 
     snprintf(g_report, sizeof g_report, "uwp_rt=start exefs=%s romfs=%s gpu=null\n", cfg.exefs, cfg.romfs);
     rt_log("uwp_rt: calling rt_boot (MKW_GPU=null)");
