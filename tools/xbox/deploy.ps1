@@ -1,4 +1,4 @@
-# Deploy a signed APPX (+ .cer) to Xbox Device Portal, optionally launch it and pull its LocalState report.
+# Deploy a signed APPX to Xbox Device Portal, optionally launch it and pull its LocalState report.
 #   powershell -NoProfile -File tools/xbox/deploy.ps1 -Target Host -Launch -PullReport
 # Env overrides: XBOX_HOST, XBOX_USER, XBOX_PASSWORD
 param(
@@ -30,7 +30,9 @@ if ($defaultAppx) { $Appx = Join-Path $repo "build/$($layout.Folder)/$($layout.S
 if (-not $NoInstall -and -not (Test-Path -LiteralPath $Appx -PathType Leaf)) {
     throw "APPX not found: $Appx"
 }
-if (-not $Cert) { $Cert = ($Appx -replace '(?:-x64)?\.appx$', '.cer') }
+if (-not $NoInstall -and $Cert -and -not (Test-Path -LiteralPath $Cert -PathType Leaf)) {
+    throw "Certificate not found: $Cert"
+}
 
 if (($Launch -and -not $Aumid) -or ($PullReport -and -not $PackageFullName)) {
     if (Test-Path -LiteralPath $Appx -PathType Leaf) {
@@ -113,13 +115,9 @@ if ($SignIn) {
 }
 
 if (-not $NoInstall) {
-    $hasCert = $Cert -ne $Appx -and (Test-Path -LiteralPath $Cert -PathType Leaf)
-    if ($hasCert) {
-        [void](Invoke-XboxCurl -UseAutoAuth $true -CurlArguments @('-X', 'POST', '-F', "file=@$Cert", "$base/api/app/packagemanager/certificate"))
-    }
     $name = [uri]::EscapeDataString([IO.Path]::GetFileName($Appx))
     $installArgs = @('-X', 'POST', '-F', "file=@$Appx")
-    if ($hasCert) { $installArgs += @('-F', "file=@$Cert") }
+    if ($Cert) { $installArgs += @('-F', "file=@$Cert") }
     $installArgs += "$base/api/app/packagemanager/package?package=$name"
     $upload = Invoke-XboxCurl -UseAutoAuth $true -CurlArguments $installArgs
     if ($upload.Body) { Write-Host $upload.Body }
@@ -138,7 +136,12 @@ if (-not $NoInstall) {
 
 if ($Launch) {
     $b64 = [uri]::EscapeDataString([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($Aumid)))
-    $launchOut = Invoke-XboxCurl -UseAutoAuth $true -CurlArguments @('-X', 'POST', '-H', 'Content-Length: 0', "$base/api/taskmanager/app?appid=$b64")
+    $launchUrl = "$base/api/taskmanager/app?appid=$b64"
+    if ($PackageFullName) {
+        $packageB64 = [uri]::EscapeDataString([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($PackageFullName)))
+        $launchUrl += "&package=$packageB64"
+    }
+    $launchOut = Invoke-XboxCurl -UseAutoAuth $true -CurlArguments @('-X', 'POST', '-H', 'Content-Length: 0', $launchUrl)
     if ($launchOut.Body) { Write-Host $launchOut.Body }
     Write-Host "Launched $Aumid"
 }

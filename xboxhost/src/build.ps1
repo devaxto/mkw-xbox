@@ -126,37 +126,41 @@ try {
             "$staging/uwp_fs.obj", "$staging/win32_mem_scan.obj", "$staging/uwp_input.obj"
         )
     }
-    # Response file: game+runtime objects blow past CreateProcess command-line limits.
-    # Quote every path that may contain spaces (Program Files, user folders).
-    function Quote-Rsp([string] $value) {
-        if ($value -match '[\s"]' -or $value -match '[\\/]') {
-            if ($value.StartsWith('/') -and $value.Length -gt 2 -and $value[2] -eq ':' -eq $false) {
-                # Keep short flags like /MT unquoted; quote /Ipath and /Fopath when needed.
-            }
-        }
-        if ($value -match '\s') { return '"' + ($value -replace '"', '""') + '"' }
-        return $value
-    }
-    $rsp = Join-Path $staging 'link.rsp'
-    $rspLines = [System.Collections.Generic.List[string]]::new()
-    foreach ($item in @(
-        '/nologo', '/std:c++20', '/EHsc', '/W4', '/O2', '/MT'
-        $hostDefines
-        "/I$cppwinrt", "/I$staging", "/I$PSScriptRoot"
-        $(if ($WithRuntime) { "/I$repo/runtime/platform" })
-        "/Fo$staging/host.obj", "/Fe$layout/XboxMkwHost.exe"
+    $hostObj = Join-Path $staging 'host.obj'
+    $hostExe = Join-Path $layout 'XboxMkwHost.exe'
+    $compilerArgs = @('/nologo', '/std:c++20', '/EHsc', '/W4', '/O2', '/MT', '/c') + $hostDefines + @(
+        "/I$cppwinrt", "/I$staging", "/I$PSScriptRoot", "/Fo$hostObj",
         "$PSScriptRoot/host.cpp"
-        $linkObjs
-        '/link', '/SUBSYSTEM:WINDOWS', '/APPCONTAINER'
+    )
+    if ($WithRuntime) { $compilerArgs += "/I$repo/runtime/platform" }
+    Invoke-Tool 'cl.exe' $compilerArgs
+
+    # cl.exe can ignore linker flags after /link inside its response file.
+    # Invoke link.exe directly because all runtime object paths exceed the process command-line limit.
+    $rsp = Join-Path $staging 'link.rsp'
+    $linkArgs = @(
+        '/NOLOGO', '/MACHINE:X64', '/SUBSYSTEM:WINDOWS', '/APPCONTAINER', "/OUT:$hostExe", $hostObj,
         'windowsapp.lib', 'd3d12.lib', 'dxgi.lib', 'bcrypt.lib'
-        $(if ($WithRuntime) { 'xaudio2.lib' })
-        $(if ($WithRuntime) { "$repo/build/xbox-deps/zstd/lib/zstd.lib" })
-    )) {
-        if ($null -eq $item -or $item -eq '') { continue }
-        [void]$rspLines.Add((Quote-Rsp ([string]$item)))
+    ) + $linkObjs
+    if ($WithRuntime) { $linkArgs += @('xaudio2.lib', $zstdLib) }
+    $rspLines = foreach ($item in $linkArgs) {
+        if ($item -match '\s') { '"' + $item + '"' } else { $item }
     }
     $rspLines | Set-Content -LiteralPath $rsp -Encoding ascii
-    Invoke-Tool 'cl.exe' @("@$rsp")
+    Invoke-Tool 'link.exe' @("@$rsp")
+
+    # Read Subsystem and DllCharacteristics from the PE optional header.
+    $pe = [IO.BinaryReader]::new([IO.File]::OpenRead($hostExe))
+    try {
+        $pe.BaseStream.Position = 0x3c
+        $pe.BaseStream.Position = $pe.ReadUInt32() + 24 + 68
+        $subsystem = $pe.ReadUInt16()
+        $characteristics = $pe.ReadUInt16()
+        if ($subsystem -ne 2 -or -not ($characteristics -band 0x1000)) {
+            throw 'XboxMkwHost.exe must use the Windows GUI subsystem and AppContainer.'
+        }
+    } finally { $pe.Dispose() }
+
     $temporaryPackage = Join-Path $staging 'XboxMkwHost-x64.appx'
     Invoke-Tool "$tools/MakeAppx.exe" @('pack', '/d', $layout, '/p', $temporaryPackage)
 
