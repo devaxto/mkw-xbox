@@ -16,4 +16,4 @@ Set `XBOX_HOST`, `XBOX_USER` and `XBOX_PASSWORD` to your Device Portal settings 
 
 The Xbox workflow uploads the signed standalone APPX and its test certificate together as the `XboxMkwHost-x64` artifact.
 
-On Xbox, hold **A** on any controller to brighten the background or press **RB** for a short vibration test. The report lists the connected controller slots as `gamepad_mask` and records each vibration request. Open the Guide during a test, return to the host, then reconnect a controller and repeat.
+On Xbox, hold **A** on any controller to brighten the background or press **RB** for a short vibration test. The report lists the connected controller slots as `gamepad_mask` and records each vibration request. Open the Guide during a test, return to the host, then reconnect a controller and repeat. Suspend and resume from Dev Home to check that the host resumes presenting. The report records the suspend, resume and any D3D12 device recovery.

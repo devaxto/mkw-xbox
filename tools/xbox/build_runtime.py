@@ -72,6 +72,8 @@ DIR_EXCLUDE = {
 
 
 def keep_source(path: Path) -> bool:
+    if path.suffix not in {".c", ".cpp"}:
+        return False
     rel = path.relative_to(ROOT)
     parts = rel.parts
     if parts[:3] in DIR_EXCLUDE or parts[:2] in {("runtime", "probes")}:
@@ -98,9 +100,9 @@ def keep_source(path: Path) -> bool:
     # ImGui / menu overlay not used with MKW_GPU=null boot screen off
     if "imgui" in path.name.lower():
         return False
-    if parts[:3] == ("runtime", "ui", "menu") and path.suffix in {".c", ".cpp"}:
+    if parts[:3] == ("runtime", "ui", "menu"):
         return False
-    return path.suffix in {".c", ".cpp"}
+    return True
 
 
 def sources() -> list[Path]:

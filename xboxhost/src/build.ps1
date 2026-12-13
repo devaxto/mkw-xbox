@@ -95,7 +95,7 @@ try {
         )
         $rtObjs = @(Get-ChildItem "$repo/build/xbox-rt-obj/*.obj" -ErrorAction Stop |
             Where-Object {
-                (Test-Path ($_.FullName + '.ok')) -and ($rtSkip -notcontains $_.Name)
+                $_.Name -notlike '*.h.obj' -and (Test-Path ($_.FullName + '.ok')) -and ($rtSkip -notcontains $_.Name)
             } | ForEach-Object FullName)
         $gameObjs = @(Get-ChildItem "$repo/build/xbox-game-obj/*.obj" -ErrorAction Stop |
             Where-Object { $_.Name -notlike 'test.*' -and (Test-Path ($_.FullName + '.ok')) } |

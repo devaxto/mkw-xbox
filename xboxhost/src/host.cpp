@@ -13,6 +13,7 @@
 #include <string>
 #include <thread>
 
+#include <winrt/Windows.ApplicationModel.h>
 #include <winrt/Windows.ApplicationModel.Core.h>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Storage.h>
@@ -212,6 +213,7 @@ struct Renderer {
     void present(bool padA) {
         UINT const index = swap->GetCurrentBackBufferIndex();
         auto& frame = frames[index];
+        stage = "Wait for back buffer";
         wait_for_gpu(frame.submitted);
         stage = "Reset / record frame";
         auto* commands = frame.commands.get();
@@ -262,6 +264,7 @@ struct Renderer {
         ID3D12CommandList* submitted[] = {commands};
         queue->ExecuteCommandLists(1, submitted);
         HRESULT const result = swap->Present(1, 0);
+        stage = "Signal GPU fence";
         check_hresult(queue->Signal(fence.get(), ++fenceValue));
         frame.submitted = fenceValue;
         stage = "Present";
@@ -269,6 +272,19 @@ struct Renderer {
     }
 
     void drain() { wait_for_gpu(fenceValue); }
+
+    void pause() {
+        ULONGLONG const deadline = GetTickCount64() + 100;
+        // Avoid leaving a pending event registration when the suspend deadline expires.
+        UINT64 completed = fence->GetCompletedValue();
+        while (completed < fenceValue && GetTickCount64() < deadline) {
+            Sleep(1);
+            completed = fence->GetCompletedValue();
+        }
+        if (completed == UINT64_MAX) write_report("suspend_gpu=device_removed\n", OPEN_ALWAYS);
+        else if (completed < fenceValue) write_report("suspend_gpu=busy\n", OPEN_ALWAYS);
+        else write_report("suspend_gpu=idle\n", OPEN_ALWAYS);
+    }
 };
 
 struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
@@ -276,10 +292,15 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
     CoreWindow::Closed_revoker closedEvent;
     CoreWindow::VisibilityChanged_revoker visibilityEvent;
     CoreWindow::Activated_revoker activationEvent;
+    CoreApplication::Suspending_revoker suspendingEvent;
+    CoreApplication::Resuming_revoker resumingEvent;
     std::unique_ptr<Renderer> renderer;
     bool closed = false;
     bool visible = true;
     bool focused = true;
+    bool suspended = false;
+    bool checkDeviceOnResume = false;
+    bool recoveredDevice = false;
     bool presented = false;
     FrameTimes frameTimes{};
     std::size_t sampleCount = 0;
@@ -288,11 +309,28 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
     void Initialize(CoreApplicationView const&) {}
     void Load(hstring const&) {}
     void Uninitialize() {
+        resumingEvent.revoke();
+        suspendingEvent.revoke();
         uwp_pad_set_active(0);
         renderer.reset();
     }
 
-    void update_input_focus() { uwp_pad_set_active(visible && focused && !closed); }
+    void update_input_focus() { uwp_pad_set_active(visible && focused && !closed && !suspended); }
+
+    void on_suspending() {
+        suspended = true;
+        update_input_focus();
+        write_report("lifecycle=suspending\n", OPEN_ALWAYS);
+        if (renderer && renderer->fence) renderer->pause();
+    }
+
+    void on_resuming() {
+        suspended = false;
+        checkDeviceOnResume = true;
+        recoveredDevice = false;
+        update_input_focus();
+        write_report("lifecycle=resuming\n", OPEN_ALWAYS);
+    }
 
     void SetWindow(CoreWindow const& value) {
         window = value;
@@ -310,6 +348,33 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
                 focused = args.WindowActivationState() != CoreWindowActivationState::Deactivated;
                 update_input_focus();
             });
+        auto const dispatcher = window.Dispatcher();
+        auto const weak = get_weak();
+        suspendingEvent = CoreApplication::Suspending(auto_revoke,
+            [dispatcher, weak](auto const&, Windows::ApplicationModel::SuspendingEventArgs const& args) {
+                if (dispatcher.HasThreadAccess()) {
+                    if (auto self = weak.get()) self->on_suspending();
+                    return;
+                }
+                auto const deferral = args.SuspendingOperation().GetDeferral();
+                try {
+                    dispatcher.RunAsync(CoreDispatcherPriority::High, [weak, deferral] {
+                        if (auto self = weak.get()) self->on_suspending();
+                        deferral.Complete();
+                    });
+                } catch (hresult_error const&) {
+                    deferral.Complete();
+                }
+            });
+        resumingEvent = CoreApplication::Resuming(auto_revoke, [dispatcher, weak](auto const&, auto const&) {
+            if (dispatcher.HasThreadAccess()) {
+                if (auto self = weak.get()) self->on_resuming();
+                return;
+            }
+            dispatcher.RunAsync(CoreDispatcherPriority::High, [weak] {
+                if (auto self = weak.get()) self->on_resuming();
+            });
+        });
         window.Activate();
         visible = window.Visible();
         update_input_focus();
@@ -345,14 +410,36 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
     }
 #endif
 
+    bool present_frame(bool padA) {
+        try {
+            if (checkDeviceOnResume) {
+                checkDeviceOnResume = false;
+                renderer->stage = "Validate D3D12 device after resume";
+                if (FAILED(renderer->device->GetDeviceRemovedReason())) throw_hresult(DXGI_ERROR_DEVICE_REMOVED);
+            }
+            renderer->present(padA);
+            return true;
+        } catch (hresult_error const& error) {
+            if (recoveredDevice || !recoverable_device_error(error.code().value)) throw;
+            recoveredDevice = true;
+            write_report("device_recovery=started\n", OPEN_ALWAYS);
+            renderer.reset();   // Release the old swap chain before using the same CoreWindow again.
+            renderer = std::make_unique<Renderer>();
+            renderer->open(window);
+            renderer->present(padA);
+            write_report("device_recovery=ok\n", OPEN_ALWAYS);
+            return false;
+        }
+    }
+
     void Run() {
         auto const dispatcher = window.Dispatcher();
         write_report("host=xbox-mkw-bringup\nmkw_uwp_native=1\n", CREATE_ALWAYS);
         try {
             while (!closed) {
-                dispatcher.ProcessEvents(visible ? CoreProcessEventsOption::ProcessAllIfPresent
-                                                 : CoreProcessEventsOption::ProcessOneAndAllPending);
-                if (!visible || closed) continue;
+                dispatcher.ProcessEvents(visible && !suspended ? CoreProcessEventsOption::ProcessAllIfPresent
+                                                               : CoreProcessEventsOption::ProcessOneAndAllPending);
+                if (!visible || suspended || closed) continue;
 
                 if (!renderer) {
                     renderer = std::make_unique<Renderer>();
@@ -365,7 +452,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
 #if !defined(MKW_UWP_RUNTIME)
                 padA = read_probe_pads();
 #endif
-                renderer->present(padA);
+                bool const steadyFrame = present_frame(padA);
 #if defined(MKW_UWP_RUNTIME)
                 {
                     static uint64_t lastGuest;
@@ -385,7 +472,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
                     write_boot();
                     continue;
                 }
-                if (sampleCount < frameTimes.size()) {
+                if (steadyFrame && sampleCount < frameTimes.size()) {
                     frameTimes[sampleCount++] =
                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
                     if (sampleCount == frameTimes.size()) {
