@@ -40,10 +40,20 @@ struct VertexElement {
     bool operator==(VertexElement const&) const = default;
 };
 
+struct BlendKey {
+    D3D12_BLEND src_rgb = D3D12_BLEND_ONE, dst_rgb = D3D12_BLEND_ZERO;
+    D3D12_BLEND src_alpha = D3D12_BLEND_ONE, dst_alpha = D3D12_BLEND_ZERO;
+    D3D12_BLEND_OP op_rgb = D3D12_BLEND_OP_ADD, op_alpha = D3D12_BLEND_OP_ADD;
+    uint8_t mask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    bool enabled = false;
+    bool operator==(BlendKey const&) const = default;
+};
+
 struct PipelineKey {
     DXGI_FORMAT color, depth;
     uint32_t depth_compare, depth_write;
     std::array<VertexElement, UWP_D3D12_VERTEX_SLOTS> elements{};
+    BlendKey blend{};
     bool operator==(PipelineKey const&) const = default;
 };
 
@@ -292,6 +302,37 @@ HRESULT create_replay_root(ID3D12Device& device, PipelineVariant const* variant,
     return create_root_signature(device, signature, root);
 }
 
+D3D12_BLEND alpha_factor(uint8_t factor) {
+    // The alpha slot accepts the scalar equivalents of color factors.
+    switch (factor) {
+    case UWP_BLEND_SRC_COLOR: return D3D12_BLEND_SRC_ALPHA;
+    case UWP_BLEND_INV_SRC_COLOR: return D3D12_BLEND_INV_SRC_ALPHA;
+    case UWP_BLEND_DST_COLOR: return D3D12_BLEND_DEST_ALPHA;
+    case UWP_BLEND_INV_DST_COLOR: return D3D12_BLEND_INV_DEST_ALPHA;
+    case UWP_BLEND_SRC_ALPHA_SAT: return D3D12_BLEND_ONE;
+    default: return static_cast<D3D12_BLEND>(factor);
+    }
+}
+
+bool blend_state(UwpD3D12Draw const& draw, BlendKey& key) {
+    if (draw.color_write_mask > D3D12_COLOR_WRITE_ENABLE_ALL) return false;
+    key.mask = draw.color_write_mask;
+    auto const& blend = draw.blend;
+    if (!blend.enabled) return true;
+    const auto valid = [](uint8_t factor) { return factor >= UWP_BLEND_ZERO && factor <= UWP_BLEND_SRC_ALPHA_SAT; };
+    if (!valid(blend.src_rgb) || !valid(blend.dst_rgb) || !valid(blend.src_alpha) || !valid(blend.dst_alpha)
+        || blend.op_rgb < UWP_BLEND_ADD || blend.op_rgb > UWP_BLEND_MAX
+        || blend.op_alpha < UWP_BLEND_ADD || blend.op_alpha > UWP_BLEND_MAX) return false;
+    key.enabled = true;
+    key.src_rgb = static_cast<D3D12_BLEND>(blend.src_rgb);
+    key.dst_rgb = static_cast<D3D12_BLEND>(blend.dst_rgb);
+    key.src_alpha = alpha_factor(blend.src_alpha);
+    key.dst_alpha = alpha_factor(blend.dst_alpha);
+    key.op_rgb = static_cast<D3D12_BLEND_OP>(blend.op_rgb);
+    key.op_alpha = static_cast<D3D12_BLEND_OP>(blend.op_alpha);
+    return true;
+}
+
 constexpr std::array<std::pair<DXGI_FORMAT, uint32_t>, UWP_VERTEX_RGB10A2 + 1> vertex_formats{{
     {DXGI_FORMAT_UNKNOWN, 0},
     {DXGI_FORMAT_R32_FLOAT, 4}, {DXGI_FORMAT_R32G32_FLOAT, 8}, {DXGI_FORMAT_R32G32B32_FLOAT, 12}, {DXGI_FORMAT_R32G32B32A32_FLOAT, 16},
@@ -342,6 +383,15 @@ PipelineVariant const* draw_pipeline(Replay& gpu, UwpD3D12Draw const& draw, Pipe
         state.DepthStencilState.DepthFunc = key.depth_compare ? static_cast<D3D12_COMPARISON_FUNC>(key.depth_compare)
                                                              : D3D12_COMPARISON_FUNC_ALWAYS;
         state.DepthStencilState.DepthWriteMask = key.depth_write ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
+        auto& blend = state.BlendState.RenderTarget[0];
+        blend.BlendEnable = key.blend.enabled;
+        blend.SrcBlend = key.blend.src_rgb;
+        blend.DestBlend = key.blend.dst_rgb;
+        blend.SrcBlendAlpha = key.blend.src_alpha;
+        blend.DestBlendAlpha = key.blend.dst_alpha;
+        blend.BlendOp = key.blend.op_rgb;
+        blend.BlendOpAlpha = key.blend.op_alpha;
+        blend.RenderTargetWriteMask = key.blend.mask;
         entry.error = gpu.device->CreateGraphicsPipelineState(&state, IID_PPV_ARGS(entry.pipeline.put()));
     }
     last_error = entry.error;
@@ -660,6 +710,7 @@ int uwp_d3d12_draw(UwpD3D12Batch *batch, UwpD3D12Target desc, const UwpD3D12Draw
     auto& gpu = *batch->gpu;
     std::shared_ptr<DepthTarget> depth;
     PipelineKey key{color_format(desc.srgb != 0), DXGI_FORMAT_UNKNOWN, draw->depth_compare, draw->depth_write};
+    if (!blend_state(*draw, key.blend)) return 0;
     if (draw->depth_compare != UWP_COMPARE_DISABLED) {
         if (draw->depth_compare > UWP_COMPARE_ALWAYS || draw->depth.width != desc.width
             || draw->depth.height != desc.height) return 0;

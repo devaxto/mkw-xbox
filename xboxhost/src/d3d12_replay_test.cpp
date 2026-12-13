@@ -14,7 +14,8 @@ using winrt::com_ptr;
 int wmain(int argc, wchar_t** argv) try {
     if (argc != 2 && argc != 3) return 1;
     const bool constants = argc == 3 && std::wcscmp(argv[2], L"constants") == 0;
-    const bool depth = constants || (argc == 3 && std::wcscmp(argv[2], L"depth") == 0);
+    const bool blend = argc == 3 && std::wcscmp(argv[2], L"blend") == 0;
+    const bool depth = constants || blend || (argc == 3 && std::wcscmp(argv[2], L"depth") == 0);
     const bool indexed = argc == 3 && !depth;
     const bool degenerate = indexed && std::wcscmp(argv[2], L"degenerate") == 0;
     com_ptr<IDXGIFactory4> factory;
@@ -41,6 +42,7 @@ int wmain(int argc, wchar_t** argv) try {
     packet.scissor = full;
     packet.count = 3;
     packet.instances = 1;
+    packet.color_write_mask = 15;
     const uint16_t indices[] = {2, 0, 1};
     const uint16_t repeated_indices[] = {0, 0, 0};
     if (indexed) {
@@ -81,6 +83,12 @@ int wmain(int argc, wchar_t** argv) try {
         packet.constants[1][24] = {pixel_constants, sizeof pixel_constants};
         for (auto& vertex : near_vertices) vertex.position[2] -= 0.75f;
         for (auto& vertex : far_vertices) vertex.position[2] -= 0.75f;
+    }
+    if (blend) {
+        packet.blend = {1, UWP_BLEND_SRC_ALPHA, UWP_BLEND_INV_SRC_ALPHA, UWP_BLEND_ONE, UWP_BLEND_ZERO,
+                        UWP_BLEND_ADD, UWP_BLEND_ADD};
+        packet.color_write_mask = 13;
+        for (auto& vertex : near_vertices) vertex.color[3] = 0.5f;
     }
     float const clear[] = {0, 1, 0, 1};
     auto* batch = uwp_d3d12_begin();
@@ -162,6 +170,8 @@ int wmain(int argc, wchar_t** argv) try {
     bool draw_ok = center[0] > 64 && center[2] > 64 && center[3] == 255;
     if (degenerate) draw_ok = std::memcmp(center, pixels, 4) == 0;
     if (depth) draw_ok = center[0] == 255 && center[1] == 0 && center[2] == 0 && center[3] == 255;
+    if (blend) draw_ok = (center[0] == 127 || center[0] == 128) && center[1] == 255 && center[2] == 0
+        && (center[3] == 127 || center[3] == 128);
     const D3D12_RANGE no_write{0, 0};
     readback->Unmap(0, &no_write);
     detach_d3d12_replay();
@@ -169,8 +179,8 @@ int wmain(int argc, wchar_t** argv) try {
         std::printf("GPU readback failed (clear=%d draw=%d).\n", static_cast<int>(clear_ok), static_cast<int>(draw_ok));
         return 7;
     }
-    const char* mode = constants ? "stage-specific constants and depth-tested" : depth ? "vertex input and depth-tested"
-        : degenerate ? "degenerate indexed" : indexed ? "indexed" : "direct";
+    const char* mode = blend ? "blended and channel-masked" : constants ? "stage-specific constants and depth-tested"
+        : depth ? "vertex input and depth-tested" : degenerate ? "degenerate indexed" : indexed ? "indexed" : "direct";
     std::printf("D3D12 WARP: %s DXIL draw, GPU copy, crop and target lifetime verified.\n", mode);
     return 0;
 } catch (winrt::hresult_error const& error) {

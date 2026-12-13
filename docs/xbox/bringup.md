@@ -73,13 +73,15 @@ The runtime build selects `MKW_GPU=d3d12` when `D:\DevelopmentFiles\mkw\dxil\dxi
 [DXIL preparation step](../../tools/xbox/README.md) to create that directory from your prepared shaders. The replay
 handles RGBA8 render targets, clears, full copies and triangle draws with CPU-visible vertex streams and 16-bit or
 32-bit indices. Depth testing supports single-sample D16, D24 and D32F surfaces that have been cleared. Vertex and pixel
-shaders can read their constant banks through the `.cbv` binding maps produced alongside their DXIL.
-Windows CI verifies these paths by reading back pixels after replay.
+shaders can read their constant banks through the `.cbv` binding maps produced alongside their DXIL. A single color
+target supports standard blend factors and per-channel write masks.
+Single indirect draws can use arguments snapshotted from CPU-visible memory at submit. Windows CI verifies the
+Direct3D paths by reading back pixels after replay.
 It copies the NVN present into a GPU texture shared with the host's swapchain queue. Windows CI verifies this path through WARP.
 
 ## Next
 
-1. Extend D3D12 replay to GPU-only vertex and index buffers, textures, storage buffers, compute and indirect draws.
+1. Extend D3D12 replay to GPU-only vertex and index buffers, textures, storage buffers, compute and GPU-generated indirect draws.
    Verify the full shader set and real frames on Series S.
 2. Ship `seq_nodes-180.tsv` + `MKW_QUICK_RACE` for phase-timed menus.
 3. Real Opus (`ov_media` + libopus) if silence stubs block title movies.

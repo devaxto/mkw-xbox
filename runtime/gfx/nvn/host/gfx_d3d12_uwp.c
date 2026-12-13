@@ -14,13 +14,15 @@ typedef struct {
     vs_st streams[UWP_D3D12_VERTEX_SLOTS];
     NVNbufferRange buffers[UWP_D3D12_VERTEX_SLOTS];
     UwpD3D12ConstantBank user_banks[UWP_D3D12_GRAPHICS_STAGES][USER_BANK_COUNT];
-    p_bind_buf storage[UWP_D3D12_GRAPHICS_STAGES][16];
+    uint8_t driver_banks[UWP_D3D12_GRAPHICS_STAGES][DRIVER_BANK_BYTES];
     uint8_t push_constants[NVN_C24_BYTES];
     const prog_t *program;
     UwpD3D12Rect scissor;
     float viewport[6];
     float depth_near, depth_far;
     uint32_t unsupported_state, depth_compare, depth_write;
+    UwpD3D12Blend blend;
+    uint8_t color_write_mask;
     int ncolor, have_viewport, have_scissor;
     int disabled, discard, conditional, primitive_restart;
 } ReplayState;
@@ -131,17 +133,31 @@ static const ProgramKeys *program_keys(const prog_t *program) {
 static void bind_state(ReplayState *state, const p_bind_state *bind) {
     int unsupported;
     switch (bind->kind) {
+    case 0: {
+        blend_st blend;
+        memcpy(&blend, bind->bytes, sizeof blend);
+        if (!blend.target) {
+            state->blend.src_rgb = (uint8_t)blend.src_rgb;
+            state->blend.dst_rgb = (uint8_t)blend.dst_rgb;
+            state->blend.src_alpha = (uint8_t)blend.src_a;
+            state->blend.dst_alpha = (uint8_t)blend.dst_a;
+            state->blend.op_rgb = (uint8_t)blend.eq_rgb;
+            state->blend.op_alpha = (uint8_t)blend.eq_a;
+        }
+        return;
+    }
     case 1: {
         color_st color;
         memcpy(&color, bind->bytes, sizeof color);
-        unsupported = (color.blend_en & 1) || color.logic_op != NVN_LOGIC_OP_COPY || color.alpha_func != NVN_ALPHA_FUNC_ALWAYS;
+        state->blend.enabled = (uint8_t)(color.blend_en & 1);
+        unsupported = color.logic_op != NVN_LOGIC_OP_COPY || color.alpha_func != NVN_ALPHA_FUNC_ALWAYS;
         break;
     }
     case 2: {
         chmask_st mask;
         memcpy(&mask, bind->bytes, sizeof mask);
-        unsupported = (mask.mask & 15) != 15;
-        break;
+        state->color_write_mask = (uint8_t)(mask.mask & 15);
+        return;
     }
     case 3: {
         ms_st multisample;
@@ -219,28 +235,18 @@ static int vertex_range(int first, int count) {
         && count >= 0 && count <= UWP_D3D12_VERTEX_SLOTS - first;
 }
 
-static void graphics_constants(const ReplayState *state, const ProgramKeys *keys, UwpD3D12Draw *packet,
-                               uint8_t driver[UWP_D3D12_GRAPHICS_STAGES][DRIVER_BANK_BYTES]) {
-    // Match the graphics layout in vk_c0_fill, including the per-stage storage table.
-    const float max_point_size = 2047.0f;
+static void graphics_constants(ReplayState *state, const ProgramKeys *keys, UwpD3D12Draw *packet) {
     for (unsigned stage = 0; stage < UWP_D3D12_GRAPHICS_STAGES; ++stage) {
-        unsigned base = stage == NVN_SHADER_STAGE_VERTEX ? 0x110 : 0x510;
-        for (unsigned slot = 0; slot < 16; ++slot) {
-            const p_bind_buf *binding = &state->storage[stage][slot];
-            uint32_t size = (uint32_t)binding->size;
-            memcpy(driver[stage] + base + 16 * slot, &binding->addr, sizeof binding->addr);
-            memcpy(driver[stage] + base + 16 * slot + 8, &size, sizeof size);
-        }
-        memcpy(driver[stage] + 0x610, &max_point_size, sizeof max_point_size);
-        memcpy(driver[stage] + 0x644, &packet->base_instance, sizeof packet->base_instance);
-        packet->constants[stage][0] = (UwpD3D12ConstantBank){driver[stage], DRIVER_BANK_BYTES};
+        uint8_t *driver = state->driver_banks[stage];
+        memcpy(driver + 0x644, &packet->base_instance, sizeof packet->base_instance);
+        packet->constants[stage][0] = (UwpD3D12ConstantBank){driver, DRIVER_BANK_BYTES};
         packet->constants[stage][1] = keys->literals[stage];
         memcpy(&packet->constants[stage][3], state->user_banks[stage], sizeof state->user_banks[stage]);
         packet->constants[stage][24] = (UwpD3D12ConstantBank){state->push_constants, NVN_C24_BYTES};
     }
 }
 
-static int direct_draw(UwpD3D12Batch *batch, const ReplayState *state, int primitive, int count,
+static int direct_draw(UwpD3D12Batch *batch, ReplayState *state, int primitive, int count,
                        int base_vertex, int base_instance, int instances, const void *indices, uint32_t index_stride) {
     if (state->disabled || state->discard || !count) return 1;
     if (state->ncolor != 1 || state->conditional || state->unsupported_state
@@ -260,6 +266,7 @@ static int direct_draw(UwpD3D12Batch *batch, const ReplayState *state, int primi
         .base_instance = (uint32_t)base_instance, .instances = instances > 0 ? (uint32_t)instances : 1,
         .indices = indices, .index_stride = index_stride,
         .depth = state->depth_target, .depth_compare = state->depth_compare, .depth_write = state->depth_write,
+        .blend = state->blend, .color_write_mask = state->color_write_mask,
     };
     if (!vertex_inputs(state, &packet)) return 0;
     if (state->have_viewport) memcpy(packet.viewport, state->viewport, sizeof packet.viewport);
@@ -267,19 +274,50 @@ static int direct_draw(UwpD3D12Batch *batch, const ReplayState *state, int primi
     packet.viewport[5] = state->depth_far;
     memcpy(packet.vertex_key, keys->vertex, sizeof packet.vertex_key);
     memcpy(packet.pixel_key, keys->pixel, sizeof packet.pixel_key);
-    uint8_t driver[UWP_D3D12_GRAPHICS_STAGES][DRIVER_BANK_BYTES] = {0};
-    graphics_constants(state, keys, &packet, driver);
+    graphics_constants(state, keys, &packet);
     return uwp_d3d12_draw(batch, target, &packet);
 }
 
-static int indexed_draw(UwpD3D12Batch *batch, const ReplayState *state, const p_draw_idx *draw) {
+static uint32_t index_size(int type) {
+    switch (type) {
+    case NVN_INDEX_TYPE_UNSIGNED_SHORT: return 2;
+    case NVN_INDEX_TYPE_UNSIGNED_INT: return 4;
+    default: return 0;
+    }
+}
+
+static int indexed_draw(UwpD3D12Batch *batch, ReplayState *state, const p_draw_idx *draw) {
     if (state->disabled || state->discard || !draw->count) return 1;
-    uint32_t stride = draw->itype == NVN_INDEX_TYPE_UNSIGNED_SHORT ? 2 : 4;
-    if (state->primitive_restart || draw->count < 0
-        || (draw->itype != NVN_INDEX_TYPE_UNSIGNED_SHORT && draw->itype != NVN_INDEX_TYPE_UNSIGNED_INT)
-        || !draw->ibuf || nvn_gpu_only(draw->ibuf) || !nvn_pool_find(draw->ibuf, (uint64_t)draw->count * stride)) return 0;
+    uint32_t stride = index_size(draw->itype);
+    if (state->primitive_restart || draw->count < 0 || !stride || !draw->ibuf || nvn_gpu_only(draw->ibuf)) return 0;
+    const pool_t *pool = nvn_pool_find(draw->ibuf, (uint64_t)draw->count * stride);
+    if (!pool || (pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS)) return 0;
     return direct_draw(batch, state, draw->prim, draw->count, draw->base_vertex, draw->base_instance,
                        draw->instances, (const void *)(uintptr_t)draw->ibuf, stride);
+}
+
+static int indirect_draw(UwpD3D12Batch *batch, ReplayState *state, const p_draw_idx_ind *draw) {
+    if (state->disabled || state->discard) return 1;
+    // The NVN submit path snapshots one CPU-visible indirect argument block before it can be reused.
+    if (!draw->snapped || draw->count) return 0;
+    const uint32_t *args = draw->snap;
+    if (!args[0] || !args[1]) return 1;
+    if (args[0] > INT32_MAX || args[1] > INT32_MAX) return 0;
+    if (draw->itype == -1) {
+        if (args[2] > INT32_MAX || args[3] > INT32_MAX) return 0;
+        return direct_draw(batch, state, draw->prim, (int)args[0], (int)args[2], (int)args[3], (int)args[1], NULL, 0);
+    }
+    const uint32_t stride = index_size(draw->itype);
+    const uint64_t offset = (uint64_t)args[2] * stride;
+    if (!stride || !draw->ibuf || draw->ibuf > UINT64_MAX - offset || args[4] > INT32_MAX) return 0;
+    int32_t vertex;
+    memcpy(&vertex, &args[3], sizeof vertex);
+    const p_draw_idx indexed = {
+        .prim = draw->prim, .itype = draw->itype, .count = (int32_t)args[0],
+        .base_vertex = vertex, .base_instance = (int32_t)args[4], .instances = (int32_t)args[1],
+        .ibuf = draw->ibuf + offset,
+    };
+    return indexed_draw(batch, state, &indexed);
 }
 
 static int record(UwpD3D12Batch *batch, ReplayState *state, const op_hdr *h) {
@@ -365,8 +403,14 @@ static int record(UwpD3D12Batch *batch, ReplayState *state, const op_hdr *h) {
     }
     case OP_BIND_SSBO: {
         const p_bind_buf *bind = payload;
-        if ((unsigned)bind->stage < UWP_D3D12_GRAPHICS_STAGES && (unsigned)bind->index < 16)
-            state->storage[bind->stage][bind->index] = *bind;
+        if ((unsigned)bind->stage < UWP_D3D12_GRAPHICS_STAGES && (unsigned)bind->index < 16) {
+            // vk_c0_fill uses 16-byte entries {address, size, padding} in the graphics storage tables.
+            unsigned base = bind->stage == NVN_SHADER_STAGE_VERTEX ? 0x110 : 0x510;
+            uint8_t *entry = state->driver_banks[bind->stage] + base + 16 * bind->index;
+            const uint32_t size = (uint32_t)bind->size;
+            memcpy(entry, &bind->addr, sizeof bind->addr);
+            memcpy(entry + sizeof bind->addr, &size, sizeof size);
+        }
         return 1;
     }
     case OP_PUSH_CONST: {
@@ -417,7 +461,9 @@ static int record(UwpD3D12Batch *batch, ReplayState *state, const op_hdr *h) {
     }
     case OP_DRAW_IDX:
         return indexed_draw(batch, state, payload);
-    case OP_DRAW_IDX_IND: case OP_DRAW_MESH: case OP_DISPATCH: case OP_DISPATCH_IND:
+    case OP_DRAW_IDX_IND:
+        return indirect_draw(batch, state, payload);
+    case OP_DRAW_MESH: case OP_DISPATCH: case OP_DISPATCH_IND:
     case OP_COPY_B2T: case OP_COPY_T2B:
         return 0;
     default:
@@ -427,7 +473,14 @@ static int record(UwpD3D12Batch *batch, ReplayState *state, const op_hdr *h) {
 
 uint64_t gfx_d3d12_submit(const uint64_t *handles, int count) {
     UwpD3D12Batch *batch = uwp_d3d12_begin();
-    ReplayState state = {.depth_far = 1};
+    ReplayState state = {
+        .depth_far = 1,
+        .blend = {0, UWP_BLEND_ONE, UWP_BLEND_ZERO, UWP_BLEND_ONE, UWP_BLEND_ZERO, UWP_BLEND_ADD, UWP_BLEND_ADD},
+        .color_write_mask = 15,
+    };
+    const float max_point_size = 2047.0f;
+    for (unsigned stage = 0; stage < UWP_D3D12_GRAPHICS_STAGES; ++stage)
+        memcpy(state.driver_banks[stage] + 0x610, &max_point_size, sizeof max_point_size);
     for (int i = 0; i < count; ++i) {
         for (const op_hdr *h = nvn_op_first(handles[i]); h->op != OP_END; h = nvn_op_next(h)) {
             if (h->op == OP_SIGNAL_EVENT || h->op == OP_REPORT_COUNTER) {

@@ -39,6 +39,14 @@ typedef enum { UWP_DEPTH_NONE, UWP_DEPTH16, UWP_DEPTH24_STENCIL8, UWP_DEPTH32F }
 typedef struct { uint64_t serial; uint32_t width, height, format; } UwpD3D12Depth;
 
 typedef enum {
+    UWP_BLEND_ZERO = 1, UWP_BLEND_ONE, UWP_BLEND_SRC_COLOR, UWP_BLEND_INV_SRC_COLOR,
+    UWP_BLEND_SRC_ALPHA, UWP_BLEND_INV_SRC_ALPHA, UWP_BLEND_DST_ALPHA, UWP_BLEND_INV_DST_ALPHA,
+    UWP_BLEND_DST_COLOR, UWP_BLEND_INV_DST_COLOR, UWP_BLEND_SRC_ALPHA_SAT,
+} UwpD3D12BlendFactor;
+typedef enum { UWP_BLEND_ADD = 1, UWP_BLEND_SUB, UWP_BLEND_REV_SUB, UWP_BLEND_MIN, UWP_BLEND_MAX } UwpD3D12BlendOp;
+typedef struct { uint8_t enabled, src_rgb, dst_rgb, src_alpha, dst_alpha, op_rgb, op_alpha; } UwpD3D12Blend;
+
+typedef enum {
     UWP_COMPARE_DISABLED, UWP_COMPARE_NEVER, UWP_COMPARE_LESS, UWP_COMPARE_EQUAL, UWP_COMPARE_LEQUAL,
     UWP_COMPARE_GREATER, UWP_COMPARE_NOTEQUAL, UWP_COMPARE_GEQUAL, UWP_COMPARE_ALWAYS,
 } UwpD3D12Compare;
@@ -55,6 +63,8 @@ typedef struct {
     UwpD3D12VertexStream streams[UWP_D3D12_VERTEX_SLOTS];
     UwpD3D12Depth depth;
     uint32_t depth_compare, depth_write;
+    UwpD3D12Blend blend;
+    uint8_t color_write_mask;
     UwpD3D12ConstantBank constants[UWP_D3D12_GRAPHICS_STAGES][UWP_D3D12_CONSTANT_BANKS];
 } UwpD3D12Draw;
 
