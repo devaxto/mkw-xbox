@@ -54,6 +54,8 @@ struct PipelineKey {
     uint32_t depth_compare, depth_write;
     std::array<VertexElement, UWP_D3D12_VERTEX_SLOTS> elements{};
     BlendKey blend{};
+    D3D12_CULL_MODE cull = D3D12_CULL_MODE_NONE;
+    bool front_ccw = false;
     bool operator==(PipelineKey const&) const = default;
 };
 
@@ -378,6 +380,8 @@ PipelineVariant const* draw_pipeline(Replay& gpu, UwpD3D12Draw const& draw, Pipe
             layout[size++] = {"TEXCOORD", i, vertex_formats[e.format].first, e.stream, e.offset, classification, e.divisor};
         }
         state.InputLayout = {layout, size};
+        state.RasterizerState.CullMode = key.cull;
+        state.RasterizerState.FrontCounterClockwise = key.front_ccw;
         state.DSVFormat = key.depth;
         state.DepthStencilState.DepthEnable = key.depth_compare != UWP_COMPARE_DISABLED;
         state.DepthStencilState.DepthFunc = key.depth_compare ? static_cast<D3D12_COMPARISON_FUNC>(key.depth_compare)
@@ -752,7 +756,10 @@ int uwp_d3d12_draw(UwpD3D12Batch *batch, UwpD3D12Target desc, const UwpD3D12Draw
     auto& gpu = *batch->gpu;
     std::shared_ptr<DepthTarget> depth;
     PipelineKey key{color_format(desc.srgb != 0), DXGI_FORMAT_UNKNOWN, draw->depth_compare, draw->depth_write};
-    if (!blend_state(*draw, key.blend)) return 0;
+    constexpr D3D12_CULL_MODE cull_modes[] = {D3D12_CULL_MODE_NONE, D3D12_CULL_MODE_FRONT, D3D12_CULL_MODE_BACK};
+    if (draw->cull > UWP_CULL_BACK || !blend_state(*draw, key.blend)) return 0;
+    key.cull = cull_modes[draw->cull];
+    key.front_ccw = draw->front_ccw != 0;
     if (draw->depth_compare != UWP_COMPARE_DISABLED) {
         if (draw->depth_compare > UWP_COMPARE_ALWAYS || draw->depth.width != desc.width
             || draw->depth.height != desc.height) return 0;
@@ -796,7 +803,8 @@ int uwp_d3d12_draw(UwpD3D12Batch *batch, UwpD3D12Target desc, const UwpD3D12Draw
     }
     commands.RSSetViewports(1, &viewport);
     commands.RSSetScissorRects(1, &scissor);
-    commands.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    commands.IASetPrimitiveTopology(effective.triangle_strip ? D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP
+                                                            : D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     // The SPIRV-Cross vertex info supplies the original NVN start indices.
     uint32_t const indices[2] = {effective.first, effective.base_instance};
     commands.SetGraphicsRoot32BitConstants(0, 2, indices, 0);

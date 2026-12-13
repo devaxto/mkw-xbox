@@ -109,6 +109,7 @@ try {
         Invoke-Tool "$staging/d3d12_replay_test.exe" @($staging, 'constants')
         Invoke-Tool "$staging/d3d12_replay_test.exe" @($staging, 'blend')
         Invoke-Tool "$staging/d3d12_replay_test.exe" @($staging, 'upload')
+        Invoke-Tool "$staging/d3d12_replay_test.exe" @($staging, 'cull')
         $guestLayout = & python -c "import sys; sys.path.insert(0, sys.argv[1]); from layout import DEFAULT, placement_defines; print(placement_defines(DEFAULT))" "$repo/recomp"
         if ($LASTEXITCODE -ne 0) { throw 'Failed to generate the guest layout header.' }
         $guestLayout | Set-Content -LiteralPath "$staging/guest_layout.h" -Encoding ascii

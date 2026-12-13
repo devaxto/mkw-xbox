@@ -71,9 +71,8 @@ From 0.4.18 the standalone host can check Xbox controllers before any game files
 
 The runtime build selects `MKW_GPU=d3d12` when `D:\DevelopmentFiles\mkw\dxil\dxil-report.json` is present. Use the
 [DXIL preparation step](../../tools/xbox/README.md) to create that directory from your prepared shaders. The replay
-handles RGBA8 render targets, clears, full copies, CPU buffer uploads into texture regions and triangle draws with
-CPU-visible vertex streams and 16-bit or
-32-bit indices. Depth testing supports single-sample D16, D24 and D32F surfaces that have been cleared. Vertex and pixel
+handles RGBA8 render targets, clears, full copies, CPU buffer uploads into texture regions and triangle lists
+and strips with CPU-visible vertex streams and 16-bit or 32-bit indices. It honors the front-face winding and cull mode. Depth testing supports single-sample D16, D24 and D32F surfaces that have been cleared. Vertex and pixel
 shaders can read their constant banks through the `.cbv` binding maps produced alongside their DXIL. A single color
 target supports standard blend factors and per-channel write masks.
 Single indirect draws can use arguments snapshotted from CPU-visible memory at submit. Windows CI verifies the

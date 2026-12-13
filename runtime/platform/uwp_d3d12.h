@@ -45,6 +45,7 @@ typedef enum {
 } UwpD3D12BlendFactor;
 typedef enum { UWP_BLEND_ADD = 1, UWP_BLEND_SUB, UWP_BLEND_REV_SUB, UWP_BLEND_MIN, UWP_BLEND_MAX } UwpD3D12BlendOp;
 typedef struct { uint8_t enabled, src_rgb, dst_rgb, src_alpha, dst_alpha, op_rgb, op_alpha; } UwpD3D12Blend;
+typedef enum { UWP_CULL_NONE, UWP_CULL_FRONT, UWP_CULL_BACK } UwpD3D12Cull;
 
 typedef enum {
     UWP_COMPARE_DISABLED, UWP_COMPARE_NEVER, UWP_COMPARE_LESS, UWP_COMPARE_EQUAL, UWP_COMPARE_LEQUAL,
@@ -64,7 +65,7 @@ typedef struct {
     UwpD3D12Depth depth;
     uint32_t depth_compare, depth_write;
     UwpD3D12Blend blend;
-    uint8_t color_write_mask;
+    uint8_t color_write_mask, triangle_strip, cull, front_ccw;
     UwpD3D12ConstantBank constants[UWP_D3D12_GRAPHICS_STAGES][UWP_D3D12_CONSTANT_BANKS];
 } UwpD3D12Draw;
 

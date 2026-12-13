@@ -23,7 +23,7 @@ typedef struct {
     int64_t copy_stride;
     uint32_t unsupported_state, depth_compare, depth_write;
     UwpD3D12Blend blend;
-    uint8_t color_write_mask;
+    uint8_t color_write_mask, cull, front_ccw;
     int ncolor, have_viewport, have_scissor;
     int disabled, discard, conditional, primitive_restart;
 } ReplayState;
@@ -169,7 +169,9 @@ static void bind_state(ReplayState *state, const p_bind_state *bind) {
     case 4: {
         poly_st polygon;
         memcpy(&polygon, bind->bytes, sizeof polygon);
-        unsupported = polygon.cull != NVN_FACE_NONE || polygon.mode != NVN_POLYGON_MODE_FILL || polygon.offset_en;
+        state->cull = (uint8_t)polygon.cull;
+        state->front_ccw = polygon.front == NVN_FRONT_FACE_CCW;
+        unsupported = polygon.mode != NVN_POLYGON_MODE_FILL || polygon.offset_en;
         break;
     }
     case 5: {
@@ -249,13 +251,13 @@ static void graphics_constants(ReplayState *state, const ProgramKeys *keys, UwpD
 
 static int direct_draw(UwpD3D12Batch *batch, ReplayState *state, int primitive, int count,
                        int base_vertex, int base_instance, int instances, const void *indices, uint32_t index_stride) {
-    if (state->disabled || state->discard || !count) return 1;
+    if (state->disabled || state->discard || state->cull == NVN_FACE_FRONT_AND_BACK || !count) return 1;
     if (state->ncolor != 1 || state->conditional || state->unsupported_state
         || (state->depth_compare && !state->depth_target.serial)
         || nvn_depth_minus_w()
         || !state->color[0].serial || !state->program || !state->program->serial
-        || primitive != NVN_DRAW_PRIMITIVE_TRIANGLES || (!indices && base_vertex < 0) || count < 0
-        || base_instance < 0 || instances < 0) return 0;
+        || (primitive != NVN_DRAW_PRIMITIVE_TRIANGLES && primitive != NVN_DRAW_PRIMITIVE_TRIANGLE_STRIP)
+        || (!indices && base_vertex < 0) || count < 0 || base_instance < 0 || instances < 0) return 0;
     const ProgramKeys *keys = program_keys(state->program);
     if (!keys->vertex[0] || !keys->pixel[0]) return 0;
     UwpD3D12Target target = state->color[0];
@@ -268,6 +270,8 @@ static int direct_draw(UwpD3D12Batch *batch, ReplayState *state, int primitive, 
         .indices = indices, .index_stride = index_stride,
         .depth = state->depth_target, .depth_compare = state->depth_compare, .depth_write = state->depth_write,
         .blend = state->blend, .color_write_mask = state->color_write_mask,
+        .triangle_strip = primitive == NVN_DRAW_PRIMITIVE_TRIANGLE_STRIP,
+        .cull = state->cull, .front_ccw = state->front_ccw,
     };
     if (!vertex_inputs(state, &packet)) return 0;
     if (state->have_viewport) memcpy(packet.viewport, state->viewport, sizeof packet.viewport);
@@ -500,7 +504,7 @@ uint64_t gfx_d3d12_submit(const uint64_t *handles, int count) {
     ReplayState state = {
         .depth_far = 1,
         .blend = {0, UWP_BLEND_ONE, UWP_BLEND_ZERO, UWP_BLEND_ONE, UWP_BLEND_ZERO, UWP_BLEND_ADD, UWP_BLEND_ADD},
-        .color_write_mask = 15,
+        .color_write_mask = 15, .front_ccw = 1,
     };
     const float max_point_size = 2047.0f;
     for (unsigned stage = 0; stage < UWP_D3D12_GRAPHICS_STAGES; ++stage)
