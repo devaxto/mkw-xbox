@@ -1,6 +1,6 @@
 # Xbox UWP game host (bring-up)
 
-Native x64 UWP host for Xbox Dev Mode. The standalone APPX shows a diagnostic triangle and writes `host-report.txt` in LocalState. The optional `build.ps1 -WithRuntime` build links the local runtime and starts with `MKW_GPU=null`. See [Xbox bring-up notes](../docs/xbox/bringup.md).
+Native x64 UWP host for Xbox Dev Mode. The `build.ps1 -WithRuntime` build links the local runtime and enables the experimental D3D12 replay when the prepared DXIL directory is available on the Xbox. The standalone APPX runs the graphics and controller checks. Both write `host-report.txt` in LocalState. See [Xbox bring-up notes](../docs/xbox/bringup.md#experimental-d3d12-replay).
 
 - [src/](src/README.md) holds the host, manifest and build script.
 - [assets/](assets/README.md) holds package icons (shared with the graphics probe).
@@ -16,4 +16,4 @@ Set `XBOX_HOST`, `XBOX_USER` and `XBOX_PASSWORD` to your Device Portal settings 
 
 The Xbox workflow uploads the signed standalone APPX and its test certificate together as the `XboxMkwHost-x64` artifact.
 
-On Xbox, hold **A** on any controller to brighten the background or press **RB** for a short vibration test. The report lists the connected controller slots as `gamepad_mask` and records each vibration request. Open the Guide during a test, return to the host, then reconnect a controller and repeat. Suspend and resume from Dev Home to check that the host resumes presenting. The report records the suspend, resume and any D3D12 device recovery.
+In the standalone controller check, hold **A** to brighten the background or press **RB** for a short vibration test. The report lists the connected controller slots as `gamepad_mask` and records each vibration request. The report also records suspend, resume and any D3D12 device recovery.

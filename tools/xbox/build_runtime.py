@@ -1,4 +1,4 @@
-"""Compile the MKW runtime for the Xbox UWP host (MKW_GPU=null first).
+"""Compile the MKW runtime for the Xbox UWP host and D3D12 replay.
 
 Selects UWP platform files, skips SDL/Vulkan/launcher/probes, and writes
 objects into build/xbox-rt-obj. Link them with the game objects from
