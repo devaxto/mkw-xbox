@@ -57,6 +57,7 @@ struct Replay {
 std::mutex replay_lock;
 std::unique_ptr<Replay> replay;
 uint64_t last_queued = 0;
+thread_local HRESULT last_error = S_OK;
 
 DXGI_FORMAT color_format(bool srgb) { return srgb ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM; }
 
@@ -74,8 +75,9 @@ com_ptr<ID3D12Resource> color_image(Replay& gpu, UwpD3D12Target shape, bool rend
     desc.Flags = render_target ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET : D3D12_RESOURCE_FLAG_NONE;
     auto state = render_target ? D3D12_RESOURCE_STATE_RENDER_TARGET : D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     com_ptr<ID3D12Resource> image;
-    if (FAILED(gpu.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr,
-                                                    IID_PPV_ARGS(image.put())))) return {};
+    last_error = gpu.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr,
+                                                      IID_PPV_ARGS(image.put()));
+    if (FAILED(last_error)) return {};
     return image;
 }
 
@@ -98,7 +100,8 @@ std::shared_ptr<Target> find_target(Replay& gpu, UwpD3D12Target desc, bool creat
     target->image = color_image(gpu, desc, true);
     if (!target->image) return {};
     const D3D12_DESCRIPTOR_HEAP_DESC heap{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
-    if (FAILED(gpu.device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(target->rtv.put())))) return {};
+    last_error = gpu.device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(target->rtv.put()));
+    if (FAILED(last_error)) return {};
     D3D12_RENDER_TARGET_VIEW_DESC view{};
     view.Format = color_format(desc.srgb != 0);
     view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
@@ -168,10 +171,9 @@ com_ptr<ID3D12PipelineState> draw_pipeline(Replay& gpu, UwpD3D12Draw const& draw
         entry.tried[index] = true;
         auto vs = read_shader(gpu.shader_dir, draw.vertex_key);
         auto ps = read_shader(gpu.shader_dir, draw.pixel_key);
-        if (!vs.empty() && !ps.empty()) {
-            create_color_pipeline(*gpu.device, color_format(target.srgb != 0), *gpu.root,
-                                  {vs.data(), vs.size()}, {ps.data(), ps.size()}, entry.variants[index]);
-        }
+        last_error = vs.empty() || ps.empty() ? HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)
+            : create_color_pipeline(*gpu.device, color_format(target.srgb != 0), *gpu.root,
+                                    {vs.data(), vs.size()}, {ps.data(), ps.size()}, entry.variants[index]);
     }
     return entry.variants[index];
 }
@@ -352,6 +354,8 @@ D3D12GuestFrame latest_d3d12_frame() {
     std::lock_guard lock{replay_lock};
     return replay && !replay->lost ? replay->frame : D3D12GuestFrame{};
 }
+
+HRESULT d3d12_replay_error() { return last_error; }
 
 void uwp_d3d12_release_texture(uint64_t serial) {
     std::lock_guard lock{replay_lock};

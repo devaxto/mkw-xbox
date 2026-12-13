@@ -81,8 +81,8 @@ try {
     if ($VerifyReplay) {
         $vs = 'a' * 64
         $ps = 'b' * 64
-        Invoke-Tool $dxc @('-T', 'vs_6_4', '-E', 'vertex_main', '-Fo', "$staging/$vs.dxil", $shader)
-        Invoke-Tool $dxc @('-T', 'ps_6_4', '-E', 'pixel_main', '-Fo', "$staging/$ps.dxil", $shader)
+        Invoke-Tool $dxc @('-T', 'vs_6_0', '-E', 'vertex_main', '-Fo', "$staging/$vs.dxil", $shader)
+        Invoke-Tool $dxc @('-T', 'ps_6_0', '-E', 'pixel_main', '-Fo', "$staging/$ps.dxil", $shader)
         Invoke-Tool 'cl.exe' @(
             '/nologo', '/std:c++20', '/EHsc', '/W4', '/WX', '/O2', '/MT', "/I$cppwinrt",
             "/Fo$staging/d3d12_replay_test.obj", "/Fe$staging/d3d12_replay_test.exe",

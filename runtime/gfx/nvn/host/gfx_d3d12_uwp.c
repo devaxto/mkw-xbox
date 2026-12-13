@@ -11,6 +11,7 @@ typedef struct {
     UwpD3D12Rect scissor;
     float viewport[6];
     float depth_near, depth_far;
+    uint32_t unsupported_state;
     int ncolor, depth, have_viewport, have_scissor;
     int disabled, discard, conditional, resource_binds;
 } ReplayState;
@@ -71,9 +72,50 @@ static const ProgramKeys *program_keys(const prog_t *program) {
     return entry;
 }
 
+static void bind_state(ReplayState *state, const p_bind_state *bind) {
+    int unsupported;
+    switch (bind->kind) {
+    case 1: {
+        color_st color;
+        memcpy(&color, bind->bytes, sizeof color);
+        unsupported = (color.blend_en & 1) || color.logic_op != NVN_LOGIC_OP_COPY || color.alpha_func != NVN_ALPHA_FUNC_ALWAYS;
+        break;
+    }
+    case 2: {
+        chmask_st mask;
+        memcpy(&mask, bind->bytes, sizeof mask);
+        unsupported = (mask.mask & 15) != 15;
+        break;
+    }
+    case 3: {
+        ms_st multisample;
+        memcpy(&multisample, bind->bytes, sizeof multisample);
+        unsupported = multisample.a2c || (multisample.enable && multisample.samples > 1);
+        break;
+    }
+    case 4: {
+        poly_st polygon;
+        memcpy(&polygon, bind->bytes, sizeof polygon);
+        unsupported = polygon.cull != NVN_FACE_NONE || polygon.mode != NVN_POLYGON_MODE_FILL || polygon.offset_en;
+        break;
+    }
+    case 5: {
+        ds_st depth;
+        memcpy(&depth, bind->bytes, sizeof depth);
+        unsupported = depth.dt || depth.st;
+        break;
+    }
+    default: return;
+    }
+    uint32_t bit = 1u << bind->kind;
+    if (unsupported) state->unsupported_state |= bit;
+    else state->unsupported_state &= ~bit;
+}
+
 static int direct_draw(UwpD3D12Batch *batch, const ReplayState *state, const p_draw *draw) {
-    if (state->disabled || state->discard || !draw->count || !draw->instances) return 1;
-    if (state->ncolor != 1 || state->depth || state->conditional || state->resource_binds
+    if (state->disabled || state->discard || !draw->count) return 1;
+    if (state->ncolor != 1 || state->depth || state->conditional || state->resource_binds || state->unsupported_state
+        || nvn_depth_minus_w()
         || !state->color[0].serial || !state->program || !state->program->serial
         || draw->prim != NVN_DRAW_PRIMITIVE_TRIANGLES || draw->first < 0 || draw->count < 0
         || draw->base_instance < 0 || draw->instances < 0) return 0;
@@ -85,7 +127,7 @@ static int direct_draw(UwpD3D12Batch *batch, const ReplayState *state, const p_d
         .viewport = {0, 0, (float)target.width, (float)target.height, 0, 1},
         .scissor = state->have_scissor ? state->scissor : full_rect(target),
         .first = (uint32_t)draw->first, .count = (uint32_t)draw->count,
-        .base_instance = (uint32_t)draw->base_instance, .instances = (uint32_t)draw->instances,
+        .base_instance = (uint32_t)draw->base_instance, .instances = draw->instances > 0 ? (uint32_t)draw->instances : 1,
     };
     if (state->have_viewport) memcpy(packet.viewport, state->viewport, sizeof packet.viewport);
     packet.viewport[4] = state->depth_near;
@@ -144,6 +186,9 @@ static int record(UwpD3D12Batch *batch, ReplayState *state, const op_hdr *h) {
         }
         return 1;
     }
+    case OP_BIND_STATE:
+        bind_state(state, payload);
+        return 1;
     case OP_BIND_VATTR: case OP_BIND_VBUF: case OP_BIND_UBO:
     case OP_BIND_SSBO: case OP_BIND_TEX: case OP_BIND_SAMP: case OP_BIND_IMG: case OP_PUSH_CONST:
         state->resource_binds = 1;

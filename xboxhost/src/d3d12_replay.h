@@ -15,3 +15,4 @@ struct D3D12GuestFrame {
 HRESULT attach_d3d12_replay(ID3D12Device& device, ID3D12CommandQueue& queue, wchar_t const* shader_dir);
 void detach_d3d12_replay();
 D3D12GuestFrame latest_d3d12_frame();
+HRESULT d3d12_replay_error();

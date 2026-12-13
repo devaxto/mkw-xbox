@@ -37,11 +37,13 @@ int wmain(int argc, wchar_t** argv) try {
     packet.instances = 1;
     float const clear[] = {0, 1, 0, 1};
     auto* batch = uwp_d3d12_begin();
-    bool rendered = uwp_d3d12_clear(batch, source, clear, full) && uwp_d3d12_draw(batch, source, &packet)
-        && uwp_d3d12_copy(batch, source, target);
+    const int cleared = uwp_d3d12_clear(batch, source, clear, full);
+    const int drawn = cleared && uwp_d3d12_draw(batch, source, &packet);
+    const int copied = drawn && uwp_d3d12_copy(batch, source, target);
     const uint64_t draw_fence = uwp_d3d12_end(batch);
-    if (!rendered || !draw_fence) {
-        std::puts("NVN clear, draw or GPU copy could not be recorded.");
+    if (!copied || !draw_fence) {
+        std::printf("D3D12 recording failed (clear=%d draw=%d copy=%d HRESULT=0x%08x).\n",
+                    cleared, drawn, copied, static_cast<unsigned>(d3d12_replay_error()));
         return 2;
     }
     // Drop the original target and pipeline before waiting for this submission.
