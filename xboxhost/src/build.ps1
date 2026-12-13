@@ -88,6 +88,14 @@ try {
         $depthPs = 'd' * 64
         Invoke-Tool $dxc @('-T', 'vs_6_0', '-E', 'vertex_main', '-Fo', "$staging/$depthVs.dxil", $depthShader)
         Invoke-Tool $dxc @('-T', 'ps_6_0', '-E', 'pixel_main', '-Fo', "$staging/$depthPs.dxil", $depthShader)
+        $constantVs = 'e' * 64
+        $constantPs = 'f' * 64
+        Invoke-Tool $dxc @('-D', 'TEST_CONSTANTS=1', '-T', 'vs_6_0', '-E', 'vertex_main', '-Fo', "$staging/$constantVs.dxil", $depthShader)
+        Invoke-Tool $dxc @('-D', 'TEST_CONSTANTS=1', '-T', 'ps_6_0', '-E', 'pixel_main', '-Fo', "$staging/$constantPs.dxil", $depthShader)
+        # CBV1 records are little-endian pairs of DXIL register and NVN bank.
+        $cbvHeader = [Text.Encoding]::ASCII.GetBytes('CBV1')
+        [IO.File]::WriteAllBytes("$staging/$constantVs.cbv", [byte[]]($cbvHeader + @(7, 0, 3, 0)))
+        [IO.File]::WriteAllBytes("$staging/$constantPs.cbv", [byte[]]($cbvHeader + @(7, 0, 24, 0)))
         Invoke-Tool 'cl.exe' @(
             '/nologo', '/std:c++20', '/EHsc', '/W4', '/WX', '/O2', '/MT', "/I$cppwinrt",
             "/Fo$staging/d3d12_replay_test.obj", "/Fe$staging/d3d12_replay_test.exe",
@@ -98,6 +106,7 @@ try {
         Invoke-Tool "$staging/d3d12_replay_test.exe" @($staging, 'indexed')
         Invoke-Tool "$staging/d3d12_replay_test.exe" @($staging, 'degenerate')
         Invoke-Tool "$staging/d3d12_replay_test.exe" @($staging, 'depth')
+        Invoke-Tool "$staging/d3d12_replay_test.exe" @($staging, 'constants')
         $guestLayout = & python -c "import sys; sys.path.insert(0, sys.argv[1]); from layout import DEFAULT, placement_defines; print(placement_defines(DEFAULT))" "$repo/recomp"
         if ($LASTEXITCODE -ne 0) { throw 'Failed to generate the guest layout header.' }
         $guestLayout | Set-Content -LiteralPath "$staging/guest_layout.h" -Encoding ascii

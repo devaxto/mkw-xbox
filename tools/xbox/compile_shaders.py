@@ -92,6 +92,21 @@ def compile_mesh_spirv(path: Path, work: Path, key: str, stage: str, glslc: str 
     return spirv
 
 
+def constant_bindings(reflection: dict) -> bytes:
+    """Map DXIL CBV registers to their NVN banks. The shader model preserves set 0 bindings."""
+    pairs = []
+    for resource in reflection.get("cbufs", []):
+        if resource.get("flags", 0) & 2:
+            continue  # The word view is an SRV, not a CBV.
+        register, bank = resource["binding"], resource["slot"]
+        if not (1 <= register <= 65535 and 0 <= bank < 32):
+            raise ValueError(f"invalid constant bank binding {register}: c{bank}")
+        pairs.append((register, bank))
+    if len({r for r, _ in pairs}) != len(pairs) or len({b for _, b in pairs}) != len(pairs):
+        raise ValueError("duplicate constant bank or register")
+    return b"CBV1" + b"".join(struct.pack("<HH", register, bank) for register, bank in sorted(pairs))
+
+
 def compile_program(
     key: str, shaders: Path, work: Path, out: Path, cross: str, dxc: str, glslc: str | None
 ) -> dict[str, str | bool | int]:
@@ -151,10 +166,18 @@ def compile_program(
             raise ValueError(f"DXC: {diagnostic(result)}")
         if not dxil_container(dxil):
             raise ValueError("DXC output does not contain a DXIL part")
+        bindings = None
+        if stage in ("vs", "ps"):
+            bindings = f"{key}.cbv"
+            binding_file = work / bindings
+            binding_file.write_bytes(constant_bindings(reflection))
+            binding_file.replace(out / bindings)
         dxil.replace(out / target)
         record: dict[str, str | bool | int] = {
             "key": key, "stage": stage, "profile": profile, "file": target, "point_size_ignored": point_size_ignored
         }
+        if bindings:
+            record["constant_bindings"] = bindings
         if mesh_spirv is not None:
             record["mesh_register_space"] = MESH_SPACE
         return record

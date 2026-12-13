@@ -13,7 +13,8 @@ using winrt::com_ptr;
 
 int wmain(int argc, wchar_t** argv) try {
     if (argc != 2 && argc != 3) return 1;
-    const bool depth = argc == 3 && std::wcscmp(argv[2], L"depth") == 0;
+    const bool constants = argc == 3 && std::wcscmp(argv[2], L"constants") == 0;
+    const bool depth = constants || (argc == 3 && std::wcscmp(argv[2], L"depth") == 0);
     const bool indexed = argc == 3 && !depth;
     const bool degenerate = indexed && std::wcscmp(argv[2], L"degenerate") == 0;
     com_ptr<IDXGIFactory4> factory;
@@ -47,12 +48,12 @@ int wmain(int argc, wchar_t** argv) try {
         packet.index_stride = static_cast<uint32_t>(sizeof indices[0]);
     }
     struct Vertex { float position[4], color[4]; };
-    const Vertex near_vertices[] = {
+    Vertex near_vertices[] = {
         {{-0.8f, -0.8f, 0.25f, 1}, {1, 0, 0, 1}},
         {{ 0.0f,  0.8f, 0.25f, 1}, {1, 0, 0, 1}},
         {{ 0.8f, -0.8f, 0.25f, 1}, {1, 0, 0, 1}},
     };
-    const Vertex far_vertices[] = {
+    Vertex far_vertices[] = {
         {{-0.8f, -0.8f, 0.75f, 1}, {0, 0, 1, 1}},
         {{ 0.0f,  0.8f, 0.75f, 1}, {0, 0, 1, 1}},
         {{ 0.8f, -0.8f, 0.75f, 1}, {0, 0, 1, 1}},
@@ -70,6 +71,16 @@ int wmain(int argc, wchar_t** argv) try {
         packet.indices = based_indices;
         packet.index_stride = sizeof based_indices[0];
         packet.first = UINT32_MAX;
+    }
+    const float vertex_constants[] = {0, 0, 0.75f, 0};
+    const float pixel_constants[] = {1, 0, 1, 1};
+    if (constants) {
+        std::memset(packet.vertex_key, 'e', 64);
+        std::memset(packet.pixel_key, 'f', 64);
+        packet.constants[0][3] = {vertex_constants, sizeof vertex_constants};
+        packet.constants[1][24] = {pixel_constants, sizeof pixel_constants};
+        for (auto& vertex : near_vertices) vertex.position[2] -= 0.75f;
+        for (auto& vertex : far_vertices) vertex.position[2] -= 0.75f;
     }
     float const clear[] = {0, 1, 0, 1};
     auto* batch = uwp_d3d12_begin();
@@ -158,8 +169,9 @@ int wmain(int argc, wchar_t** argv) try {
         std::printf("GPU readback failed (clear=%d draw=%d).\n", static_cast<int>(clear_ok), static_cast<int>(draw_ok));
         return 7;
     }
-    std::printf("D3D12 WARP: %s DXIL draw, GPU copy, crop and target lifetime verified.\n",
-                depth ? "vertex input and depth-tested" : degenerate ? "degenerate indexed" : indexed ? "indexed" : "direct");
+    const char* mode = constants ? "stage-specific constants and depth-tested" : depth ? "vertex input and depth-tested"
+        : degenerate ? "degenerate indexed" : indexed ? "indexed" : "direct";
+    std::printf("D3D12 WARP: %s DXIL draw, GPU copy, crop and target lifetime verified.\n", mode);
     return 0;
 } catch (winrt::hresult_error const& error) {
     std::printf("D3D12 replay failed with HRESULT 0x%08x.\n", static_cast<unsigned>(error.code().value));

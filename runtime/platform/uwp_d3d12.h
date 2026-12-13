@@ -17,7 +17,7 @@ typedef struct {
 
 typedef struct { int32_t x, y, width, height; } UwpD3D12Rect;
 
-enum { UWP_D3D12_VERTEX_SLOTS = 16 };
+enum { UWP_D3D12_VERTEX_SLOTS = 16, UWP_D3D12_GRAPHICS_STAGES = 2, UWP_D3D12_CONSTANT_BANKS = 32 };
 
 typedef enum {
     UWP_VERTEX_NONE,
@@ -32,6 +32,8 @@ typedef enum {
 
 typedef struct { uint32_t format, stream, offset; } UwpD3D12VertexAttribute;
 typedef struct { const void *data; uint64_t size; uint32_t stride, divisor; } UwpD3D12VertexStream;
+// A bound range with a null pointer is inaccessible to this replay. A zero size leaves the bank unbound.
+typedef struct { const void *data; uint32_t size; } UwpD3D12ConstantBank;
 
 typedef enum { UWP_DEPTH_NONE, UWP_DEPTH16, UWP_DEPTH24_STENCIL8, UWP_DEPTH32F } UwpD3D12DepthFormat;
 typedef struct { uint64_t serial; uint32_t width, height, format; } UwpD3D12Depth;
@@ -53,6 +55,7 @@ typedef struct {
     UwpD3D12VertexStream streams[UWP_D3D12_VERTEX_SLOTS];
     UwpD3D12Depth depth;
     uint32_t depth_compare, depth_write;
+    UwpD3D12ConstantBank constants[UWP_D3D12_GRAPHICS_STAGES][UWP_D3D12_CONSTANT_BANKS];
 } UwpD3D12Draw;
 
 UwpD3D12Batch *uwp_d3d12_begin(void);
