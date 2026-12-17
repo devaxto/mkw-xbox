@@ -2,9 +2,12 @@
 // Ported from MacNativeGames games/totk/third_party/d2r_gfx/gfx/nvn/nvn_tex.h @ b75be8cf (zlib, deko3d-derived; see nvn_tex.c).
 // nvn_texdesc and nvn_texlayout are defined in nvn_obj.h.
 #pragma once
+#include <stddef.h>
 #include <stdint.h>
 #include "nvn_obj.h"
 
+int nvn_deswizzle(const nvn_texdesc *d, unsigned level, unsigned layer, const void *src_storage, void *dst_linear,
+                  size_t dst_pitch);
 void nvn_tex_layout(const nvn_texdesc *d, nvn_texlayout *o);
 uint64_t nvn_tex_level_offset(const nvn_texdesc *d, unsigned level);
 int nvn_fmt_bpb(int format, int *bw, int *bh);   // Bytes per block (0 = unknown format), block width and height

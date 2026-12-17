@@ -12,6 +12,17 @@
 using winrt::check_hresult;
 using winrt::com_ptr;
 
+static int material_reads;
+
+static int read_material(const void* storage, UwpD3D12Target texture, void* rows, uint32_t pitch) {
+    ++material_reads;
+    if (texture.serial != 4 || pitch < texture.width * 4) return 0;
+    for (uint32_t y = 0; y < texture.height; ++y)
+        std::memcpy(static_cast<uint8_t*>(rows) + y * pitch,
+                    static_cast<const uint8_t*>(storage) + y * texture.width * 4, texture.width * 4);
+    return 1;
+}
+
 int wmain(int argc, wchar_t** argv) try {
     if (argc != 2 && argc != 3) return 1;
     const bool words = argc == 3 && std::wcscmp(argv[2], L"words") == 0;
@@ -19,7 +30,8 @@ int wmain(int argc, wchar_t** argv) try {
     const bool blend = argc == 3 && std::wcscmp(argv[2], L"blend") == 0;
     const bool upload = argc == 3 && std::wcscmp(argv[2], L"upload") == 0;
     const bool cull = argc == 3 && std::wcscmp(argv[2], L"cull") == 0;
-    const bool texture = argc == 3 && std::wcscmp(argv[2], L"texture") == 0;
+    const bool material = argc == 3 && std::wcscmp(argv[2], L"material") == 0;
+    const bool texture = material || (argc == 3 && std::wcscmp(argv[2], L"texture") == 0);
     const bool depth = constants || blend || cull || texture || (argc == 3 && std::wcscmp(argv[2], L"depth") == 0);
     const bool indexed = argc == 3 && !depth && !upload;
     const bool degenerate = indexed && std::wcscmp(argv[2], L"degenerate") == 0;
@@ -105,10 +117,12 @@ int wmain(int argc, wchar_t** argv) try {
         packet.cull = UWP_CULL_FRONT;
         packet.triangle_strip = 1;
     }
+    uint32_t material_pixels[extent * extent]{};
     if (texture) {
         UwpD3D12Sampler sampler{};
         sampler.anisotropy = 1;
-        uwp_d3d12_register_texture(12, image_target);
+        for (auto& pixel : material_pixels) pixel = 0xff0000ff;
+        uwp_d3d12_register_texture(12, image_target, material_pixels, read_material);
         uwp_d3d12_register_sampler(2, &sampler);
         std::memset(packet.pixel_key, '2', 64);
         packet.textures[1][5] = 12 | (2u << 20);
@@ -119,7 +133,7 @@ int wmain(int argc, wchar_t** argv) try {
     auto* batch = uwp_d3d12_begin();
     const int cleared = uwp_d3d12_clear(batch, source, clear, full)
         && (!depth || uwp_d3d12_clear_depth(batch, packet.depth, full, 1, 1, 0, 0))
-        && (!texture || uwp_d3d12_clear(batch, image_target, image_color, full));
+        && (!texture || material || uwp_d3d12_clear(batch, image_target, image_color, full));
     int drawn = 0;
     if (cleared && upload) {
         constexpr uint32_t width = static_cast<uint32_t>(crop.width);
@@ -227,11 +241,11 @@ int wmain(int argc, wchar_t** argv) try {
     const D3D12_RANGE no_write{0, 0};
     readback->Unmap(0, &no_write);
     detach_d3d12_replay();
-    if (!clear_ok || !draw_ok) {
+    if (!clear_ok || !draw_ok || material_reads != (material ? 1 : 0)) {
         std::printf("GPU readback failed (clear=%d draw=%d).\n", static_cast<int>(clear_ok), static_cast<int>(draw_ok));
         return 7;
     }
-    const char* mode = texture ? "sampled render texture" : cull ? "culled triangle strip" : blend ? "blended and channel-masked"
+    const char* mode = material ? "CPU material texture" : texture ? "sampled render texture" : cull ? "culled triangle strip" : blend ? "blended and channel-masked"
         : words ? "dynamically indexed constant-bank" : constants ? "stage-specific constants and depth-tested"
         : depth ? "vertex input and depth-tested" : degenerate ? "degenerate indexed" : indexed ? "indexed" : "direct";
     if (upload)

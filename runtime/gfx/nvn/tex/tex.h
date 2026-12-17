@@ -13,8 +13,7 @@
 // bytes per row (>= row bytes of the level), compressed formats one block row per row, 3D textures slice k at
 // dst + k * dst_pitch * block rows. LINEAR / LINEAR_RENDER_TARGET storage is copied by pitch. Multisampled and BUFFER
 // textures return -1; success returns 0.
-int nvn_deswizzle(const nvn_texdesc *d, unsigned level, unsigned layer, const void *src_storage, void *dst_linear,
-                  size_t dst_pitch);
+
 int nvn_swizzle(const nvn_texdesc *d, unsigned level, unsigned layer, const void *src_linear, size_t src_pitch,
                 void *dst_storage);
 // One box of a level and layer, [x, x + wb) bytes by [y, y + h) block rows of slice z (3D textures), between the storage

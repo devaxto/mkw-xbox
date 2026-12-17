@@ -101,6 +101,12 @@ struct Flight {
     uint64_t upload_size = 0, upload_cursor = 0;
 };
 
+struct TextureRegistration {
+    UwpD3D12Target desc;
+    const void* storage;
+    UwpTextureReader reader;
+};
+
 struct Replay {
     com_ptr<ID3D12Device> device;
     com_ptr<ID3D12CommandQueue> queue;
@@ -109,7 +115,7 @@ struct Replay {
     std::array<Flight, 3> flights;
     std::unordered_map<uint64_t, std::shared_ptr<Target>> targets;
     std::unordered_map<uint64_t, std::shared_ptr<DepthTarget>> depths;
-    std::unordered_map<uint32_t, UwpD3D12Target> textures;
+    std::unordered_map<uint32_t, TextureRegistration> textures;
     std::unordered_map<uint32_t, D3D12_SAMPLER_DESC> samplers;
     std::unordered_map<uint64_t, std::vector<PipelineVariant>> programs;
     std::wstring shader_dir;
@@ -439,7 +445,8 @@ PipelineVariant const* draw_pipeline(Replay& gpu, UwpD3D12Draw const& draw, Pipe
 }
 
 D3D12_GPU_VIRTUAL_ADDRESS upload_rows(Replay& gpu, Flight& flight, const void* src, uint64_t width,
-                                      uint64_t src_pitch, uint64_t dst_pitch, uint32_t rows, uint64_t alignment) {
+                                      uint64_t src_pitch, uint64_t dst_pitch, uint32_t rows, uint64_t alignment,
+                                      UwpTextureReader reader = nullptr, UwpD3D12Target texture = {}) {
     const uint64_t allocation = dst_pitch * rows;
     if (!width || !allocation || allocation > UINT32_MAX || !src) return 0;
     uint64_t offset = (flight.upload_cursor + alignment - 1) & ~(alignment - 1);
@@ -471,7 +478,12 @@ D3D12_GPU_VIRTUAL_ADDRESS upload_rows(Replay& gpu, Flight& flight, const void* s
     if (FAILED(last_error)) return 0;
     auto* out = static_cast<uint8_t*>(data) + offset;
     auto const* in = static_cast<uint8_t const*>(src);
-    for (uint32_t row = 0; row < rows; ++row) {
+    // Decode directly into the mapped upload buffer, without a second full-size image.
+    if (reader && !reader(src, texture, out, static_cast<uint32_t>(dst_pitch))) {
+        flight.upload->Unmap(0, nullptr);
+        return 0;
+    }
+    for (uint32_t row = 0; !reader && row < rows; ++row) {
         auto* line = out + row * dst_pitch;
         std::memcpy(line, in + row * src_pitch, static_cast<size_t>(width));
         if (dst_pitch > width) std::memset(line + width, 0, static_cast<size_t>(dst_pitch - width));
@@ -521,24 +533,65 @@ Descriptors descriptor_space(Replay& gpu, DescriptorPages& arena, UINT count, D3
     return result;
 }
 
+int upload_texture(Replay& gpu, Flight& flight, std::vector<std::shared_ptr<Target>>& written,
+                    UwpD3D12Target desc, UwpD3D12Rect area,
+                     const void *data, uint64_t size, uint64_t row_pitch, UwpTextureReader reader) {
+    if (!data || !valid_target(desc) || area.x < 0 || area.y < 0 || area.width <= 0 || area.height <= 0
+        || int64_t{area.x} + area.width > desc.width || int64_t{area.y} + area.height > desc.height) return 0;
+    const auto width = static_cast<uint32_t>(area.width), height = static_cast<uint32_t>(area.height);
+    const uint32_t row_bytes = width * 4;
+    if (size < row_bytes || row_pitch < row_bytes || (row_pitch % 4)
+        || (size - row_bytes) / row_pitch < height - 1) return 0;
+    const uint32_t alignment = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
+    const uint32_t pitch = (row_bytes + alignment - 1) & ~(alignment - 1);
+    auto target = find_target(gpu, desc, true);
+    if (!target) return 0;
+    const auto address = upload_rows(gpu, flight, data, row_bytes, row_pitch, pitch, height,
+                                     D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, reader, desc);
+    if (!address) return 0;
+    D3D12_TEXTURE_COPY_LOCATION src{}, dst{};
+    src.pResource = flight.upload.get();
+    src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    src.PlacedFootprint = {address - src.pResource->GetGPUVirtualAddress(),
+                          {DXGI_FORMAT_R8G8B8A8_UNORM, width, height, 1, pitch}};
+    dst.pResource = target->image.get();
+    dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    auto& commands = *flight.commands;
+    transition(commands, *target->image, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST);
+    commands.CopyTextureRegion(&dst, static_cast<UINT>(area.x), static_cast<UINT>(area.y), 0, &src, nullptr);
+    transition(commands, *target->image, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    flight.targets.push_back(target);
+    written.push_back(target);
+    return 1;
+}
+
 struct TextureSample {
     std::shared_ptr<Target> target;
     D3D12_SAMPLER_DESC const* sampler;
 };
 
-std::optional<TextureSample> texture_sample(Replay& gpu, uint64_t handle, uint64_t color,
-                                            std::vector<std::shared_ptr<Target>> const& written) {
+std::optional<TextureSample> texture_sample(Replay& gpu, Flight& flight, uint64_t handle, uint64_t color,
+                                            std::vector<std::shared_ptr<Target>>& written) {
     if (handle > UINT32_MAX) return {};
     auto texture = gpu.textures.find(static_cast<uint32_t>(handle) & 0xfffff);
     auto sampler = gpu.samplers.find(static_cast<uint32_t>(handle >> 20));
-    if (texture == gpu.textures.end() || sampler == gpu.samplers.end() || texture->second.serial == color) return {};
-    auto target = find_target(gpu, texture->second, false);
-    if (!target || (!target->written && std::find(written.begin(), written.end(), target) == written.end())) return {};
+    if (texture == gpu.textures.end() || sampler == gpu.samplers.end() || texture->second.desc.serial == color) return {};
+    auto const& source = texture->second;
+    auto desc = source.desc;
+    auto target = find_target(gpu, desc, false);
+    if (!target || (!target->written && std::find(written.begin(), written.end(), target) == written.end())) {
+        if (!source.reader || !source.storage) return {};
+        const UwpD3D12Rect area{0, 0, static_cast<int32_t>(desc.width), static_cast<int32_t>(desc.height)};
+        const uint64_t pitch = uint64_t{desc.width} * 4;
+        if (!upload_texture(gpu, flight, written, desc, area, source.storage, pitch * desc.height, pitch, source.reader))
+            return {};
+        target = written.back();
+    }
     return TextureSample{std::move(target), &sampler->second};
 }
 
 bool upload_draw_inputs(Replay& gpu, Flight& flight, PipelineVariant const& pipeline, uint64_t color,
-                        std::vector<std::shared_ptr<Target>> const& written, UwpD3D12Draw const& draw, DrawTables& tables) {
+                        std::vector<std::shared_ptr<Target>>& written, UwpD3D12Draw const& draw, DrawTables& tables) {
     UINT view_count = 0;
     std::vector<TextureSample> samples;
     for (size_t stage = 0; stage < pipeline.inputs.size(); ++stage) {
@@ -546,7 +599,7 @@ bool upload_draw_inputs(Replay& gpu, Flight& flight, PipelineVariant const& pipe
         view_count += static_cast<UINT>(inputs.size());
         for (auto const& input : inputs) {
             if (input.kind != InputKind::Texture) continue;
-            auto sample = texture_sample(gpu, draw.textures[stage][input.slot], color, written);
+            auto sample = texture_sample(gpu, flight, draw.textures[stage][input.slot], color, written);
             if (!sample) return false;
             samples.push_back(std::move(*sample));
         }
@@ -808,35 +861,7 @@ int uwp_d3d12_clear_depth(UwpD3D12Batch *batch, UwpD3D12Depth desc, UwpD3D12Rect
 
 int uwp_d3d12_upload(UwpD3D12Batch *batch, UwpD3D12Target desc, UwpD3D12Rect area,
                      const void *data, uint64_t size, uint64_t row_pitch) {
-    if (!batch || !data || !valid_target(desc) || area.x < 0 || area.y < 0 || area.width <= 0 || area.height <= 0
-        || int64_t{area.x} + area.width > desc.width || int64_t{area.y} + area.height > desc.height) return 0;
-    const auto width = static_cast<uint32_t>(area.width), height = static_cast<uint32_t>(area.height);
-    const uint32_t row_bytes = width * 4;
-    if (size < row_bytes || row_pitch < row_bytes || (row_pitch % 4)
-        || (size - row_bytes) / row_pitch < height - 1) return 0;
-    const uint32_t alignment = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
-    const uint32_t pitch = (row_bytes + alignment - 1) & ~(alignment - 1);
-    auto& gpu = *batch->gpu;
-    auto& flight = *batch->flight;
-    auto target = find_target(gpu, desc, true);
-    if (!target) return 0;
-    const auto address = upload_rows(gpu, flight, data, row_bytes, row_pitch, pitch, height,
-                                     D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
-    if (!address) return 0;
-    D3D12_TEXTURE_COPY_LOCATION src{}, dst{};
-    src.pResource = flight.upload.get();
-    src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-    src.PlacedFootprint = {address - src.pResource->GetGPUVirtualAddress(),
-                          {DXGI_FORMAT_R8G8B8A8_UNORM, width, height, 1, pitch}};
-    dst.pResource = target->image.get();
-    dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    auto& commands = *flight.commands;
-    transition(commands, *target->image, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST);
-    commands.CopyTextureRegion(&dst, static_cast<UINT>(area.x), static_cast<UINT>(area.y), 0, &src, nullptr);
-    transition(commands, *target->image, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET);
-    flight.targets.push_back(target);
-    batch->written.push_back(target);
-    return 1;
+    return batch && upload_texture(*batch->gpu, *batch->flight, batch->written, desc, area, data, size, row_pitch, nullptr);
 }
 
 int uwp_d3d12_copy(UwpD3D12Batch *batch, UwpD3D12Target src, UwpD3D12Target dst) {
@@ -973,10 +998,10 @@ D3D12GuestFrame latest_d3d12_frame() {
 
 HRESULT d3d12_replay_error() { return last_error; }
 
-void uwp_d3d12_register_texture(uint32_t id, UwpD3D12Target texture) {
+void uwp_d3d12_register_texture(uint32_t id, UwpD3D12Target texture, const void* storage, UwpTextureReader reader) {
     std::lock_guard lock{replay_lock};
     if (!replay || id >= (1u << 20)) return;
-    if (valid_target(texture)) replay->textures[id] = texture;
+    if (valid_target(texture)) replay->textures[id] = {texture, storage, reader};
     else replay->textures.erase(id);
 }
 

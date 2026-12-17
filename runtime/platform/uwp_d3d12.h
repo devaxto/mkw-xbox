@@ -88,7 +88,8 @@ int uwp_d3d12_upload(UwpD3D12Batch *batch, UwpD3D12Target target, UwpD3D12Rect a
 int uwp_d3d12_copy(UwpD3D12Batch *batch, UwpD3D12Target source, UwpD3D12Target target);
 int uwp_d3d12_draw(UwpD3D12Batch *batch, UwpD3D12Target target, const UwpD3D12Draw *draw);
 int uwp_d3d12_publish(UwpD3D12Target target, UwpD3D12Rect crop);
-void uwp_d3d12_register_texture(uint32_t id, UwpD3D12Target texture);
+typedef int (*UwpTextureReader)(const void *storage, UwpD3D12Target texture, void *rows, uint32_t pitch);
+void uwp_d3d12_register_texture(uint32_t id, UwpD3D12Target texture, const void *storage, UwpTextureReader reader);
 void uwp_d3d12_register_sampler(uint32_t id, const UwpD3D12Sampler *sampler);
 void uwp_d3d12_release_texture(uint64_t serial);
 void uwp_d3d12_release_program(uint64_t serial);

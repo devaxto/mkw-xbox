@@ -2,6 +2,7 @@
 #ifdef MKW_UWP_NATIVE
 
 #include "nvn_api.h"
+#include "nvn_tex.h"
 #include "hangwatch.h"
 #include "platform/uwp_d3d12.h"
 
@@ -60,13 +61,24 @@ static UwpD3D12Target target_of(const tex_t *t, const view_t *view) {
     return (UwpD3D12Target){t->serial, t->d.width, t->d.height, format == NVN_FORMAT_RGBA8_SRGB};
 }
 
+static int read_material(const void *storage, UwpD3D12Target target, void *rows, uint32_t pitch) {
+    tex_t texture;
+    if (!storage || nvn_gpu_only((uintptr_t)storage) || !nvn_tex_live_at(storage, &texture)
+        || texture.serial != target.serial || texture.d.width != target.width || texture.d.height != target.height
+        || (texture.d.format != NVN_FORMAT_RGBA8 && texture.d.format != NVN_FORMAT_RGBA8_SRGB)
+        || !texture.L.size || texture.L.size > UINT64_MAX - (uintptr_t)storage) return 0;
+    const pool_t *pool = nvn_pool_find((uintptr_t)storage, texture.L.size);
+    if (!pool || pool != texture.pool || (pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS)) return 0;
+    return nvn_deswizzle(&texture.d, 0, 0, storage, rows, pitch) == 0;
+}
+
 void gfx_d3d12_texture_register(int id, const tex_t *texture, const view_t *view) {
     if (id < 0) return;
     UwpD3D12Target target = target_of(texture, view);
     if (target.serial && ((texture->d.levels > 1 && (!view || !view->set_levels || view->nlevels != 1))
         || (view && view->set_swizzle) || texture->d.swizzle_r != 2 || texture->d.swizzle_g != 3
         || texture->d.swizzle_b != 4 || texture->d.swizzle_a != 5)) target = (UwpD3D12Target){0};
-    uwp_d3d12_register_texture((uint32_t)id, target);
+    uwp_d3d12_register_texture((uint32_t)id, target, target.serial ? texture->mem : NULL, read_material);
 }
 
 void gfx_d3d12_sampler_register(int id, const samp_par *s) {
